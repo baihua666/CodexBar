@@ -17,7 +17,26 @@ DeepInfra is API-only. CodexBar uses DeepInfra's documented billing endpoints an
 
 You can instead set `DEEPINFRA_API_KEY` or `DEEPINFRA_TOKEN` in CodexBar's environment. `DEEPINFRA_API_KEY` takes precedence when both are present.
 
+On macOS and Linux, pipe a key into the CLI to save a standalone key in the
+[resolved configuration file](cli-configuration.md):
+
+```sh
+printf '%s' "$DEEPINFRA_API_KEY" | codexbar config set-api-key --provider deepinfra --stdin
+```
+
+The command enables DeepInfra by default; add `--no-enable` to save the key without enabling it.
+It preserves saved API-token accounts and their selection. A selected API-token account overrides the standalone key.
+Saving a key does not validate it with DeepInfra.
+
+`codexbar config providers --json` declares this API-key setup route, including standalone config,
+selected saved accounts, and both environment names. The guidance is static and does not report credential readiness.
+
 ## Data source
+
+The bundled JavaScript plugin handles billing requests and parsing on both QuickJS and JavaScriptCore. It is always
+enabled for DeepInfra; `CODEXBAR_JS_PROVIDERS` is not required. Swift retains provider registration, API-key resolution,
+and the existing settings and presentation. Both billing requests are required, use 30-second deadlines, and retain
+the shared single-retry policy for transient failures.
 
 CodexBar sends the key as a bearer token to:
 
@@ -33,6 +52,9 @@ DeepInfra represents prepaid funds as a negative `stripe_balance`; CodexBar conv
 - The provider card shows available balance and current-month spend without inventing a percentage quota.
 - If the account has a positive spending limit, CodexBar shows billing-cycle spend against that limit.
 - A suspended account is shown as exhausted with DeepInfra's suspension reason when one is provided.
+
+The legacy menu-bar icon uses a neutral provider glyph for the binary available/empty balance window.
+Balance amounts, suspension messages, billing-cycle spend, and the JSON window remain unchanged.
 
 ## Troubleshooting
 

@@ -16,13 +16,16 @@ CodexBar reads Qoder big model credit usage from the Qoder account dashboard. It
 1. Open **Settings -> Providers**.
 2. Enable **Qoder**.
 3. Sign in to [qoder.com](https://qoder.com/account/usage) or [qoder.com.cn](https://qoder.com.cn/account/usage) in
-   Chrome.
+   a supported browser.
 4. Leave Cookie source on **Automatic**, or switch to **Manual**. For `qoder.com`, paste a `Cookie:` header or a cURL/
    HTTP request capture from the usage page. For `qoder.com.cn`, paste a request capture that includes the China URL
    or `Host` header so CodexBar can select the matching site.
 
 Bare `Cookie:` headers default to `qoder.com`. Request captures are parsed only when the target URL or header host
 clearly belongs to `qoder.com` or `qoder.com.cn`.
+The settings snapshot binds the manual credential to that origin before normalizing its header. A China capture is
+never offered to the global endpoint, and a rejected plain header is never retried against China. Existing plain
+headers retain the global default; no config rewrite is needed.
 
 ## Data Source
 
@@ -31,14 +34,30 @@ CodexBar requests:
 - `GET https://qoder.com/api/v2/me/usages/big_model_credits`
 - `GET https://qoder.com.cn/api/v2/me/usages/big_model_credits`
 
-The selected site controls the `Origin` and `Referer` headers. Automatic mode imports Qoder cookies from Chrome
+When the merged member quota is empty (the captured Teams shape), CodexBar also requests:
+
+- `GET https://qoder.com/sash/api/v2/me/usage`
+- `GET https://qoder.com.cn/sash/api/v2/me/usage`
+
+Standard Teams accounts supply `orgResourcePackage` directly. For `displayMode: "enterprise"`, CodexBar reads only
+`shared_quota.quota_summary` from `/api/v1/me/organization-shared-usages/big_model_credits` on the same site. It never
+shows `organization_pool`. If a balance is available, `/api/v1/me/userplan` supplies `next_refresh_date` or `end_date`.
+Optional failures keep the member summary and any balance already found.
+
+The selected site controls the `Origin` and `Referer` headers. Automatic mode imports Qoder cookies in the shared browser order
 and caches valid cookie headers. Invalid cached sessions are skipped so a fresh browser cookie can be retried.
+The bundled JavaScript provider performs HTTP requests and quota parsing on both QuickJS and JavaScriptCore. Browser
+profiles are tried in order with separate caches for each domain. The successful candidate's source and site are kept
+for the source label and usage-dashboard action.
 
 ## Display
 
 - Shows used credits, total credits, and usage percentage.
+- Shows an empty-member Teams organization resource package as the secondary `Balance` window.
+- When a Teams organization balance is available, marks the empty plan as exhausted; a positive organization balance wins over stale used/capacity counters.
+- `isQuotaExceeded` marks the organization balance exhausted only when no remaining counter is available or it is zero.
 - Merges `totalQuota` with `sharedQuota` when Qoder returns both.
-- Uses `nextResetAt` when the API includes a reset timestamp.
+- Uses `refreshAt` / `expiresAt` for standard Teams or the enterprise plan date, falling back to `nextResetAt`.
 - Token-cost history is not supported.
 
 ## CLI Usage
@@ -51,7 +70,7 @@ codexbar usage --provider qoder --verbose
 
 ### "Qoder session cookie not found"
 
-Sign in to Qoder in Chrome, then refresh CodexBar. If browser import is unavailable, switch to manual mode. Paste a
+Sign in to Qoder in a supported browser, then refresh CodexBar. If browser import is unavailable, switch to manual mode. Paste a
 fresh `Cookie:` header for `qoder.com`; for `qoder.com.cn`, paste a cURL/HTTP request capture containing the China URL
 or `Host` header.
 
@@ -67,7 +86,7 @@ captures should come from the same site.
 ## Related Files
 
 - `Sources/CodexBarCore/Providers/Qoder/QoderProviderDescriptor.swift`
-- `Sources/CodexBarCore/Providers/Qoder/QoderUsageFetcher.swift`
-- `Sources/CodexBarCore/Providers/Qoder/QoderUsageSnapshot.swift`
-- `Sources/CodexBarCore/Providers/Qoder/QoderCookieImporter.swift`
+- `Sources/CodexBarCore/Resources/Plugins/qoder.js`
+- `Sources/CodexBarCore/Providers/Qoder/QoderCookieRouting.swift`
+- `Sources/CodexBarCore/Plugins/ProviderPluginCookieBroker.swift`
 - `Sources/CodexBar/Providers/Qoder/QoderProviderImplementation.swift`

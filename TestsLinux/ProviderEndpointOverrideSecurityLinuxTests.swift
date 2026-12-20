@@ -85,7 +85,7 @@ struct ProviderEndpointOverrideSecurityLinuxTests {
         let transport = FailingTransport()
         do {
             _ = try await MiMoUsageFetcher.fetchUsage(
-                cookieHeader: "api-platform_serviceToken=session-token; userId=user-1",
+                cookieHeader: "mimo-mi-st_serviceToken=session-token; userId=user-1",
                 environment: [MiMoSettingsReader.apiURLKey: "http://attacker.test/api/v1"],
                 session: transport)
             Issue.record("Expected MiMoSettingsError.invalidEndpointOverride")
@@ -165,13 +165,13 @@ struct ProviderEndpointOverrideSecurityLinuxTests {
         // the fetch path can report invalidEndpointOverride instead of the provider going missing.
         let liteLLM = [LiteLLMSettingsReader.baseURLEnvironmentKey: "http://attacker.test"]
         #expect(LiteLLMSettingsReader.baseURL(environment: liteLLM) == nil)
-        #expect(LiteLLMSettingsReader.hasBaseURLOverride(environment: liteLLM))
-        #expect(!LiteLLMSettingsReader.hasBaseURLOverride(environment: [:]))
+        #expect(LiteLLMProviderDescriptor.spec.endpoint?.isAvailable(environment: liteLLM) == true)
+        #expect(LiteLLMProviderDescriptor.spec.endpoint?.isAvailable(environment: [:]) == false)
 
         let llmProxy = [LLMProxySettingsReader.baseURLEnvironmentKey: "http://attacker.test"]
         #expect(LLMProxySettingsReader.baseURL(environment: llmProxy) == nil)
-        #expect(LLMProxySettingsReader.hasBaseURLOverride(environment: llmProxy))
-        #expect(!LLMProxySettingsReader.hasBaseURLOverride(environment: [:]))
+        #expect(LLMProxyProviderDescriptor.spec.endpoint?.isAvailable(environment: llmProxy) == true)
+        #expect(LLMProxyProviderDescriptor.spec.endpoint?.isAvailable(environment: [:]) == false)
     }
 
     @Test
@@ -242,10 +242,8 @@ struct ProviderEndpointOverrideSecurityLinuxTests {
 }
 
 private struct FailingTransport: ProviderHTTPTransport {
-    func data(for request: URLRequest) async throws -> (Data, URLResponse) {
-        Issue
-            .record(
-                "Endpoint override validation should fail before any request is sent to \(request.url?.absoluteString ?? "<nil>")")
+    func data(for _: URLRequest) async throws -> (Data, URLResponse) {
+        Issue.record("Endpoint override validation should fail before sending any request")
         throw URLError(.badURL)
     }
 }

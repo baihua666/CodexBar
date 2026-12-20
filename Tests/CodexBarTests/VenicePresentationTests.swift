@@ -42,7 +42,7 @@ struct VenicePresentationTests {
             showOptionalCreditsAndExtraUsage: extras,
             hidePersonalInfo: true,
             usesLiveSubtitle: false,
-            now: self.now))
+            now: snapshot?.updatedAt ?? self.now))
     }
 
     @Test(arguments: [false, true])
@@ -73,30 +73,14 @@ struct VenicePresentationTests {
         #expect(output.contains("40,000"))
         #expect(!output.contains("0% left"))
     }
-}
 
-@MainActor
-final class VeniceNativeProofTests: XCTestCase {
-    func test_renderSubscriptionCredits() throws {
-        guard let path = ProcessInfo.processInfo.environment["CODEXBAR_VENICE_WEB_PROOF_DIR"] else {
-            throw XCTSkip("Set CODEXBAR_VENICE_WEB_PROOF_DIR for synthetic subscription proof")
-        }
-        let directory = URL(fileURLWithPath: path, isDirectory: true)
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        let snapshot = try VenicePresentationTests.snapshot()
-        for (stage, usage) in [("before", nil), ("after", Optional(snapshot))] {
-            let model = try VenicePresentationTests.model(snapshot: usage, extras: false)
-            for dark in [false, true] {
-                let view = AnyView(UsageMenuCardView(model: model, width: 360)
-                    .environment(\.locale, Locale(identifier: "en_US_POSIX"))
-                    .environment(\.colorScheme, dark ? .dark : .light)
-                    .environment(\.displayScale, 2)
-                    .background(Color(nsColor: .windowBackgroundColor)))
-                let hosting = NSHostingView(rootView: view)
-                hosting.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
-                try XCTUnwrap(MenuLayoutScreenshotRenderTests.pngDataWithWindow(hosting: hosting))
-                    .write(to: directory.appendingPathComponent("\(stage)-\(dark ? "dark" : "light").png"))
-            }
-        }
+    @Test
+    func `blocked API balance is an amount rather than a reset time`() async throws {
+        let snapshot = try await VenicePluginGoldenTests.fetch("""
+        {"canConsume":false,"consumptionCurrency":"USD","balances":{"diem":null,"usd":0.09549}}
+        """)
+        let metric = try #require(Self.model(snapshot: snapshot, extras: false).metrics.first)
+        #expect(metric.percent == 0)
+        #expect(metric.resetText == "$0.10")
     }
 }

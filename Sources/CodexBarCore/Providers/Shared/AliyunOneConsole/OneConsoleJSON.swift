@@ -11,9 +11,8 @@ public enum OneConsoleJSON {
     public static func expandEmbeddedJSON(_ value: Any) -> Any {
         if let string = value as? String {
             let trimmed = string.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard trimmed.hasPrefix("{") || trimmed.hasPrefix("[") else { return value }
-            guard let data = trimmed.data(using: .utf8),
-                  let decoded = try? JSONSerialization.jsonObject(with: data)
+            guard trimmed.hasPrefix("{") || trimmed.hasPrefix("["),
+                  let decoded = try? JSONSerialization.jsonObject(with: Data(trimmed.utf8))
             else {
                 return value
             }
@@ -35,120 +34,98 @@ public enum OneConsoleJSON {
         containingAnyOf keys: Set<String>,
         in value: Any) -> [String: Any]?
     {
-        if let dictionary = value as? [String: Any] {
-            if !keys.isDisjoint(with: dictionary.keys) {
-                return dictionary
-            }
-            for nested in dictionary.values {
-                if let found = self.findObject(containingAnyOf: keys, in: nested) {
-                    return found
-                }
-            }
-        } else if let array = value as? [Any] {
-            for nested in array {
-                if let found = self.findObject(containingAnyOf: keys, in: nested) {
-                    return found
-                }
-            }
+        self.firstMatch(in: value) { dictionary in
+            keys.isDisjoint(with: dictionary.keys) ? nil : dictionary
         }
-        return nil
     }
 
     /// Returns the first value associated with any of `keys` anywhere in `value`.
     public static func findFirstValue(forKeys keys: [String], in value: Any) -> Any? {
         let lowercasedKeys = Set(keys.map { $0.lowercased() })
-        if let dictionary = value as? [String: Any] {
+        return self.firstMatch(in: value) { dictionary in
             for (key, nested) in dictionary where lowercasedKeys.contains(key.lowercased()) {
                 return nested
             }
-            for nested in dictionary.values {
-                if let found = self.findFirstValue(forKeys: keys, in: nested) {
-                    return found
-                }
-            }
-        } else if let array = value as? [Any] {
-            for nested in array {
-                if let found = self.findFirstValue(forKeys: keys, in: nested) {
-                    return found
-                }
-            }
+            return nil
         }
-        return nil
     }
 
     /// Returns the first string value associated with any of `keys` in `value`.
     public static func findFirstString(forKeys keys: [String], in value: Any) -> String? {
-        for key in keys {
-            if let found = self.findFirstConvertedValue(
-                forKey: key,
-                in: value,
-                transform: self.string)
-            {
-                return found
-            }
-        }
-        return nil
+        self.findFirstConvertedValue(forKeys: keys, in: value, transform: self.string)
     }
 
     /// Returns the first integer value associated with any of `keys` in `value`.
     public static func findFirstInt(forKeys keys: [String], in value: Any) -> Int? {
-        for key in keys {
-            if let found = self.findFirstConvertedValue(
-                forKey: key,
-                in: value,
-                transform: self.int)
-            {
-                return found
-            }
-        }
-        return nil
+        self.findFirstConvertedValue(forKeys: keys, in: value, transform: self.int)
     }
 
     /// Returns the first array value associated with any of `keys` in `value`.
     public static func findFirstArray(forKeys keys: [String], in value: Any) -> [Any]? {
+        self.findFirstConvertedValue(forKeys: keys, in: value) { $0 as? [Any] }
+    }
+
+    /// Search the whole tree for each key in priority order, skipping invalid values.
+    private static func findFirstConvertedValue<T>(
+        forKeys keys: [String],
+        in value: Any,
+        transform: (Any?) -> T?) -> T?
+    {
+        for expectedKey in keys {
+            let found: T? = self.firstMatch(in: value) { dictionary in
+                for (key, nested) in dictionary where key.caseInsensitiveCompare(expectedKey) == .orderedSame {
+                    if let converted = transform(nested) { return converted }
+                }
+                return nil
+            }
+            if let found { return found }
+        }
+        return nil
+    }
+
+    /// Alibaba checks exact keys in caller order at each dictionary before descending.
+    static func findFirstValue<T>(
+        forExactKeys keys: [String],
+        in value: Any,
+        descendingIntoArrays: Bool = true,
+        transform: (Any?) -> T?) -> T?
+    {
+        self.firstMatch(in: value, descendingIntoArrays: descendingIntoArrays) { dictionary in
+            self.firstValue(forKeys: keys, in: dictionary, transform: transform)
+        }
+    }
+
+    static func firstValue<T>(
+        forKeys keys: [String],
+        in dictionary: [String: Any],
+        transform: (Any?) -> T?) -> T?
+    {
         for key in keys {
-            if let found = self.findFirstConvertedValue(
-                forKey: key,
-                in: value,
-                transform: { $0 as? [Any] })
-            {
-                return found
+            if let value = transform(dictionary[key]) {
+                return value
             }
         }
         return nil
     }
 
-    /// Searches one key at a time so caller priority is preserved across the full tree.
-    /// Invalid values do not mask a later valid value for the same key.
-    private static func findFirstConvertedValue<T>(
-        forKey expectedKey: String,
+    /// Searches each dictionary before its descendants, preserving container iteration order.
+    static func firstMatch<T>(
         in value: Any,
-        transform: (Any?) -> T?) -> T?
+        descendingIntoArrays: Bool = true,
+        transform: ([String: Any]) -> T?) -> T?
     {
         if let dictionary = value as? [String: Any] {
-            for (key, nested) in dictionary where key.caseInsensitiveCompare(expectedKey) == .orderedSame {
-                if let converted = transform(nested) {
-                    return converted
-                }
-            }
+            if let found = transform(dictionary) { return found }
             for nested in dictionary.values {
-                if let found = self.findFirstConvertedValue(
-                    forKey: expectedKey,
-                    in: nested,
-                    transform: transform)
+                if let found = self.firstMatch(
+                    in: nested, descendingIntoArrays: descendingIntoArrays, transform: transform)
                 {
                     return found
                 }
             }
-        } else if let array = value as? [Any] {
+        } else if descendingIntoArrays, let array = value as? [Any] {
             for nested in array {
-                if let found = self.findFirstConvertedValue(
-                    forKey: expectedKey,
-                    in: nested,
-                    transform: transform)
-                {
-                    return found
-                }
+                if let found = self.firstMatch(in: nested, transform: transform) { return found }
             }
         }
         return nil
@@ -157,10 +134,7 @@ public enum OneConsoleJSON {
     /// Coerces `value` to Double. Accepts NSNumber, Int, Double, and numeric
     /// strings. Returns nil if the value is non-numeric.
     public static func number(_ value: Any?) -> Double? {
-        guard let value else { return nil }
-        if let number = value as? NSNumber {
-            return number.doubleValue
-        }
+        if let number = value as? NSNumber { return number.doubleValue }
         if let string = value as? String {
             return Double(string.trimmingCharacters(in: .whitespacesAndNewlines))
         }
@@ -170,11 +144,8 @@ public enum OneConsoleJSON {
     /// Coerces `value` to Int. Accepts NSNumber, Int, Int64, Double (truncated),
     /// and numeric strings.
     public static func int(_ value: Any?) -> Int? {
-        guard let value else { return nil }
         if let intValue = value as? Int { return intValue }
-        if let int64Value = value as? Int64 { return Int(int64Value) }
         if let number = value as? NSNumber { return number.intValue }
-        if let doubleValue = value as? Double { return Int(doubleValue) }
         if let string = value as? String {
             return Int(string.trimmingCharacters(in: .whitespacesAndNewlines))
         }

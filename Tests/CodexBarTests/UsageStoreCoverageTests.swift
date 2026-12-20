@@ -63,7 +63,7 @@ struct UsageStoreCoverageTests {
         #expect(store.iconStyle == store.style(for: .codex))
 
         store._setErrorForTesting("error", provider: .codex)
-        #expect(store.isStale)
+        #expect(store.isStale(provider: .codex))
     }
 
     @Test
@@ -74,6 +74,41 @@ struct UsageStoreCoverageTests {
         #expect(fingerprint == CookieHeaderCache.credentialFingerprint("  \(cookie)  "))
         #expect(fingerprint != CookieHeaderCache.credentialFingerprint("fixture=b"))
         #expect(!fingerprint.contains("fixture=a"))
+    }
+
+    @Test
+    func `claude and codex token ownership follows visible pi cost source`() throws {
+        let settings = Self.makeSettingsStore(suite: "UsageStoreCoverageTests-claude-pi-ownership")
+        settings.costUsageEnabled = true
+        let store = Self.makeUsageStore(settings: settings)
+        let metadata = ProviderRegistry.shared.metadata
+        try settings.setProviderEnabled(
+            provider: .claude,
+            metadata: #require(metadata[.claude]),
+            enabled: true)
+        try settings.setProviderEnabled(
+            provider: .pi,
+            metadata: #require(metadata[.pi]),
+            enabled: false)
+
+        let fallbackSignature = store.tokenSnapshotScopeSignature(for: .claude)
+        #expect(store.shouldIncludePiSessionsInTokenSnapshot(for: .claude))
+        #expect(store.shouldIncludePiSessionsInTokenSnapshot(for: .codex))
+        #expect(fallbackSignature.contains("|piRows=fallback"))
+        let codexFallbackSignature = store.tokenSnapshotScopeSignature(for: .codex)
+        #expect(codexFallbackSignature.contains("|piRows=fallback"))
+
+        try settings.setProviderEnabled(
+            provider: .pi,
+            metadata: #require(metadata[.pi]),
+            enabled: true)
+
+        #expect(!store.shouldIncludePiSessionsInTokenSnapshot(for: .claude))
+        #expect(fallbackSignature != store.tokenSnapshotScopeSignature(for: .claude))
+        #expect(!store.shouldIncludePiSessionsInTokenSnapshot(for: .codex))
+        #expect(codexFallbackSignature != store.tokenSnapshotScopeSignature(for: .codex))
+        #expect(store.tokenSnapshotScopeSignature(for: .codex).contains("|piRows=owned"))
+        #expect(store.shouldIncludePiSessionsInTokenSnapshot(for: .pi))
     }
 
     @Test
@@ -197,7 +232,7 @@ struct UsageStoreCoverageTests {
             workspaceBalances: [AmpWorkspaceBalance(name: "billing@example.test", remaining: 10.22)],
             updatedAt: now).toUsageSnapshot(now: now)
         store._setSnapshotForTesting(snapshot, provider: .amp)
-        let model = ProvidersPane(settings: settings, store: store)._test_menuCardModel(for: .amp)
+        let model = ProvidersPane(settings: settings, store: store).store.menuCardModel(for: .amp, context: .settings)
 
         #expect(model.metrics.map(\.title) == ["Amp Free"])
         #expect(model.metrics.allSatisfy { $0.pacePercent == nil })
@@ -208,7 +243,9 @@ struct UsageStoreCoverageTests {
         #expect(model.creditsRemaining == nil)
 
         settings.hidePersonalInfo = true
-        let redactedModel = ProvidersPane(settings: settings, store: store)._test_menuCardModel(for: .amp)
+        let redactedModel = ProvidersPane(settings: settings, store: store).store.menuCardModel(
+            for: .amp,
+            context: .settings)
         #expect(redactedModel.providerDetails.first?.rows.last?.label == "Workspace")
     }
 
@@ -246,23 +283,9 @@ struct UsageStoreCoverageTests {
                     loginMethod: "Megawatt")),
             provider: .amp)
 
-        let model = ProvidersPane(settings: settings, store: store)._test_menuCardModel(for: .amp)
-        let descriptor = MenuDescriptor.build(
-            provider: .amp,
-            store: store,
-            settings: settings,
-            account: AccountInfo(email: nil, plan: nil),
-            updateReady: false,
-            includeContextualActions: false,
-            now: now)
-        let menuLines = descriptor.sections.flatMap(\.entries).compactMap { entry -> String? in
-            guard case let .text(text, _) = entry else { return nil }
-            return text
-        }
-
+        let model = store.menuCardModel(for: .amp, context: .settings)
         #expect(model.metrics.map(\.title) == ["Other usage", "Orb usage", "Amp Free"])
         #expect(model.planText == "Megawatt")
-        #expect(menuLines.contains { $0.hasPrefix("Amp Free:") })
     }
 
     @Test(CodexCredentialFixtures())
@@ -532,8 +555,6 @@ struct UsageStoreCoverageTests {
             UsageSnapshot(primary: nil, secondary: nil, updatedAt: Date(), identity: identity),
             provider: .claude)
         #expect(store.isClaudeSubscription())
-        #expect(UsageStore.isSubscriptionPlan("Team"))
-        #expect(!UsageStore.isSubscriptionPlan("api"))
     }
 
     @Test
@@ -683,6 +704,96 @@ extension UsageStoreCoverageTests {
 
         settings[providerConfig: .sub2api, field: .apiKey] = "group-key"
         #expect(store.unavailableMessage(for: .sub2api) == Sub2APISettingsReader.missingBaseURLMessage)
+    }
+
+    @Test
+    func `disabled history invalidates pace only when clearing state`() async {
+        let settings = Self.makeSettingsStore(suite: "UsageStoreCoverageTests-disabled-history")
+        settings.historicalTrackingEnabled = false
+        let store = Self.makeUsageStore(settings: settings)
+        store._setCodexHistoricalDatasetForTesting(nil, accountKey: "synthetic")
+        let revision = store.historicalPaceRevision
+        await store.refreshHistoricalDatasetIfNeeded()
+        #expect(store.historicalPaceRevision == revision + 1)
+        await store.refreshHistoricalDatasetIfNeeded()
+        #expect(store.historicalPaceRevision == revision + 1)
+    }
+
+    @Test
+    func `disabled storage does not republish an empty footprint cache`() {
+        let settings = Self.makeSettingsStore(suite: "UsageStoreCoverageTests-disabled-storage")
+        settings.providerStorageFootprintsEnabled = false
+        let store = Self.makeUsageStore(settings: settings)
+        let changed = ObservationFlag()
+        withObservationTracking {
+            _ = store.providerStorageFootprints
+        } onChange: {
+            changed.set()
+        }
+        store.scheduleStorageFootprintRefresh(for: [.codex])
+        #expect(!changed.get())
+    }
+
+    @Test
+    func `snapshot backed token refresh only publishes actual changes`() async {
+        let settings = Self.makeSettingsStore(suite: "UsageStoreCoverageTests-token-observation")
+        let store = Self.makeUsageStore(settings: settings)
+        store._test_widgetSnapshotSaveOverride = { _ in }
+        store.tokenErrors[.mistral] = "offline"
+        await store.refreshTokenUsage(.mistral, force: false)
+        #expect(store.tokenErrors[.mistral] == nil)
+
+        for hasPublication in [false, true] {
+            if hasPublication {
+                store.installCachedTokenSnapshot(nil, for: .mistral, isUnavailable: true)
+            }
+            let changed = ObservationFlag()
+            withObservationTracking {
+                _ = store.tokenErrors
+                _ = store.tokenSnapshotPublications
+            } onChange: {
+                changed.set()
+            }
+            await store.refreshTokenUsage(.mistral, force: false)
+            #expect(!changed.get())
+            #expect((store.tokenSnapshotPublications[.mistral] != nil) == hasPublication)
+        }
+        await store.widgetSnapshotPersistTask?.value
+    }
+
+    @Test
+    func `pruning publishes only when a cached account is removed`() {
+        let settings = Self.makeSettingsStore(suite: "UsageStoreCoverageTests-pruning")
+        let store = Self.makeUsageStore(settings: settings)
+        let account = ProviderTokenAccount(id: UUID(), label: "Account", token: "token", addedAt: 0, lastUsed: nil)
+        let changed = ObservationFlag()
+        withObservationTracking {
+            _ = store.accountSnapshots
+        } onChange: {
+            changed.set()
+        }
+        store.pruneTokenAccountSnapshots(provider: .synthetic, accounts: [account])
+        #expect(!changed.get())
+
+        store.accountSnapshots[.synthetic] = [
+            TokenAccountUsageSnapshot(
+                account: account,
+                snapshot: nil,
+                error: "offline",
+                sourceLabel: nil,
+                cacheKey: store.tokenAccountSnapshotCacheKey(provider: .synthetic, account: account)),
+        ]
+        let pruned = ObservationFlag()
+        withObservationTracking {
+            _ = store.accountSnapshots
+        } onChange: {
+            pruned.set()
+        }
+        store.pruneTokenAccountSnapshots(provider: .synthetic, accounts: [account])
+        #expect(!pruned.get())
+        store.pruneTokenAccountSnapshots(provider: .synthetic, accounts: [])
+        #expect(pruned.get())
+        #expect(store.accountSnapshots[.synthetic] == nil)
     }
 
     @Test

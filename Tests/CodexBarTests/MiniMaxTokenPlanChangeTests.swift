@@ -113,6 +113,7 @@ struct MiniMaxTokenPlanChangeTests {
         #expect(usage.secondary?.usedPercent == 1)
         #expect(usage.secondary?.windowMinutes == 10080)
         #expect(usage.tertiary?.usedPercent == 70)
+        #expect(usage.details.first?.rows.map(\.label) == ["General · 5 hours", "General · Weekly", "Video"])
     }
 
     @Test
@@ -246,11 +247,14 @@ struct MiniMaxTokenPlanChangeTests {
         let now = Date(timeIntervalSince1970: 1_780_282_340)
         let transport = ProviderHTTPTransportStub { request in
             let url = try #require(request.url)
-            if url.path.contains("coding-plan") {
+            if url.path == "/console/usage" {
                 return Self.httpResponse(
                     url: url,
                     body: "<html><main>Coding Plan</main></html>",
                     contentType: "text/html")
+            }
+            if url.host == "www.minimax.cn" {
+                return Self.httpResponse(url: url, body: "not json", contentType: "application/json")
             }
             if url.host == "platform.minimaxi.com", url.path.contains("coding_plan/remains") {
                 return Self.httpResponse(url: url, body: "not json", contentType: "application/json")
@@ -283,13 +287,13 @@ struct MiniMaxTokenPlanChangeTests {
         let now = Date(timeIntervalSince1970: 1_780_282_340)
         let transport = ProviderHTTPTransportStub { request in
             let url = try #require(request.url)
-            if url.path.contains("coding-plan") {
+            if url.path == "/console/usage" {
                 return Self.httpResponse(
                     url: url,
                     body: "<html><main>Coding Plan</main></html>",
                     contentType: "text/html")
             }
-            if url.host == "platform.minimaxi.com", url.path.contains("coding_plan/remains") {
+            if url.host == "www.minimax.cn" || url.host == "platform.minimaxi.com" {
                 throw URLError(.timedOut)
             }
             #expect(url.host == "www.minimaxi.com")
@@ -308,7 +312,8 @@ struct MiniMaxTokenPlanChangeTests {
 
         #expect(snapshot.toUsageSnapshot().primary?.usedPercent == 4)
         #expect(requests.map { $0.url?.host } == [
-            "platform.minimaxi.com",
+            "platform.minimax.cn",
+            "www.minimax.cn",
             "platform.minimaxi.com",
             "www.minimaxi.com",
         ])
@@ -318,7 +323,7 @@ struct MiniMaxTokenPlanChangeTests {
     func `web usage fetch preserves coding plan json auth failure`() async throws {
         let transport = ProviderHTTPTransportStub { request in
             let url = try #require(request.url)
-            #expect(url.path.contains("coding-plan"))
+            #expect(url.path == "/console/usage")
             return Self.httpResponse(
                 url: url,
                 body: #"{"base_resp":{"status_code":1004,"status_msg":"cookie is missing, log in again"}}"#,
@@ -341,13 +346,13 @@ struct MiniMaxTokenPlanChangeTests {
     func `web usage fetch preserves remains json auth failure`() async throws {
         let transport = ProviderHTTPTransportStub { request in
             let url = try #require(request.url)
-            if url.path.contains("coding-plan") {
+            if url.path == "/console/usage" {
                 return Self.httpResponse(
                     url: url,
                     body: "<html><main>Coding Plan</main></html>",
                     contentType: "text/html")
             }
-            #expect(url.path.contains("coding_plan/remains"))
+            #expect(url.path == "/backend/account/token_plan/remains_percent")
             return Self.httpResponse(
                 url: url,
                 body: #"{"base_resp":{"status_code":1004,"status_msg":"cookie is missing, log in again"}}"#,
@@ -364,8 +369,8 @@ struct MiniMaxTokenPlanChangeTests {
         }
         let requests = await transport.requests()
         #expect(requests.map { $0.url?.path } == [
-            "/user-center/payment/coding-plan",
-            "/v1/api/openplatform/coding_plan/remains",
+            "/console/usage",
+            "/backend/account/token_plan/remains_percent",
         ])
     }
 
@@ -389,15 +394,16 @@ struct MiniMaxTokenPlanChangeTests {
         #expect(snapshot.toUsageSnapshot().primary?.usedPercent == 4)
     }
 
-    @Test
-    func `api token fetch falls back to legacy coding plan endpoint after official auth failure`() async throws {
+    @Test(arguments: [401, 200, nil] as [Int?])
+    func `api token fetch falls back after official auth parse or transport failure`(status: Int?) async throws {
         let now = Date(timeIntervalSince1970: 1_780_282_340)
         let transport = ProviderHTTPTransportStub { request in
             let url = try #require(request.url)
             #expect(url.host == "api.minimaxi.com")
             #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer sk-standard-test")
             if url.path == "/v1/token_plan/remains" {
-                return Self.httpResponse(url: url, body: "{}", statusCode: 401, contentType: "application/json")
+                guard let status else { throw URLError(.timedOut) }
+                return Self.httpResponse(url: url, body: "{}", statusCode: status, contentType: "application/json")
             }
             #expect(url.path == "/v1/api/openplatform/coding_plan/remains")
             return Self.httpResponse(url: url, body: Self.percentBasedRemainsJSON, contentType: "application/json")
@@ -468,62 +474,6 @@ struct MiniMaxTokenPlanChangeTests {
     }
 
     @Test
-    func `api token fetch falls back to legacy coding plan endpoint after official parse failure`() async throws {
-        let now = Date(timeIntervalSince1970: 1_780_282_340)
-        let transport = ProviderHTTPTransportStub { request in
-            let url = try #require(request.url)
-            #expect(url.host == "api.minimaxi.com")
-            #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer sk-standard-test")
-            if url.path == "/v1/token_plan/remains" {
-                return Self.httpResponse(url: url, body: "{}", contentType: "application/json")
-            }
-            #expect(url.path == "/v1/api/openplatform/coding_plan/remains")
-            return Self.httpResponse(url: url, body: Self.percentBasedRemainsJSON, contentType: "application/json")
-        }
-
-        let snapshot = try await MiniMaxUsageFetcher.fetchUsage(
-            apiToken: "sk-standard-test",
-            region: .chinaMainland,
-            now: now,
-            session: transport)
-        let requests = await transport.requests()
-
-        #expect(snapshot.toUsageSnapshot().primary?.usedPercent == 4)
-        #expect(requests.map { $0.url?.path } == [
-            "/v1/token_plan/remains",
-            "/v1/api/openplatform/coding_plan/remains",
-        ])
-    }
-
-    @Test
-    func `api token fetch falls back to legacy coding plan endpoint after official transport failure`() async throws {
-        let now = Date(timeIntervalSince1970: 1_780_282_340)
-        let transport = ProviderHTTPTransportStub { request in
-            let url = try #require(request.url)
-            #expect(url.host == "api.minimaxi.com")
-            #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer sk-standard-test")
-            if url.path == "/v1/token_plan/remains" {
-                throw URLError(.timedOut)
-            }
-            #expect(url.path == "/v1/api/openplatform/coding_plan/remains")
-            return Self.httpResponse(url: url, body: Self.percentBasedRemainsJSON, contentType: "application/json")
-        }
-
-        let snapshot = try await MiniMaxUsageFetcher.fetchUsage(
-            apiToken: "sk-standard-test",
-            region: .chinaMainland,
-            now: now,
-            session: transport)
-        let requests = await transport.requests()
-
-        #expect(snapshot.toUsageSnapshot().primary?.usedPercent == 4)
-        #expect(requests.map { $0.url?.path } == [
-            "/v1/token_plan/remains",
-            "/v1/api/openplatform/coding_plan/remains",
-        ])
-    }
-
-    @Test
     func `api token fetch rejects after official and legacy endpoint auth failures`() async throws {
         let transport = ProviderHTTPTransportStub { request in
             let url = try #require(request.url)
@@ -585,13 +535,13 @@ struct MiniMaxTokenPlanChangeTests {
         let now = Date(timeIntervalSince1970: 1_780_282_340)
         let transport = ProviderHTTPTransportStub { request in
             let url = try #require(request.url)
-            if url.path.contains("coding-plan") {
+            if url.path == "/console/usage" {
                 return Self.httpResponse(
                     url: url,
                     body: "<html><main>Coding Plan</main></html>",
                     contentType: "text/html")
             }
-            if url.path.contains("coding_plan/remains") {
+            if url.path.contains("coding_plan/remains") || url.path.contains("remains_percent") {
                 return Self.httpResponse(url: url, body: Self.percentBasedRemainsJSON, contentType: "application/json")
             }
             #expect(url.host == "www.minimaxi.com")
@@ -672,13 +622,13 @@ struct MiniMaxTokenPlanChangeTests {
         let now = Date(timeIntervalSince1970: 1_780_282_340)
         let transport = ProviderHTTPTransportStub { request in
             let url = try #require(request.url)
-            if url.path.contains("coding-plan") {
+            if url.path == "/console/usage" {
                 return Self.httpResponse(
                     url: url,
                     body: "<html><main>Coding Plan</main></html>",
                     contentType: "text/html")
             }
-            if url.path.contains("coding_plan/remains") {
+            if url.path.contains("coding_plan/remains") || url.path.contains("remains_percent") {
                 return Self.httpResponse(url: url, body: Self.percentBasedRemainsJSON, contentType: "application/json")
             }
             throw CancellationError()
@@ -701,13 +651,13 @@ struct MiniMaxTokenPlanChangeTests {
         let now = Date(timeIntervalSince1970: 1_780_282_340)
         let transport = ProviderHTTPTransportStub { request in
             let url = try #require(request.url)
-            if url.path.contains("coding-plan") {
+            if url.path == "/console/usage" {
                 return Self.httpResponse(
                     url: url,
                     body: "<html><main>Coding Plan</main></html>",
                     contentType: "text/html")
             }
-            if url.path.contains("coding_plan/remains") {
+            if url.path.contains("coding_plan/remains") || url.path.contains("remains_percent") {
                 return Self.httpResponse(url: url, body: Self.percentBasedRemainsJSON, contentType: "application/json")
             }
             return Self.httpResponse(

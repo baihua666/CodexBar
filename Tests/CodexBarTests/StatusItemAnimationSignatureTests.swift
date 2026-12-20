@@ -7,6 +7,19 @@ import Testing
 @Suite(.serialized)
 struct StatusItemAnimationSignatureTests {
     @Test
+    func `image only cache hits require an installed image`() {
+        let button = NSButton(frame: NSRect(x: 0, y: 0, width: 24, height: 22))
+        func canSkipRender() -> Bool {
+            StatusItemController.prepareButtonForImageOnlyCacheHit(button, highContrast: false, isDebugApp: false)
+        }
+        #expect(!canSkipRender())
+        button.image = NSImage(size: NSSize(width: 16, height: 16))
+        #expect(canSkipRender())
+        button.image = nil
+        #expect(!canSkipRender())
+    }
+
+    @Test
     func `merged render signature changes when unified icon style changes`() {
         let suite = "StatusItemAnimationSignatureTests-merged-style-signature"
         let settings = testSettingsStore(suiteName: suite)
@@ -385,14 +398,14 @@ struct StatusItemAnimationSignatureTests {
         #expect(button.attributedTitle.string == "\u{FFFC}\(expectedTitle)")
         #expect(button.attributedTitle.attribute(.attachment, at: 0, effectiveRange: nil) is NSTextAttachment)
 
-        #expect(controller.prepareButtonForImageOnlyCacheHit(button))
+        #expect(StatusItemController.prepareButtonForImageOnlyCacheHit(button, highContrast: true, isDebugApp: false))
         #expect(button.image == nil)
         #expect(button.imagePosition == .noImage)
         #expect(button.attributedTitle.string == "\u{FFFC}\(expectedTitle)")
         #expect(button.attributedTitle.attribute(.attachment, at: 0, effectiveRange: nil) is NSTextAttachment)
 
         button.attributedTitle = NSAttributedString()
-        #expect(!controller.prepareButtonForImageOnlyCacheHit(button))
+        #expect(!StatusItemController.prepareButtonForImageOnlyCacheHit(button, highContrast: true, isDebugApp: false))
 
         controller.applyIcon(phase: nil)
         #expect(button.attributedTitle.string == "\u{FFFC}\(expectedTitle)")
@@ -655,7 +668,7 @@ struct StatusItemAnimationSignatureTests {
         settings.setMergedOverviewProviderSelection(
             provider: .claude,
             isSelected: false,
-            activeProviders: store.enabledFirstPartyProvidersForDisplay())
+            activeProviders: store.enabledProvidersForDisplay())
         let controller = StatusItemController(
             store: store,
             settings: settings,
@@ -709,7 +722,7 @@ struct StatusItemAnimationSignatureTests {
         settings.setMergedOverviewProviderSelection(
             provider: .claude,
             isSelected: false,
-            activeProviders: store.enabledFirstPartyProvidersForDisplay())
+            activeProviders: store.enabledProvidersForDisplay())
         let controller = StatusItemController(
             store: store,
             settings: settings,
@@ -763,7 +776,7 @@ struct StatusItemAnimationSignatureTests {
             fetcher: fetcher,
             browserDetection: BrowserDetection(cacheTTL: 0),
             settings: settings)
-        let activeProviders = store.enabledFirstPartyProvidersForDisplay()
+        let activeProviders = store.enabledProvidersForDisplay()
         settings.setMergedOverviewProviderSelection(
             provider: .codex,
             isSelected: false,
@@ -782,7 +795,7 @@ struct StatusItemAnimationSignatureTests {
         defer { controller.releaseStatusItemsForTesting() }
 
         #expect(settings.resolvedMergedOverviewProviders(
-            activeProviders: store.enabledFirstPartyProvidersForDisplay()) == [])
+            activeProviders: store.enabledProvidersForDisplay()) == [])
         #expect(controller.primaryProviderForUnifiedIcon() == .claude)
     }
 
@@ -828,13 +841,13 @@ struct StatusItemAnimationSignatureTests {
         store._setSnapshotForTesting(snapshot, provider: .claude)
 
         #expect(store.enabledProvidersForDisplay().prefix(3) == [.cursor, .codex, .claude])
-        let expectedProviders: [UsageProvider] = [
+        let expectedProviders: [ProviderInstanceID] = [
             .cursor,
             .codex,
             .claude,
         ]
         #expect(settings.resolvedMergedOverviewProviders(
-            activeProviders: store.enabledFirstPartyProvidersForDisplay()) == expectedProviders)
+            activeProviders: store.enabledProvidersForDisplay()) == expectedProviders)
 
         controller.applyIcon(phase: nil)
 

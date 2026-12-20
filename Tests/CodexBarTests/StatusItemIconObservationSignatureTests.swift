@@ -61,6 +61,28 @@ struct StatusItemIconObservationSignatureTests {
     }
 
     @Test
+    func `merged grid observes metric changes in both right column providers`() throws {
+        let (settings, store, controller) = self.makeController(
+            suiteName: "StatusItemIconObservationSignatureTests-grid",
+            menuBarLayout: MenuBarLayout(lines: [[.percent(window: .session)]]))
+        defer { controller.releaseStatusItemsForTesting() }
+        let providers: [UsageProvider] = [.codex, .claude, .cursor, .gemini]
+        settings.setProviderOrder(providers.map(\.instanceID))
+        for provider in providers {
+            settings.setProviderEnabled(provider: provider, metadata: store.metadata(for: provider), enabled: true)
+            store._setSnapshotForTesting(Self.makeSnapshot(provider: provider, email: ""), provider: provider)
+        }
+        settings.mergedIconDisplayStyle = .grid
+        try #require(controller.stackedMergeIconProvidersIfActive()?.providers == providers)
+        for provider in providers.suffix(2) {
+            let before = controller.storeIconObservationSignature()
+            store._setSnapshotForTesting(
+                Self.makeSnapshot(provider: provider, email: "", primaryUsedPercent: 88), provider: provider)
+            #expect(controller.storeIconObservationSignature() != before)
+        }
+    }
+
+    @Test
     func `store icon observation signature ignores refresh and status metadata churn`() {
         let (_, store, controller) = self.makeController(
             suiteName: "StatusItemIconObservationSignatureTests-refresh-metadata")
@@ -321,7 +343,7 @@ struct StatusItemIconObservationSignatureTests {
         #expect(controller.storeIconObservationSignature() != baseline)
     }
 
-    @Test(arguments: [MenuBarLayoutToken.costToday, .cost30d])
+    @Test(arguments: [MenuBarLayoutToken.costToday, .costWindow])
     func `custom cost token changes the store icon observation signature`(layoutElement: MenuBarLayoutToken) {
         let (_, store, controller) = self.makeController(
             suiteName: "StatusItemIconObservationSignatureTests-custom-cost-\(layoutElement)",
@@ -341,7 +363,7 @@ struct StatusItemIconObservationSignatureTests {
     func `custom cost layout ignores token fields it does not render`() {
         let (_, store, controller) = self.makeController(
             suiteName: "StatusItemIconObservationSignatureTests-custom-cost-irrelevant",
-            menuBarLayout: MenuBarLayout(lines: [[.cost30d]]))
+            menuBarLayout: MenuBarLayout(lines: [[.costWindow]]))
         defer { controller.releaseStatusItemsForTesting() }
 
         store._setTokenSnapshotForTesting(
@@ -417,10 +439,54 @@ struct StatusItemIconObservationSignatureTests {
     }
 
     @Test
+    func `stored automatic tokens redraw when a visible prepaid balance changes`() {
+        let automatic = MenuBarLayoutToken.percent(window: .automatic)
+        let rule = MenuBarLayoutConditional(
+            clauses: [.init(
+                combinator: nil,
+                predicate: .init(metric: .session, comparison: .greaterThan, threshold: 10))],
+            thenToken: .providerName,
+            elseToken: automatic)
+        let (settings, store, controller) = self.makeController(
+            suiteName: "StatusItemIconObservationSignatureTests-prepaid-auto",
+            menuBarLayout: MenuBarLayout(lines: [[automatic]]),
+            provider: .grok)
+        defer { controller.releaseStatusItemsForTesting() }
+        settings.menuBarLayoutConditionals = [rule]
+        let now = Date(timeIntervalSince1970: 1_795_176_000)
+        let weekly = RateWindow(usedPercent: 100, windowMinutes: 10080, resetsAt: nil, resetDescription: nil)
+
+        func signature(balance: Double?, quota: RateWindow? = nil) -> String {
+            let snapshot = UsageSnapshot(
+                primary: quota,
+                secondary: nil,
+                providerCost: balance
+                    .map { .init(used: 0, limit: 0, currencyCode: "USD", balance: $0, updatedAt: now) },
+                updatedAt: now)
+            store._setSnapshotForTesting(snapshot, provider: .grok)
+            return controller.storeIconObservationSignature()
+        }
+
+        for token in [automatic, .progressBar(window: .automatic), .conditional(id: rule.id)] {
+            settings.setMenuBarLayout(MenuBarLayout(lines: [[token]]), for: nil)
+            settings.showOptionalCreditsAndExtraUsage = true
+            let visible = signature(balance: 17.61)
+            #expect(signature(balance: 12.34) != visible)
+            #expect(signature(balance: nil) != visible)
+            let withQuota = signature(balance: 17.61, quota: weekly)
+            #expect(signature(balance: 12.34, quota: weekly) == withQuota)
+
+            settings.showOptionalCreditsAndExtraUsage = false
+            let hidden = signature(balance: 17.61)
+            #expect(signature(balance: 12.34) == hidden)
+        }
+    }
+
+    @Test
     func `token cost publication enters the icon refresh path without a usage change`() async {
         let (_, store, controller) = self.makeController(
             suiteName: "StatusItemIconObservationSignatureTests-custom-cost-title",
-            menuBarLayout: MenuBarLayout(lines: [[.cost30d]]))
+            menuBarLayout: MenuBarLayout(lines: [[.costWindow]]))
         defer { controller.releaseStatusItemsForTesting() }
         controller.updateIcons()
         let baseline = controller.lastObservedStoreIconWorkSignature

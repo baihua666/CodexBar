@@ -78,6 +78,13 @@ public struct ProviderSettingsSnapshotContribution: Sendable {
 }
 
 public struct ProviderSettingsSectionRegistration: Sendable {
+    public private(set) var supportsConfigCookieHeader = false
+    public private(set) var selectedProfileBrowsers: [String]?
+    public var selectedProfileBrowser: String? {
+        guard let browsers = self.selectedProfileBrowsers, browsers.count == 1 else { return nil }
+        return browsers[0]
+    }
+
     public let providerID: ProviderInstanceID
     let sectionTypeID: ObjectIdentifier
     public let defaultContribution: ProviderSettingsSnapshotContribution?
@@ -88,12 +95,34 @@ public struct ProviderSettingsSectionRegistration: Sendable {
     private let credentialContributionReader: @Sendable (
         ProviderCredentialSettingsContext) -> ProviderSettingsSnapshotContribution?
 
-    public init<Key: ProviderSettingsSectionKey>(_ key: Key.Type) {
+    public init<Key: ProviderSettingsSectionKey>(
+        _ key: Key.Type, supportsConfigCookieHeader: Bool = false)
+    {
+        self.supportsConfigCookieHeader = supportsConfigCookieHeader
         self.providerID = key.providerID
         self.sectionTypeID = ObjectIdentifier(Key.Section.self)
         self.defaultContribution = nil
         self.cookieSettingsReader = { _ in nil }
         self.credentialContributionReader = { _ in nil }
+    }
+
+    public init<Key: ProviderSettingsSectionKey>(_ key: Key.Type, selectedProfileBrowser: String)
+        where Key.Section == CookieProviderSettings
+    {
+        self.init(key, selectedProfileBrowsers: [selectedProfileBrowser])
+    }
+
+    public init<Key: ProviderSettingsSectionKey>(_ key: Key.Type, selectedProfileBrowsers: [String])
+        where Key.Section == CookieProviderSettings
+    {
+        self.init(key, cookieSettings: { $0 }, credentialSettings: { context in
+            var settings = CookieProviderSettings(cookieSource: context.config?.cookieSource ?? .auto)
+            settings.selectedBrowserProfile = ProviderBrowserProfile.selected(
+                in: context.config, browsers: selectedProfileBrowsers)
+            return settings
+        })
+        self.selectedProfileBrowsers = selectedProfileBrowsers
+        self.supportsConfigCookieHeader = false
     }
 
     public init<Key: ProviderSettingsSectionKey>(
@@ -104,6 +133,7 @@ public struct ProviderSettingsSectionRegistration: Sendable {
         self.providerID = key.providerID
         self.sectionTypeID = ObjectIdentifier(Key.Section.self)
         self.defaultContribution = nil
+        self.supportsConfigCookieHeader = true
         self.cookieSettingsReader = { snapshot in
             snapshot[key].flatMap(cookieSettings)
         }
@@ -114,9 +144,11 @@ public struct ProviderSettingsSectionRegistration: Sendable {
 
     public init<Key: ProviderSettingsSectionKey>(
         _ key: Key.Type,
+        supportsConfigCookieHeader: Bool = false,
         credentialSettings: @escaping @Sendable (ProviderCredentialSettingsContext) -> Key.Section?)
     {
         self.init(key, cookieSettings: { _ in nil }, credentialSettings: credentialSettings)
+        self.supportsConfigCookieHeader = supportsConfigCookieHeader
     }
 
     public init<Key: ProviderSettingsSectionKey>(
@@ -128,20 +160,23 @@ public struct ProviderSettingsSectionRegistration: Sendable {
             cookieSettings: { settings in
                 CookieProviderSettings(
                     cookieSource: settings.cookieSource,
-                    manualCookieHeader: settings.manualCookieHeader)
+                    manualCookieHeader: settings.manualCookieHeader,
+                    manualCookieOrigin: settings.manualCookieOrigin)
             },
             credentialSettings: { context in
                 guard let provider = key.providerID.firstPartyProvider else { return nil }
                 let settings = context.cookieSettings(for: provider)
                 return Key.Section(
                     cookieSource: settings.cookieSource,
-                    manualCookieHeader: settings.manualCookieHeader)
+                    manualCookieHeader: settings.manualCookieHeader,
+                    manualCookieOrigin: settings.manualCookieOrigin)
             })
         self.cookieContribution = { settings in
             ProviderSettingsSnapshotContribution(
                 Key.Section(
                     cookieSource: settings.cookieSource,
-                    manualCookieHeader: settings.manualCookieHeader),
+                    manualCookieHeader: settings.manualCookieHeader,
+                    manualCookieOrigin: settings.manualCookieOrigin),
                 for: key)
         }
     }
@@ -189,28 +224,6 @@ public struct ProviderSettingsSectionRegistration: Sendable {
         context: ProviderCredentialSettingsContext) -> ProviderSettingsSnapshotContribution?
     {
         self.credentialContributionReader(context)
-    }
-}
-
-public struct ProviderSettingsSnapshotBuilder: Sendable {
-    public var debugMenuEnabled: Bool
-    public var debugKeepCLISessionsAlive: Bool
-    private var contributions: [ProviderSettingsSnapshotContribution] = []
-
-    public init(debugMenuEnabled: Bool = false, debugKeepCLISessionsAlive: Bool = false) {
-        self.debugMenuEnabled = debugMenuEnabled
-        self.debugKeepCLISessionsAlive = debugKeepCLISessionsAlive
-    }
-
-    public mutating func apply(_ contribution: ProviderSettingsSnapshotContribution) {
-        self.contributions.append(contribution)
-    }
-
-    public func build() -> ProviderSettingsSnapshot {
-        ProviderSettingsSnapshot(
-            debugMenuEnabled: self.debugMenuEnabled,
-            debugKeepCLISessionsAlive: self.debugKeepCLISessionsAlive,
-            contributions: self.contributions)
     }
 }
 

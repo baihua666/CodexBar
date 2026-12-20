@@ -56,17 +56,18 @@ struct OllamaUsageFetcherTests {
             string: "https://example.com/user_management/authorize?client_id=test")))
     }
 
-    @Test
-    func `manual mode without valid header throws no session cookie`() {
+    @Test(arguments: [nil, "", "   ", "\n\t"] as [String?])
+    func `empty manual cookie explains how to configure a header or automatic cookies`(header: String?) {
         do {
             _ = try OllamaUsageFetcher.resolveManualCookieHeader(
-                override: nil,
+                override: header,
                 manualCookieMode: true)
-            Issue.record("Expected OllamaUsageError.noSessionCookie")
-        } catch OllamaUsageError.noSessionCookie {
-            // expected
+            Issue.record("Expected empty manual cookie error")
         } catch {
-            Issue.record("Expected OllamaUsageError.noSessionCookie, got \(error)")
+            #expect(error.localizedDescription.contains("Manual"))
+            #expect(error.localizedDescription.contains("Auto"))
+            #expect(error.localizedDescription.contains("https://ollama.com/settings"))
+            #expect(error.localizedDescription != OllamaUsageError.noSessionCookie.localizedDescription)
         }
     }
 
@@ -154,8 +155,7 @@ struct OllamaUsageFetcherTests {
     @Test
     func `empty ollama token account does not synthesize a session cookie`() {
         let header = normalizedOllamaTokenAccountHeader(
-            " \n\t ",
-            defaultCookieName: "__Secure-session")
+            " \n\t ")
 
         #expect(header.isEmpty)
     }
@@ -164,8 +164,7 @@ struct OllamaUsageFetcherTests {
     func `ollama token account preserves unrecognized multi cookie header`() {
         let header = "theme=dark; locale=en"
         let normalized = normalizedOllamaTokenAccountHeader(
-            header,
-            defaultCookieName: "__Secure-session")
+            header)
 
         #expect(normalized == header)
     }
@@ -174,8 +173,7 @@ struct OllamaUsageFetcherTests {
     func `ollama token account normalizes explicit cookie header`() throws {
         let header = "Cookie: __Secure-session=opaque-session=="
         let normalized = normalizedOllamaTokenAccountHeader(
-            header,
-            defaultCookieName: "__Secure-session")
+            header)
 
         #expect(normalized == "__Secure-session=opaque-session==")
         let resolved = try OllamaUsageFetcher.resolveManualCookieHeader(
@@ -339,7 +337,7 @@ struct OllamaUsageFetcherTests {
         #expect(OllamaUsageFetcher.shouldRetryWithNextCookieCandidate(after: OllamaUsageError.invalidCredentials))
         #expect(OllamaUsageFetcher.shouldRetryWithNextCookieCandidate(after: OllamaUsageError.notLoggedIn))
         #expect(OllamaUsageFetcher.shouldRetryWithNextCookieCandidate(
-            after: OllamaUsageFetcher.RetryableParseFailure.missingUsageData))
+            after: OllamaUsageParser.ParseFailure.missingUsageData))
         #expect(!OllamaUsageFetcher.shouldRetryWithNextCookieCandidate(
             after: OllamaUsageError.parseFailed("Missing Ollama usage data.")))
         #expect(!OllamaUsageFetcher.shouldRetryWithNextCookieCandidate(
@@ -538,7 +536,8 @@ struct OllamaUsageFetcherTests {
     }
 
     @Test
-    func `manual refresh bypasses browser denial cooldown`() async {
+    func `manual refresh can authorize a browser needing interaction`() async {
+        // This override models a gated key, not a recorded user denial.
         await BrowserCookieAccessGate.withDeniedBrowsersForTesting([.brave]) {
             KeychainAccessGate.withTaskOverrideForTesting(false) {
                 BrowserCookieAccessGate.withExplicitRetry {
@@ -564,8 +563,8 @@ struct OllamaUsageFetcherTests {
             cookies: [Self.makeCookie(name: "__Secure-next-auth.session-token", value: "auth")],
             sourceLabel: "Profile B")
 
-        let selected = try OllamaCookieImporter.selectSessionInfo(from: [first, second])
-        #expect(selected.sourceLabel == "Profile B")
+        let selected = try OllamaCookieImporter.selectSessionInfos(from: [first, second])
+        #expect(selected.first?.sourceLabel == "Profile B")
     }
 
     @Test
@@ -580,7 +579,7 @@ struct OllamaUsageFetcherTests {
         ]
 
         do {
-            _ = try OllamaCookieImporter.selectSessionInfo(from: candidates)
+            _ = try OllamaCookieImporter.selectSessionInfos(from: candidates)
             Issue.record("Expected OllamaUsageError.noSessionCookie")
         } catch OllamaUsageError.noSessionCookie {
             // expected
@@ -595,8 +594,8 @@ struct OllamaUsageFetcherTests {
             cookies: [Self.makeCookie(name: "next-auth.session-token.0", value: "chunk0")],
             sourceLabel: "Profile C")
 
-        let selected = try OllamaCookieImporter.selectSessionInfo(from: [candidate])
-        #expect(selected.sourceLabel == "Profile C")
+        let selected = try OllamaCookieImporter.selectSessionInfos(from: [candidate])
+        #expect(selected.first?.sourceLabel == "Profile C")
     }
 
     @Test
@@ -605,8 +604,8 @@ struct OllamaUsageFetcherTests {
             cookies: [Self.makeCookie(name: "__Secure-session", value: "auth")],
             sourceLabel: "Profile D")
 
-        let selected = try OllamaCookieImporter.selectSessionInfo(from: [candidate])
-        #expect(selected.sourceLabel == "Profile D")
+        let selected = try OllamaCookieImporter.selectSessionInfos(from: [candidate])
+        #expect(selected.first?.sourceLabel == "Profile D")
     }
 
     @Test
@@ -615,8 +614,8 @@ struct OllamaUsageFetcherTests {
             cookies: [Self.makeCookie(name: "wos-session", value: "auth")],
             sourceLabel: "WorkOS Profile")
 
-        let selected = try OllamaCookieImporter.selectSessionInfo(from: [candidate])
-        #expect(selected.sourceLabel == "WorkOS Profile")
+        let selected = try OllamaCookieImporter.selectSessionInfos(from: [candidate])
+        #expect(selected.first?.sourceLabel == "WorkOS Profile")
     }
 
     @Test
@@ -649,10 +648,11 @@ struct OllamaUsageFetcherTests {
         ]
 
         do {
-            _ = try OllamaCookieImporter.selectSessionInfoWithFallback(
-                preferredCandidates: preferred,
+            _ = try OllamaCookieImporter.importSessions(
+                preferredSources: [.chrome],
                 allowFallbackBrowsers: false,
-                loadFallbackCandidates: { fallback })
+                loadFallbackSources: { _ in [.safari] },
+                loadSessions: { browser, _ in browser == .chrome ? preferred : fallback })
             Issue.record("Expected OllamaUsageError.noSessionCookie")
         } catch OllamaUsageError.noSessionCookie {
             // expected
@@ -674,11 +674,12 @@ struct OllamaUsageFetcherTests {
                 sourceLabel: "Safari Profile"),
         ]
 
-        let selected = try OllamaCookieImporter.selectSessionInfoWithFallback(
-            preferredCandidates: preferred,
+        let selected = try OllamaCookieImporter.importSessions(
+            preferredSources: [.chrome],
             allowFallbackBrowsers: true,
-            loadFallbackCandidates: { fallback })
-        #expect(selected.sourceLabel == "Safari Profile")
+            loadFallbackSources: { _ in [.safari] },
+            loadSessions: { browser, _ in browser == .chrome ? preferred : fallback })
+        #expect(selected.first?.sourceLabel == "Safari Profile")
     }
 
     @Test
@@ -689,11 +690,12 @@ struct OllamaUsageFetcherTests {
                 sourceLabel: "Comet Profile"),
         ]
 
-        let selected = try OllamaCookieImporter.selectSessionInfoWithFallback(
-            preferredCandidates: [],
+        let selected = try OllamaCookieImporter.importSessions(
+            preferredSources: [.chrome],
             allowFallbackBrowsers: true,
-            loadFallbackCandidates: { fallback })
-        #expect(selected.sourceLabel == "Comet Profile")
+            loadFallbackSources: { _ in [.comet] },
+            loadSessions: { browser, _ in browser == .chrome ? [] : fallback })
+        #expect(selected.first?.sourceLabel == "Comet Profile")
     }
 
     private static func makeCookie(

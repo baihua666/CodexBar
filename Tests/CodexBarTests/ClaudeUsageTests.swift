@@ -3,7 +3,33 @@ import Testing
 @testable import CodexBar
 @testable import CodexBarCore
 
+@Suite(ClaudeOAuthDefaultsFixtures())
 struct ClaudeUsageTests {
+    private static func oauthFetcher() -> ClaudeUsageFetcher {
+        ClaudeUsageFetcher(
+            browserDetection: BrowserDetection(cacheTTL: 0),
+            environment: [:],
+            dataSource: .oauth,
+            oauthKeychainPromptCooldownEnabled: true)
+    }
+
+    private func fetchOAuth(
+        fetcher: ClaudeUsageFetcher,
+        usage: (@Sendable (String, Bool) async throws -> OAuthUsageResponse)? = nil,
+        delegated: (@Sendable (Date, TimeInterval, [String: String]) async
+            -> ClaudeOAuthDelegatedRefreshCoordinator.Outcome)?,
+        credentials: (@Sendable ([String: String], Bool, Bool) async throws -> ClaudeOAuthCredentials)?)
+        async throws -> ClaudeUsageSnapshot
+    {
+        try await ClaudeUsageFetcher.$fetchOAuthUsageOverride.withValue(usage) {
+            try await ClaudeUsageFetcher.$delegatedRefreshAttemptOverride.withValue(delegated) {
+                try await ClaudeUsageFetcher.$loadOAuthCredentialsOverride.withValue(credentials) {
+                    try await fetcher.loadLatestUsage(model: "sonnet")
+                }
+            }
+        }
+    }
+
     private actor AsyncCounter {
         private var value = 0
 
@@ -30,357 +56,183 @@ struct ClaudeUsageTests {
         let data = Data(json.utf8)
         let snap = ClaudeUsageFetcher.parse(json: data)
         #expect(snap != nil)
-        #expect(snap?.primary.usedPercent == 1)
-        #expect(snap?.primary.windowMinutes == 300)
+        #expect(snap?.primary?.usedPercent == 1)
+        #expect(snap?.primary?.windowMinutes == 300)
         #expect(snap?.secondary?.usedPercent == 8)
         #expect(snap?.secondary?.windowMinutes == 10080)
-        #expect(snap?.primary.resetDescription == "11am (Europe/Vienna)")
+        #expect(snap?.primary?.resetDescription == "11am (Europe/Vienna)")
     }
 
-    @Test
-    func `oauth delegated retry retries once then succeeds`() async throws {
+    @Test(arguments: [
+        (
+            ClaudeOAuthDelegatedRefreshCoordinator.Outcome.attemptedSucceeded,
+            ProviderInteraction.userInitiated,
+            true,
+            false,
+            [true, true]),
+        (.attemptedFailed("no-change"), .userInitiated, true, false, [true, true]),
+        (.attemptedSucceeded, .background, false, true, [false, false]),
+    ])
+    func `delegated retry reloads credentials with the permitted prompt capability`(
+        outcome: ClaudeOAuthDelegatedRefreshCoordinator.Outcome,
+        interaction: ProviderInteraction,
+        cooldownEnabled: Bool,
+        backgroundDelegation: Bool,
+        expectedPromptFlags: [Bool]) async throws
+    {
         let loadCounter = AsyncCounter()
         let delegatedCounter = AsyncCounter()
-        let usageResponse = try Self.makeOAuthUsageResponse()
-        let fetcher = ClaudeUsageFetcher(
-            browserDetection: BrowserDetection(cacheTTL: 0),
-            environment: [:],
-            dataSource: .oauth,
-            oauthKeychainPromptCooldownEnabled: true)
-
-        let fetchOverride: (@Sendable (String, Bool) async throws -> OAuthUsageResponse)? = { _, _ in usageResponse }
-        let delegatedOverride: (@Sendable (
-            Date,
-            TimeInterval,
-            [String: String]) async -> ClaudeOAuthDelegatedRefreshCoordinator.Outcome)? = { _, _, _ in
-            _ = await delegatedCounter.increment()
-            return .attemptedSucceeded
-        }
-        let loadCredsOverride: (@Sendable (
-            [String: String],
-            Bool,
-            Bool) async throws -> ClaudeOAuthCredentials)? = { _, _, _ in
-            let call = await loadCounter.increment()
-            if call == 1 {
-                throw ClaudeOAuthCredentialsError.refreshDelegatedToClaudeCLI
-            }
-            return ClaudeOAuthCredentials(
-                accessToken: "fresh-token",
-                refreshToken: "refresh-token",
-                expiresAt: Date(timeIntervalSinceNow: 3600),
-                scopes: ["user:profile"],
-                rateLimitTier: nil)
-        }
-
-        let snapshot = try await ClaudeOAuthKeychainPromptPreference.withTaskOverrideForTesting(.onlyOnUserAction) {
-            try await ProviderInteractionContext.$current.withValue(.userInitiated) {
-                try await ClaudeUsageFetcher.$fetchOAuthUsageOverride.withValue(fetchOverride, operation: {
-                    try await ClaudeUsageFetcher.$delegatedRefreshAttemptOverride.withValue(
-                        delegatedOverride,
-                        operation: {
-                            try await ClaudeUsageFetcher.$loadOAuthCredentialsOverride
-                                .withValue(loadCredsOverride, operation: {
-                                    try await fetcher.loadLatestUsage(model: "sonnet")
-                                })
-                        })
-                })
-            }
-        }
-
-        #expect(await loadCounter.current() == 2)
-        #expect(await delegatedCounter.current() == 1)
-        #expect(snapshot.primary.usedPercent == 7)
-        #expect(snapshot.secondary?.usedPercent == 21)
-    }
-
-    @Test
-    func `oauth delegated retry second attempt still expired fails cleanly`() async throws {
-        let loadCounter = AsyncCounter()
-        let delegatedCounter = AsyncCounter()
-        let fetcher = ClaudeUsageFetcher(
-            browserDetection: BrowserDetection(cacheTTL: 0),
-            environment: [:],
-            dataSource: .oauth,
-            oauthKeychainPromptCooldownEnabled: true)
-
-        do {
-            let delegatedOverride: (@Sendable (
-                Date,
-                TimeInterval,
-                [String: String]) async -> ClaudeOAuthDelegatedRefreshCoordinator.Outcome)? = { _, _, _ in
-                _ = await delegatedCounter.increment()
-                return .attemptedSucceeded
-            }
-            let loadCredsOverride: (@Sendable (
-                [String: String],
-                Bool,
-                Bool) async throws -> ClaudeOAuthCredentials)? = { _, _, _ in
-                _ = await loadCounter.increment()
-                throw ClaudeOAuthCredentialsError.refreshDelegatedToClaudeCLI
-            }
-
-            _ = try await ClaudeOAuthKeychainPromptPreference.withTaskOverrideForTesting(.onlyOnUserAction) {
-                try await ProviderInteractionContext.$current.withValue(.userInitiated) {
-                    try await ClaudeUsageFetcher.$delegatedRefreshAttemptOverride.withValue(
-                        delegatedOverride,
-                        operation: {
-                            try await ClaudeUsageFetcher.$loadOAuthCredentialsOverride.withValue(
-                                loadCredsOverride,
-                                operation: {
-                                    try await fetcher.loadLatestUsage(model: "sonnet")
-                                })
-                        })
-                }
-            }
-            Issue.record("Expected delegated retry to fail when credentials remain expired")
-        } catch let error as ClaudeUsageError {
-            guard case let .oauthFailed(message) = error else {
-                Issue.record("Expected ClaudeUsageError.oauthFailed, got \(error)")
-                return
-            }
-            #expect(message.contains("delegated Claude CLI refresh"))
-        } catch {
-            Issue.record("Expected ClaudeUsageError, got \(error)")
-        }
-
-        #expect(await loadCounter.current() == 2)
-        #expect(await delegatedCounter.current() == 1)
-    }
-
-    @Test
-    func `oauth delegated retry auto mode cli unavailable fails fast`() async throws {
-        let loadCounter = AsyncCounter()
-        let delegatedCounter = AsyncCounter()
-
-        let fetcher = ClaudeUsageFetcher(
-            browserDetection: BrowserDetection(cacheTTL: 0),
-            environment: [:],
-            dataSource: .oauth,
-            oauthKeychainPromptCooldownEnabled: true)
-
-        let delegatedOverride: (@Sendable (Date, TimeInterval, [String: String]) async
-            -> ClaudeOAuthDelegatedRefreshCoordinator.Outcome)? = { _, _, _ in
-            _ = await delegatedCounter.increment()
-            return .cliUnavailable
-        }
-        let loadCredsOverride: (@Sendable (
-            [String: String],
-            Bool,
-            Bool) async throws -> ClaudeOAuthCredentials)? = { _, _, _ in
-            _ = await loadCounter.increment()
-            throw ClaudeOAuthCredentialsError.refreshDelegatedToClaudeCLI
-        }
-
-        do {
-            _ = try await ClaudeOAuthKeychainPromptPreference.withTaskOverrideForTesting(.onlyOnUserAction) {
-                try await ProviderInteractionContext.$current.withValue(.userInitiated) {
-                    try await ClaudeUsageFetcher.$delegatedRefreshAttemptOverride.withValue(
-                        delegatedOverride,
-                        operation: {
-                            try await ClaudeUsageFetcher.$loadOAuthCredentialsOverride.withValue(
-                                loadCredsOverride,
-                                operation: {
-                                    try await fetcher.loadLatestUsage(model: "sonnet")
-                                })
-                        })
-                }
-            }
-            Issue.record("Expected delegated retry to fail fast when CLI is unavailable")
-        } catch let error as ClaudeUsageError {
-            guard case let .oauthFailed(message) = error else {
-                Issue.record("Expected ClaudeUsageError.oauthFailed, got \(error)")
-                return
-            }
-            #expect(message.contains("Claude CLI is not available"))
-        } catch {
-            Issue.record("Expected ClaudeUsageError, got \(error)")
-        }
-
-        // Auto-mode: should not attempt a second credential load.
-        #expect(await loadCounter.current() == 1)
-        #expect(await delegatedCounter.current() == 1)
-    }
-
-    @Test
-    func `oauth delegated retry auto mode attempted failed then non interactive reload succeeds`() async throws {
-        let loadCounter = AsyncCounter()
-        let delegatedCounter = AsyncCounter()
-        let usageResponse = try Self.makeOAuthUsageResponse()
-
+        let usageResponse = try ClaudeFetcherTestFixture.oauthUsageResponse()
         final class FlagBox: @unchecked Sendable {
             var allowKeychainPromptFlags: [Bool] = []
         }
         let flags = FlagBox()
-
         let fetcher = ClaudeUsageFetcher(
             browserDetection: BrowserDetection(cacheTTL: 0),
             environment: [:],
             dataSource: .oauth,
-            oauthKeychainPromptCooldownEnabled: true)
-
-        let fetchOverride: (@Sendable (String, Bool) async throws -> OAuthUsageResponse)? = { _, _ in usageResponse }
-        let delegatedOverride: (@Sendable (Date, TimeInterval, [String: String]) async
-            -> ClaudeOAuthDelegatedRefreshCoordinator.Outcome)? = { _, _, _ in
-            _ = await delegatedCounter.increment()
-            return .attemptedFailed("no-change")
-        }
-        let loadCredsOverride: (@Sendable (
-            [String: String],
-            Bool,
-            Bool) async throws -> ClaudeOAuthCredentials)? = { _, allowKeychainPrompt, _ in
-            flags.allowKeychainPromptFlags.append(allowKeychainPrompt)
-            let call = await loadCounter.increment()
-            if call == 1 {
-                throw ClaudeOAuthCredentialsError.refreshDelegatedToClaudeCLI
+            oauthKeychainPromptCooldownEnabled: cooldownEnabled,
+            allowBackgroundDelegatedRefresh: backgroundDelegation)
+        let fetchOverride: @Sendable (String, Bool) async throws -> OAuthUsageResponse = { _, _ in usageResponse }
+        let delegatedOverride: @Sendable (Date, TimeInterval, [String: String]) async
+            -> ClaudeOAuthDelegatedRefreshCoordinator.Outcome = { _, _, _ in
+                _ = await delegatedCounter.increment()
+                return outcome
             }
-            return ClaudeOAuthCredentials(
-                accessToken: "fresh-token",
-                refreshToken: "refresh-token",
-                expiresAt: Date(timeIntervalSinceNow: 3600),
-                scopes: ["user:profile"],
-                rateLimitTier: nil)
-        }
-
+        let loadCredsOverride: @Sendable ([String: String], Bool, Bool) async throws
+            -> ClaudeOAuthCredentials = { _, allowKeychainPrompt, _ in
+                flags.allowKeychainPromptFlags.append(allowKeychainPrompt)
+                if await loadCounter.increment() == 1 {
+                    throw ClaudeOAuthCredentialsError.refreshDelegatedToClaudeCLI
+                }
+                return ClaudeOAuthCredentials(
+                    accessToken: "fresh-token",
+                    refreshToken: "refresh-token",
+                    expiresAt: Date(timeIntervalSinceNow: 3600),
+                    scopes: ["user:profile"],
+                    rateLimitTier: nil)
+            }
         let snapshot = try await ClaudeOAuthKeychainPromptPreference.withTaskOverrideForTesting(.onlyOnUserAction) {
-            try await ProviderInteractionContext.$current.withValue(.userInitiated) {
-                try await ClaudeUsageFetcher.$fetchOAuthUsageOverride.withValue(fetchOverride, operation: {
-                    try await ClaudeUsageFetcher.$delegatedRefreshAttemptOverride.withValue(
-                        delegatedOverride,
-                        operation: {
-                            try await ClaudeUsageFetcher.$loadOAuthCredentialsOverride
-                                .withValue(loadCredsOverride, operation: {
-                                    try await fetcher.loadLatestUsage(model: "sonnet")
-                                })
-                        })
-                })
+            try await ProviderInteractionContext.$current.withValue(interaction) {
+                try await self.fetchOAuth(
+                    fetcher: fetcher,
+                    usage: fetchOverride,
+                    delegated: delegatedOverride,
+                    credentials: loadCredsOverride)
             }
         }
-
         #expect(await loadCounter.current() == 2)
         #expect(await delegatedCounter.current() == 1)
-        #expect(snapshot.primary.usedPercent == 7)
-
+        #expect(snapshot.primary?.usedPercent == 7)
+        #expect(snapshot.secondary?.usedPercent == 21)
         #expect(flags.allowKeychainPromptFlags.count == 2)
-        #expect(flags.allowKeychainPromptFlags == [false, false])
+        #expect(flags.allowKeychainPromptFlags == expectedPromptFlags)
+        #expect(flags.allowKeychainPromptFlags.allSatisfy { $0 == (interaction == .userInitiated) })
     }
 
-    @Test
-    func `oauth delegated retry only on user action background suppresses delegation`() async throws {
+    @Test(arguments: [
+        (ClaudeOAuthDelegatedRefreshCoordinator.Outcome.attemptedSucceeded, 2, "delegated Claude CLI refresh"),
+        (.cliUnavailable, 1, "Claude CLI is not available"),
+    ])
+    func `delegated retry fails cleanly without excess credential loads`(
+        outcome: ClaudeOAuthDelegatedRefreshCoordinator.Outcome,
+        expectedLoads: Int,
+        expectedMessage: String) async throws
+    {
         let loadCounter = AsyncCounter()
         let delegatedCounter = AsyncCounter()
-
-        let fetcher = ClaudeUsageFetcher(
-            browserDetection: BrowserDetection(cacheTTL: 0),
-            environment: [:],
-            dataSource: .oauth,
-            oauthKeychainPromptCooldownEnabled: true)
-
-        let delegatedOverride: (@Sendable (
-            Date,
-            TimeInterval,
-            [String: String]) async -> ClaudeOAuthDelegatedRefreshCoordinator.Outcome)? = { _, _, _ in
-            _ = await delegatedCounter.increment()
-            return .attemptedSucceeded
-        }
-        let loadCredsOverride: (@Sendable (
-            [String: String],
-            Bool,
-            Bool) async throws -> ClaudeOAuthCredentials)? = { _, _, _ in
-            _ = await loadCounter.increment()
-            throw ClaudeOAuthCredentialsError.refreshDelegatedToClaudeCLI
-        }
-
+        let fetcher = Self.oauthFetcher()
+        let delegatedOverride: @Sendable (Date, TimeInterval, [String: String]) async
+            -> ClaudeOAuthDelegatedRefreshCoordinator.Outcome = { _, _, _ in
+                _ = await delegatedCounter.increment()
+                return outcome
+            }
+        let loadCredsOverride: @Sendable ([String: String], Bool, Bool) async throws
+            -> ClaudeOAuthCredentials = { _, _, _ in
+                _ = await loadCounter.increment()
+                throw ClaudeOAuthCredentialsError.refreshDelegatedToClaudeCLI
+            }
         do {
-            _ = try await ClaudeOAuthKeychainReadStrategyPreference.withTaskOverrideForTesting(
-                .securityFramework,
-                operation: {
-                    try await ClaudeOAuthKeychainPromptPreference.withTaskOverrideForTesting(.onlyOnUserAction) {
-                        try await ProviderInteractionContext.$current.withValue(.background) {
-                            try await ClaudeUsageFetcher.$delegatedRefreshAttemptOverride.withValue(
-                                delegatedOverride)
-                            {
-                                try await ClaudeUsageFetcher.$loadOAuthCredentialsOverride.withValue(
-                                    loadCredsOverride)
-                                {
-                                    try await fetcher.loadLatestUsage(model: "sonnet")
-                                }
-                            }
-                        }
-                    }
-                })
-            Issue.record("Expected delegated refresh to be suppressed in background")
+            _ = try await ClaudeOAuthKeychainPromptPreference.withTaskOverrideForTesting(.onlyOnUserAction) {
+                try await ProviderInteractionContext.$current.withValue(.userInitiated) {
+                    try await self.fetchOAuth(
+                        fetcher: fetcher,
+                        delegated: delegatedOverride,
+                        credentials: loadCredsOverride)
+                }
+            }
+            Issue.record("Expected delegated retry to fail")
         } catch let error as ClaudeUsageError {
             guard case let .oauthFailed(message) = error else {
                 Issue.record("Expected ClaudeUsageError.oauthFailed, got \(error)")
                 return
             }
-            #expect(message.contains("background repair is suppressed"))
-            #expect(message.contains("Click Refresh in the CodexBar menu"))
-            #expect(!message.contains("Open the CodexBar menu or"))
+            #expect(message.contains(expectedMessage))
         } catch {
             Issue.record("Expected ClaudeUsageError, got \(error)")
         }
-
-        #expect(await loadCounter.current() == 1)
-        #expect(await delegatedCounter.current() == 0)
+        #expect(await loadCounter.current() == expectedLoads)
+        #expect(await delegatedCounter.current() == 1)
     }
 
-    @Test
-    func `oauth delegated retry never background suppresses delegation even for CLI`() async throws {
+    @Test(arguments: [
+        (
+            ClaudeOAuthKeychainPromptMode.onlyOnUserAction,
+            false,
+            ["background repair is suppressed", "Click Refresh in the CodexBar menu"],
+            ["Open the CodexBar menu or"]),
+        (.never, true, ["Delegated refresh is disabled by 'never' keychain policy"], []),
+    ])
+    func `restrictive background prompt policies suppress delegated refresh`(
+        mode: ClaudeOAuthKeychainPromptMode,
+        backgroundDelegation: Bool,
+        expectedMessages: [String],
+        excludedMessages: [String]) async throws
+    {
         let loadCounter = AsyncCounter()
         let delegatedCounter = AsyncCounter()
-
         let fetcher = ClaudeUsageFetcher(
             browserDetection: BrowserDetection(cacheTTL: 0),
             environment: [:],
             dataSource: .oauth,
             oauthKeychainPromptCooldownEnabled: true,
-            allowBackgroundDelegatedRefresh: true)
-
-        let delegatedOverride: (@Sendable (
-            Date,
-            TimeInterval,
-            [String: String]) async -> ClaudeOAuthDelegatedRefreshCoordinator.Outcome)? = { _, _, _ in
-            _ = await delegatedCounter.increment()
-            return .attemptedSucceeded
-        }
-        let loadCredsOverride: (@Sendable (
-            [String: String],
-            Bool,
-            Bool) async throws -> ClaudeOAuthCredentials)? = { _, _, _ in
-            _ = await loadCounter.increment()
-            throw ClaudeOAuthCredentialsError.refreshDelegatedToClaudeCLI
-        }
-
+            allowBackgroundDelegatedRefresh: backgroundDelegation)
+        let delegatedOverride: @Sendable (Date, TimeInterval, [String: String]) async
+            -> ClaudeOAuthDelegatedRefreshCoordinator.Outcome = { _, _, _ in
+                _ = await delegatedCounter.increment()
+                return .attemptedSucceeded
+            }
+        let loadCredsOverride: @Sendable ([String: String], Bool, Bool) async throws
+            -> ClaudeOAuthCredentials = { _, _, _ in
+                _ = await loadCounter.increment()
+                throw ClaudeOAuthCredentialsError.refreshDelegatedToClaudeCLI
+            }
         do {
-            _ = try await ClaudeOAuthKeychainReadStrategyPreference.withTaskOverrideForTesting(
-                .securityFramework,
-                operation: {
-                    try await ClaudeOAuthKeychainPromptPreference.withTaskOverrideForTesting(.never) {
-                        try await ProviderInteractionContext.$current.withValue(.background) {
-                            try await ClaudeUsageFetcher.$delegatedRefreshAttemptOverride.withValue(
-                                delegatedOverride)
-                            {
-                                try await ClaudeUsageFetcher.$loadOAuthCredentialsOverride.withValue(
-                                    loadCredsOverride)
-                                {
-                                    try await fetcher.loadLatestUsage(model: "sonnet")
-                                }
-                            }
-                        }
+            _ = try await ClaudeOAuthKeychainReadStrategyPreference.withTaskOverrideForTesting(.securityFramework) {
+                try await ClaudeOAuthKeychainPromptPreference.withTaskOverrideForTesting(mode) {
+                    try await ProviderInteractionContext.$current.withValue(.background) {
+                        try await self.fetchOAuth(
+                            fetcher: fetcher,
+                            delegated: delegatedOverride,
+                            credentials: loadCredsOverride)
                     }
-                })
-            Issue.record("Expected delegated refresh to be suppressed for prompt policy 'never'")
+                }
+            }
+            Issue.record("Expected delegated refresh to be suppressed")
         } catch let error as ClaudeUsageError {
             guard case let .oauthFailed(message) = error else {
                 Issue.record("Expected ClaudeUsageError.oauthFailed, got \(error)")
                 return
             }
-            #expect(message.contains("Delegated refresh is disabled by 'never' keychain policy"))
+            for expected in expectedMessages {
+                #expect(message.contains(expected))
+            }
+            for excluded in excludedMessages {
+                #expect(!message.contains(excluded))
+            }
         } catch {
             Issue.record("Expected ClaudeUsageError, got \(error)")
         }
-
         #expect(await loadCounter.current() == 1)
         #expect(await delegatedCounter.current() == 0)
     }
@@ -392,12 +244,8 @@ struct ClaudeUsageTests {
         }
 
         let flags = FlagBox()
-        let usageResponse = try Self.makeOAuthUsageResponse()
-        let fetcher = ClaudeUsageFetcher(
-            browserDetection: BrowserDetection(cacheTTL: 0),
-            environment: [:],
-            dataSource: .oauth,
-            oauthKeychainPromptCooldownEnabled: true)
+        let usageResponse = try ClaudeFetcherTestFixture.oauthUsageResponse()
+        let fetcher = Self.oauthFetcher()
 
         let fetchOverride: (@Sendable (String, Bool) async throws -> OAuthUsageResponse)? = { _, _ in usageResponse }
         let loadCredsOverride: (@Sendable (
@@ -428,68 +276,7 @@ struct ClaudeUsageTests {
         }
 
         #expect(flags.allowKeychainPromptFlags == [false])
-        #expect(snapshot.primary.usedPercent == 7)
-    }
-
-    @Test
-    func `oauth delegated retry only on user action background allows delegation for CLI`() async throws {
-        let loadCounter = AsyncCounter()
-        let delegatedCounter = AsyncCounter()
-        let usageResponse = try Self.makeOAuthUsageResponse()
-
-        final class FlagBox: @unchecked Sendable {
-            var allowKeychainPromptFlags: [Bool] = []
-        }
-        let flags = FlagBox()
-
-        let fetcher = ClaudeUsageFetcher(
-            browserDetection: BrowserDetection(cacheTTL: 0),
-            environment: [:],
-            dataSource: .oauth,
-            oauthKeychainPromptCooldownEnabled: false,
-            allowBackgroundDelegatedRefresh: true)
-
-        let fetchOverride: (@Sendable (String, Bool) async throws -> OAuthUsageResponse)? = { _, _ in usageResponse }
-        let delegatedOverride: (@Sendable (
-            Date,
-            TimeInterval,
-            [String: String]) async -> ClaudeOAuthDelegatedRefreshCoordinator.Outcome)? = { _, _, _ in
-            _ = await delegatedCounter.increment()
-            return .attemptedSucceeded
-        }
-        let loadCredsOverride: (@Sendable (
-            [String: String],
-            Bool,
-            Bool) async throws -> ClaudeOAuthCredentials)? = { _, allowKeychainPrompt, _ in
-            flags.allowKeychainPromptFlags.append(allowKeychainPrompt)
-            let call = await loadCounter.increment()
-            if call == 1 {
-                throw ClaudeOAuthCredentialsError.refreshDelegatedToClaudeCLI
-            }
-            return ClaudeOAuthCredentials(
-                accessToken: "fresh-token",
-                refreshToken: "refresh-token",
-                expiresAt: Date(timeIntervalSinceNow: 3600),
-                scopes: ["user:profile"],
-                rateLimitTier: nil)
-        }
-
-        let snapshot = try await ClaudeOAuthKeychainPromptPreference.withTaskOverrideForTesting(.onlyOnUserAction) {
-            try await ProviderInteractionContext.$current.withValue(.background) {
-                try await ClaudeUsageFetcher.$fetchOAuthUsageOverride.withValue(fetchOverride) {
-                    try await ClaudeUsageFetcher.$delegatedRefreshAttemptOverride.withValue(delegatedOverride) {
-                        try await ClaudeUsageFetcher.$loadOAuthCredentialsOverride.withValue(loadCredsOverride) {
-                            try await fetcher.loadLatestUsage(model: "sonnet")
-                        }
-                    }
-                }
-            }
-        }
-
-        #expect(await loadCounter.current() == 2)
-        #expect(await delegatedCounter.current() == 1)
-        #expect(snapshot.primary.usedPercent == 7)
-        #expect(flags.allowKeychainPromptFlags.allSatisfy { !$0 })
+        #expect(snapshot.primary?.usedPercent == 7)
     }
 
     @Test
@@ -503,7 +290,7 @@ struct ClaudeUsageTests {
         let data = Data(json.utf8)
         let snap = ClaudeUsageFetcher.parse(json: data)
         #expect(snap != nil)
-        #expect(snap?.primary.usedPercent == 4)
+        #expect(snap?.primary?.usedPercent == 4)
         #expect(snap?.secondary == nil)
     }
 
@@ -580,7 +367,7 @@ struct ClaudeUsageTests {
 
     @Test
     func `live claude fetch PTY`() async throws {
-        guard ProcessInfo.processInfo.environment["LIVE_CLAUDE_FETCH"] == "1" else {
+        guard Self.allowsLiveClaudeFetch(environment: ProcessInfo.processInfo.environment) else {
             return
         }
         let fetcher = ClaudeUsageFetcher(browserDetection: BrowserDetection(cacheTTL: 0), dataSource: .cli)
@@ -590,15 +377,15 @@ struct ClaudeUsageTests {
             let weeklyUsed = snap.secondary?.usedPercent ?? -1
             let email = snap.accountEmail ?? "nil"
             let org = snap.accountOrganization ?? "nil"
-            print(
+            try print(
                 """
                 Live Claude usage (PTY):
-                session used \(snap.primary.usedPercent)%
+                session used \(#require(snap.primary).usedPercent)%
                 week used \(weeklyUsed)% 
                 opus \(opusUsed)% 
                 email \(email) org \(org)
                 """)
-            #expect(snap.primary.usedPercent >= 0)
+            #expect(try #require(snap.primary).usedPercent >= 0)
         } catch {
             // Dump raw CLI text captured via `script` to help debug.
             let raw = try Self.captureClaudeUsageRaw(timeout: 15)
@@ -638,35 +425,6 @@ struct ClaudeUsageTests {
     // MARK: - Web API tests
 
     @Test
-    func `live claude fetch web API`() async throws {
-        // Set LIVE_CLAUDE_WEB_FETCH=1 to run this test with real browser cookies
-        guard ProcessInfo.processInfo.environment["LIVE_CLAUDE_WEB_FETCH"] == "1" else {
-            return
-        }
-        let fetcher = ClaudeUsageFetcher(browserDetection: BrowserDetection(cacheTTL: 0), dataSource: .web)
-        let snap = try await fetcher.loadLatestUsage()
-        let weeklyUsed = snap.secondary?.usedPercent ?? -1
-        let opusUsed = snap.opus?.usedPercent ?? -1
-        print(
-            """
-            Live Claude usage (Web API):
-            session used \(snap.primary.usedPercent)%
-            week used \(weeklyUsed)%
-            opus \(opusUsed)%
-            login method: \(snap.loginMethod ?? "nil")
-            """)
-        #expect(snap.primary.usedPercent >= 0)
-    }
-
-    @Test
-    func `claude web API has session key check`() {
-        // Quick check that hasSessionKey returns a boolean (doesn't crash)
-        let hasKey = ClaudeWebAPIFetcher.hasSessionKey(browserDetection: BrowserDetection(cacheTTL: 0))
-        // We can't assert the value since it depends on the test environment
-        #expect(hasKey == true || hasKey == false)
-    }
-
-    @Test
     func `parses claude web API usage response`() throws {
         let json = """
         {
@@ -676,7 +434,7 @@ struct ClaudeUsageTests {
         }
         """
         let data = Data(json.utf8)
-        let parsed = try ClaudeWebAPIFetcher._parseUsageResponseForTesting(data)
+        let parsed = try ClaudeWebAPIFetcher.parseUsageResponse(data)
         #expect(parsed.sessionPercentUsed == 9)
         #expect(parsed.weeklyPercentUsed == 4)
         #expect(parsed.opusPercentUsed == 1)
@@ -692,7 +450,7 @@ struct ClaudeUsageTests {
         }
         """
         let data = Data(json.utf8)
-        let parsed = try ClaudeWebAPIFetcher._parseUsageResponseForTesting(data)
+        let parsed = try ClaudeWebAPIFetcher.parseUsageResponse(data)
         #expect(parsed.sessionPercentUsed == 9)
         #expect(parsed.weeklyPercentUsed == nil)
     }
@@ -708,7 +466,7 @@ struct ClaudeUsageTests {
         }
         """
         let data = Data(json.utf8)
-        let cost = ClaudeWebAPIFetcher._parseOverageSpendLimitForTesting(data)
+        let cost = ClaudeWebExtraUsageCost.parseOverageSpendLimit(data)
         #expect(cost != nil)
         #expect(cost?.currencyCode == "EUR")
         #expect(cost?.limit == 20)
@@ -727,7 +485,7 @@ struct ClaudeUsageTests {
         }
         """
         let data = Data(json.utf8)
-        let cost = ClaudeWebAPIFetcher._parseOverageSpendLimitForTesting(data)
+        let cost = ClaudeWebExtraUsageCost.parseOverageSpendLimit(data)
         #expect(cost?.currencyCode == "USD")
         #expect(cost?.limit == 123.45)
         #expect(cost?.used == 67.89)
@@ -741,7 +499,7 @@ struct ClaudeUsageTests {
         ]
         """
         let data = Data(json.utf8)
-        let org = try ClaudeWebAPIFetcher._parseOrganizationsResponseForTesting(data)
+        let org = try ClaudeWebAPIFetcher.parseOrganizationCandidates(data)[0]
         #expect(org.id == "org-123")
         #expect(org.name == "Example Org")
     }
@@ -755,7 +513,7 @@ struct ClaudeUsageTests {
         ]
         """
         let data = Data(json.utf8)
-        let org = try ClaudeWebAPIFetcher._parseOrganizationsResponseForTesting(data)
+        let org = try ClaudeWebAPIFetcher.parseOrganizationCandidates(data)[0]
         #expect(org.id == "org-chat")
         #expect(org.name == "Chat Org")
     }
@@ -769,7 +527,7 @@ struct ClaudeUsageTests {
         ]
         """
         let data = Data(json.utf8)
-        let org = try ClaudeWebAPIFetcher._parseOrganizationsResponseForTesting(data)
+        let org = try ClaudeWebAPIFetcher.parseOrganizationCandidates(data)[0]
         #expect(org.id == "org-hybrid")
         #expect(org.name == "Hybrid Org")
     }
@@ -792,7 +550,7 @@ struct ClaudeUsageTests {
         }
         """
         let data = Data(json.utf8)
-        let info = ClaudeWebAPIFetcher._parseAccountInfoForTesting(data, orgId: "org-123")
+        let info = ClaudeWebAPIFetcher.parseAccountInfo(data, orgId: "org-123")
         #expect(info?.email == "steipete@gmail.com")
         #expect(info?.loginMethod == "Claude Max 20x")
     }
@@ -823,7 +581,7 @@ struct ClaudeUsageTests {
         }
         """
         let data = Data(json.utf8)
-        let info = ClaudeWebAPIFetcher._parseAccountInfoForTesting(data, orgId: "org-123")
+        let info = ClaudeWebAPIFetcher.parseAccountInfo(data, orgId: "org-123")
         #expect(info?.loginMethod == "Claude Team")
     }
 
@@ -853,7 +611,7 @@ struct ClaudeUsageTests {
         }
         """
         let data = Data(json.utf8)
-        let info = ClaudeWebAPIFetcher._parseAccountInfoForTesting(data, orgId: nil)
+        let info = ClaudeWebAPIFetcher.parseAccountInfo(data, orgId: nil)
         #expect(info?.loginMethod == "Claude Enterprise")
     }
 
@@ -875,20 +633,36 @@ struct ClaudeUsageTests {
 }
 
 extension ClaudeUsageTests {
-    private static func makeOAuthUsageResponse() throws -> OAuthUsageResponse {
-        let json = """
-        {
-          "five_hour": { "utilization": 7, "resets_at": "2025-12-23T16:00:00.000Z" },
-          "seven_day": { "utilization": 21, "resets_at": "2025-12-29T23:00:00.000Z" }
+    private static func allowsLiveClaudeFetch(environment: [String: String]) -> Bool {
+        environment["LIVE_CLAUDE_FETCH"] == "1"
+            && environment[KeychainTestSafety.allowAccessEnvironmentKey] == "1"
+    }
+
+    @Test
+    func `live Claude PTY access requires both explicit opt ins`() {
+        let feature = "LIVE_CLAUDE_FETCH"
+        let access = KeychainTestSafety.allowAccessEnvironmentKey
+        let suppression = KeychainTestSafety.suppressAccessEnvironmentKey
+        let blockedEnvironments: [[String: String]] = [
+            [:],
+            [feature: "1"],
+            [access: "1"],
+            [feature: "1", suppression: "1"],
+            [feature: "1", access: "0"],
+            [feature: "1", access: "true"],
+            [feature: "true", access: "1"],
+        ]
+        for environment in blockedEnvironments {
+            #expect(Self.allowsLiveClaudeFetch(environment: environment) == false)
         }
-        """
-        return try ClaudeOAuthUsageFetcher._decodeUsageResponseForTesting(Data(json.utf8))
+        #expect(Self.allowsLiveClaudeFetch(environment: [feature: "1", access: "1"]))
+        #expect(Self.allowsLiveClaudeFetch(environment: [feature: "1", access: "1", suppression: "1"]))
     }
 }
 
 struct ClaudeOAuthUsageMappingTests {
     @Test
-    func `oauth usage falls back to weekly window when five hour is absent`() throws {
+    func `oauth usage keeps session absent when five hour is absent`() throws {
         let json = """
         {
           "seven_day": { "utilization": 42, "resets_at": "2025-12-29T23:00:00.000Z" },
@@ -897,14 +671,14 @@ struct ClaudeOAuthUsageMappingTests {
         """
         let snapshot = try ClaudeUsageFetcher._mapOAuthUsageForTesting(Data(json.utf8))
 
-        #expect(snapshot.primary.usedPercent == 42)
-        #expect(snapshot.primary.windowMinutes == 7 * 24 * 60)
+        #expect(snapshot.primary == nil)
         #expect(snapshot.secondary?.usedPercent == 42)
+        #expect(snapshot.secondary?.windowMinutes == 7 * 24 * 60)
         #expect(snapshot.opus?.usedPercent == 17)
     }
 
     @Test
-    func `oauth usage falls back when five hour has no utilization`() throws {
+    func `oauth usage keeps session absent when five hour has no utilization`() throws {
         let json = """
         {
           "five_hour": { "resets_at": "2025-12-23T16:00:00.000Z" },
@@ -913,8 +687,37 @@ struct ClaudeOAuthUsageMappingTests {
         """
         let snapshot = try ClaudeUsageFetcher._mapOAuthUsageForTesting(Data(json.utf8))
 
-        #expect(snapshot.primary.usedPercent == 9)
-        #expect(snapshot.primary.windowMinutes == 7 * 24 * 60)
+        #expect(snapshot.primary == nil)
+        #expect(snapshot.secondary?.usedPercent == 9)
+    }
+
+    @Test
+    func `oauth usage for weekly only max plan shows weekly without a session window`() throws {
+        // Captured Max 20x response with no five-hour window; availability follows the payload, not the plan name.
+        let json = """
+        {
+          "five_hour": null,
+          "seven_day": { "utilization": 0.0, "resets_at": "2026-11-09T16:59:59.902585+00:00" },
+          "seven_day_oauth_apps": null,
+          "seven_day_opus": null,
+          "seven_day_sonnet": null,
+          "extra_usage": { "is_enabled": false, "monthly_limit": null, "used_credits": null },
+          "limits": [
+            { "kind": "weekly_all", "group": "weekly", "percent": 0,
+              "resets_at": "2026-11-09T16:59:59.902585+00:00", "scope": null, "is_active": true }
+          ]
+        }
+        """
+        let snapshot = try ClaudeUsageFetcher._mapOAuthUsageForTesting(
+            Data(json.utf8),
+            rateLimitTier: "default_claude_max_20x",
+            subscriptionType: "max")
+        let usage = ClaudeOAuthFetchStrategy.snapshot(from: snapshot)
+
+        #expect(snapshot.primary == nil)
+        #expect(usage.primary == nil)
+        #expect(usage.secondary?.usedPercent == 0)
+        #expect(usage.secondary?.windowMinutes == 7 * 24 * 60)
     }
 
     @Test
@@ -927,7 +730,7 @@ struct ClaudeOAuthUsageMappingTests {
     }
 }
 
-@Suite(.serialized)
+@Suite(.serialized, ClaudeOAuthDefaultsFixtures())
 struct ClaudeAutoFetcherCharacterizationTests {
     private final class RequestLog: @unchecked Sendable {
         private var paths: [String] = []
@@ -958,14 +761,53 @@ struct ClaudeAutoFetcherCharacterizationTests {
         }
     }
 
-    private static func makeOAuthUsageResponse() throws -> OAuthUsageResponse {
-        let json = """
-        {
-          "five_hour": { "utilization": 7, "resets_at": "2025-12-23T16:00:00.000Z" },
-          "seven_day": { "utilization": 21, "resets_at": "2025-12-29T23:00:00.000Z" }
+    private static func fallbackWebResponse(_ request: URLRequest) throws -> (HTTPURLResponse, Data) {
+        let url = try #require(request.url)
+        switch url.path {
+        case "/api/organizations":
+            return Self.makeJSONResponse(
+                url: url,
+                body: #"[{"uuid":"org-123","name":"Test Org","capabilities":["chat"]}]"#)
+        case "/api/organizations/org-123/usage":
+            let body = """
+            {
+              "five_hour": { "utilization": 11, "resets_at": "2025-12-23T16:00:00.000Z" },
+              "seven_day": { "utilization": 22, "resets_at": "2025-12-29T23:00:00.000Z" },
+              "seven_day_opus": { "utilization": 33 }
+            }
+            """
+            return Self.makeJSONResponse(
+                url: url,
+                body: body)
+        case "/api/account":
+            let body = """
+            {
+              "email_address": "web@example.com",
+              "memberships": [
+                {
+                  "organization": {
+                    "uuid": "org-123",
+                    "name": "Test Org",
+                    "rate_limit_tier": "claude_max",
+                    "billing_type": "stripe"
+                  }
+                }
+              ]
+            }
+            """
+            return Self.makeJSONResponse(
+                url: url,
+                body: body)
+        case "/api/organizations/org-123/overage_spend_limit":
+            let body = """
+            {"monthly_credit_limit":5000,"currency":"USD","used_credits":1200,"is_enabled":true}
+            """
+            return Self.makeJSONResponse(
+                url: url,
+                body: body)
+        default:
+            return Self.makeJSONResponse(url: url, body: "{}", statusCode: 404)
         }
-        """
-        return try ClaudeOAuthUsageFetcher._decodeUsageResponseForTesting(Data(json.utf8))
     }
 
     private static func makeFakeClaudeCLI(logURL: URL) throws -> URL {
@@ -1010,44 +852,6 @@ struct ClaudeAutoFetcherCharacterizationTests {
         return scriptURL
     }
 
-    private func withNoOAuthCredentials<T>(operation: () async throws -> T) async rethrows -> T {
-        let missingCredentialsURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent("missing-claude-creds-\(UUID().uuidString).json")
-        return try await KeychainCacheStore.withServiceOverrideForTesting("rat-107-\(UUID().uuidString)") {
-            KeychainCacheStore.setTestStoreForTesting(true)
-            defer { KeychainCacheStore.setTestStoreForTesting(false) }
-            return try await ClaudeOAuthCredentialsStore.withIsolatedMemoryCacheForTesting {
-                try await ClaudeOAuthCredentialsStore.withIsolatedCredentialsFileTrackingForTesting {
-                    try await ClaudeOAuthCredentialsStore.withCredentialsURLOverrideForTesting(missingCredentialsURL) {
-                        try await ClaudeOAuthCredentialsStore.withKeychainAccessOverrideForTesting(true) {
-                            try await ClaudeOAuthCredentialsStore.withClaudeKeychainOverridesForTesting(
-                                data: nil,
-                                fingerprint: nil)
-                            {
-                                try await operation()
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    private func withClaudeWebStub<T>(
-        handler: @escaping (URLRequest) throws -> (HTTPURLResponse, Data),
-        operation: () async throws -> T) async rethrows -> T
-    {
-        let registered = URLProtocol.registerClass(ClaudeAutoFetcherStubURLProtocol.self)
-        ClaudeAutoFetcherStubURLProtocol.handler = handler
-        defer {
-            if registered {
-                URLProtocol.unregisterClass(ClaudeAutoFetcherStubURLProtocol.self)
-            }
-            ClaudeAutoFetcherStubURLProtocol.handler = nil
-        }
-        return try await operation()
-    }
-
     fileprivate static func makeJSONResponse(
         url: URL,
         body: String,
@@ -1063,7 +867,7 @@ struct ClaudeAutoFetcherCharacterizationTests {
 
     @Test
     func `app Auto prefers safe OAuth before CLI and web`() async throws {
-        let usageResponse = try Self.makeOAuthUsageResponse()
+        let usageResponse = try ClaudeFetcherTestFixture.oauthUsageResponse()
         let cliLogURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("claude-auto-cli-log-\(UUID().uuidString).txt")
         let log = InvocationLog(url: cliLogURL)
@@ -1081,7 +885,7 @@ struct ClaudeAutoFetcherCharacterizationTests {
 
         try await ClaudeCLISession.withIsolatedSessionForTesting {
             try await ClaudeCLIResolver.withResolvedBinaryPathOverrideForTesting(fakeCLI.path) {
-                try await self.withClaudeWebStub(handler: { request in
+                try await ClaudeFetcherTestFixture.withWebStub(handler: { request in
                     webRequests.append(request.url?.path ?? "<missing>")
                     let url = try #require(request.url)
                     return Self.makeJSONResponse(url: url, body: "{}")
@@ -1095,7 +899,7 @@ struct ClaudeAutoFetcherCharacterizationTests {
                             try await fetcher.loadLatestUsage(model: "sonnet")
                         })
 
-                    #expect(snapshot.primary.usedPercent == 7)
+                    #expect(snapshot.primary?.usedPercent == 7)
                     #expect(snapshot.secondary?.usedPercent == 21)
                     #expect(log.contents().isEmpty)
                     let requests = webRequests.current()
@@ -1124,7 +928,7 @@ struct ClaudeAutoFetcherCharacterizationTests {
 
         try await ClaudeCLISession.withIsolatedSessionForTesting {
             try await ClaudeCLIResolver.withResolvedBinaryPathOverrideForTesting(fakeCLI.path) {
-                try await self.withClaudeWebStub(handler: { request in
+                try await ClaudeFetcherTestFixture.withWebStub(handler: { request in
                     webRequests.append(request.url?.path ?? "<missing>")
                     let url = try #require(request.url)
                     return Self.makeJSONResponse(url: url, body: "{}")
@@ -1166,55 +970,8 @@ struct ClaudeAutoFetcherCharacterizationTests {
 
         try await ClaudeCLISession.withIsolatedSessionForTesting {
             try await ClaudeCLIResolver.withResolvedBinaryPathOverrideForTesting(fakeCLI.path) {
-                try await self.withNoOAuthCredentials {
-                    try await self.withClaudeWebStub(handler: { request in
-                        let url = try #require(request.url)
-                        switch url.path {
-                        case "/api/organizations":
-                            return Self.makeJSONResponse(
-                                url: url,
-                                body: #"[{"uuid":"org-123","name":"Test Org","capabilities":["chat"]}]"#)
-                        case "/api/organizations/org-123/usage":
-                            let body = """
-                            {
-                              "five_hour": { "utilization": 11, "resets_at": "2025-12-23T16:00:00.000Z" },
-                              "seven_day": { "utilization": 22, "resets_at": "2025-12-29T23:00:00.000Z" },
-                              "seven_day_opus": { "utilization": 33 }
-                            }
-                            """
-                            return Self.makeJSONResponse(
-                                url: url,
-                                body: body)
-                        case "/api/account":
-                            let body = """
-                            {
-                              "email_address": "web@example.com",
-                              "memberships": [
-                                {
-                                  "organization": {
-                                    "uuid": "org-123",
-                                    "name": "Test Org",
-                                    "rate_limit_tier": "claude_max",
-                                    "billing_type": "stripe"
-                                  }
-                                }
-                              ]
-                            }
-                            """
-                            return Self.makeJSONResponse(
-                                url: url,
-                                body: body)
-                        case "/api/organizations/org-123/overage_spend_limit":
-                            let body = """
-                            {"monthly_credit_limit":5000,"currency":"USD","used_credits":1200,"is_enabled":true}
-                            """
-                            return Self.makeJSONResponse(
-                                url: url,
-                                body: body)
-                        default:
-                            return Self.makeJSONResponse(url: url, body: "{}", statusCode: 404)
-                        }
-                    }, operation: {
+                try await ClaudeFetcherTestFixture.withNoOAuthCredentials {
+                    try await ClaudeFetcherTestFixture.withWebStub(handler: Self.fallbackWebResponse, operation: {
                         let snapshot = try await fetcher.loadLatestUsage(model: "sonnet")
 
                         #expect(snapshot.rawText != nil)
@@ -1240,52 +997,11 @@ struct ClaudeAutoFetcherCharacterizationTests {
 
         try await ClaudeCLISession.withIsolatedSessionForTesting {
             try await ClaudeCLIResolver.withResolvedBinaryPathOverrideForTesting(fakeCLI.path) {
-                try await self.withNoOAuthCredentials {
-                    try await self.withClaudeWebStub(handler: { request in
-                        let url = try #require(request.url)
-                        switch url.path {
-                        case "/api/organizations":
-                            return Self.makeJSONResponse(
-                                url: url,
-                                body: #"[{"uuid":"org-123","name":"Test Org","capabilities":["chat"]}]"#)
-                        case "/api/organizations/org-123/usage":
-                            let body = """
-                            {
-                              "five_hour": { "utilization": 11, "resets_at": "2025-12-23T16:00:00.000Z" },
-                              "seven_day": { "utilization": 22, "resets_at": "2025-12-29T23:00:00.000Z" },
-                              "seven_day_opus": { "utilization": 33 }
-                            }
-                            """
-                            return Self.makeJSONResponse(url: url, body: body)
-                        case "/api/account":
-                            let body = """
-                            {
-                              "email_address": "web@example.com",
-                              "memberships": [
-                                {
-                                  "organization": {
-                                    "uuid": "org-123",
-                                    "name": "Test Org",
-                                    "rate_limit_tier": "claude_max",
-                                    "billing_type": "stripe"
-                                  }
-                                }
-                              ]
-                            }
-                            """
-                            return Self.makeJSONResponse(url: url, body: body)
-                        case "/api/organizations/org-123/overage_spend_limit":
-                            let body = """
-                            {"monthly_credit_limit":5000,"currency":"USD","used_credits":1200,"is_enabled":true}
-                            """
-                            return Self.makeJSONResponse(url: url, body: body)
-                        default:
-                            return Self.makeJSONResponse(url: url, body: "{}", statusCode: 404)
-                        }
-                    }, operation: {
+                try await ClaudeFetcherTestFixture.withNoOAuthCredentials {
+                    try await ClaudeFetcherTestFixture.withWebStub(handler: Self.fallbackWebResponse, operation: {
                         let snapshot = try await fetcher.loadLatestUsage(model: "sonnet")
 
-                        #expect(snapshot.primary.usedPercent == 11)
+                        #expect(snapshot.primary?.usedPercent == 11)
                         #expect(snapshot.secondary?.usedPercent == 22)
                         #expect(snapshot.opus?.usedPercent == 33)
                         #expect(snapshot.accountEmail == "web@example.com")
@@ -1306,7 +1022,7 @@ struct ClaudeAutoFetcherCharacterizationTests {
             dataSource: .auto,
             manualCookieHeader: "foo=bar")
 
-        await self.withNoOAuthCredentials {
+        await ClaudeFetcherTestFixture.withNoOAuthCredentials {
             await ClaudeCLIResolver.withResolvedBinaryPathOverrideForTesting("/definitely/missing/claude") {
                 do {
                     _ = try await fetcher.loadLatestUsage(model: "sonnet")
@@ -1332,7 +1048,7 @@ struct ClaudeAutoFetcherCharacterizationTests {
             dataSource: .auto,
             manualCookieHeader: "foo=bar")
 
-        await self.withNoOAuthCredentials {
+        await ClaudeFetcherTestFixture.withNoOAuthCredentials {
             await ClaudeCLIResolver.withResolvedBinaryPathOverrideForTesting("/definitely/missing/claude") {
                 do {
                     _ = try await fetcher.loadLatestUsage(model: "sonnet")
@@ -1347,39 +1063,6 @@ struct ClaudeAutoFetcherCharacterizationTests {
     }
 }
 
-final class ClaudeAutoFetcherStubURLProtocol: URLProtocol {
-    private static let _handlerBox = LockIsolated<((URLRequest) throws -> (HTTPURLResponse, Data))?>(nil)
-    static var handler: ((URLRequest) throws -> (HTTPURLResponse, Data))? {
-        get { Self._handlerBox.value }
-        set { Self._handlerBox.setValue(newValue) }
-    }
-
-    override static func canInit(with request: URLRequest) -> Bool {
-        request.url?.host == "claude.ai"
-    }
-
-    override static func canonicalRequest(for request: URLRequest) -> URLRequest {
-        request
-    }
-
-    override func startLoading() {
-        guard let handler = Self.handler else {
-            self.client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
-            return
-        }
-        do {
-            let (response, data) = try handler(self.request)
-            self.client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-            self.client?.urlProtocol(self, didLoad: data)
-            self.client?.urlProtocolDidFinishLoading(self)
-        } catch {
-            self.client?.urlProtocol(self, didFailWithError: error)
-        }
-    }
-
-    override func stopLoading() {}
-}
-
 extension ClaudeAutoFetcherCharacterizationTests {
     @Test
     func `web fetcher uses configured target organization`() async throws {
@@ -1389,7 +1072,7 @@ extension ClaudeAutoFetcherCharacterizationTests {
             manualCookieHeader: "sessionKey=sk-ant-session-token",
             webOrganizationID: "org-team")
 
-        try await self.withClaudeWebStub(handler: { request in
+        try await ClaudeFetcherTestFixture.withWebStub(handler: { request in
             let url = try #require(request.url)
             switch url.path {
             case "/api/organizations":
@@ -1441,7 +1124,7 @@ extension ClaudeAutoFetcherCharacterizationTests {
         }, operation: {
             let snapshot = try await fetcher.loadLatestUsage(model: "sonnet")
 
-            #expect(snapshot.primary.usedPercent == 14)
+            #expect(snapshot.primary?.usedPercent == 14)
             #expect(snapshot.secondary?.usedPercent == 28)
             #expect(snapshot.accountOrganization == "Team Org")
             #expect(snapshot.accountEmail == "linked@example.com")
@@ -1460,9 +1143,7 @@ extension ClaudeUsageTests {
         ]
         """
         let data = Data(json.utf8)
-        let org = try ClaudeWebAPIFetcher._parseOrganizationsResponseForTesting(
-            data,
-            targetOrganizationID: "org-team")
+        let org = try ClaudeWebAPIFetcher.parseOrganizationCandidates(data, targetOrganizationID: "org-team")[0]
         #expect(org.id == "org-team")
         #expect(org.name == "Team")
     }
@@ -1471,7 +1152,7 @@ extension ClaudeUsageTests {
     func `oauth delegated retry experimental background respects only on user action suppression`() async throws {
         let loadCounter = AsyncCounter()
         let delegatedCounter = AsyncCounter()
-        let usageResponse = try Self.makeOAuthUsageResponse()
+        let usageResponse = try ClaudeFetcherTestFixture.oauthUsageResponse()
 
         let fetcher = ClaudeUsageFetcher(
             browserDetection: BrowserDetection(cacheTTL: 0),
@@ -1503,17 +1184,11 @@ extension ClaudeUsageTests {
                     try await ClaudeOAuthKeychainPromptPreference.withTaskOverrideForTesting(.onlyOnUserAction) {
                         try await ProviderInteractionContext.$current.withValue(.background) {
                             try await ClaudeUsageFetcher.$hasCachedCredentialsOverride.withValue(true) {
-                                try await ClaudeUsageFetcher.$fetchOAuthUsageOverride.withValue(fetchOverride) {
-                                    try await ClaudeUsageFetcher.$delegatedRefreshAttemptOverride.withValue(
-                                        delegatedOverride)
-                                    {
-                                        try await ClaudeUsageFetcher.$loadOAuthCredentialsOverride.withValue(
-                                            loadCredsOverride)
-                                        {
-                                            try await fetcher.loadLatestUsage(model: "sonnet")
-                                        }
-                                    }
-                                }
+                                try await self.fetchOAuth(
+                                    fetcher: fetcher,
+                                    usage: fetchOverride,
+                                    delegated: delegatedOverride,
+                                    credentials: loadCredsOverride)
                             }
                         }
                     }

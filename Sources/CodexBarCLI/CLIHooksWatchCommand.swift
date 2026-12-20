@@ -277,11 +277,15 @@ extension CodexBarCLI {
     /// end. `CLITerminationSignalMonitor` only flips a flag — it does not cancel the
     /// running task — so a single long `Task.sleep` would leave `hooks watch`
     /// appearing hung on SIGINT/SIGTERM/SIGHUP until the full interval elapsed.
-    static func sleepInterruptibly(interval: TimeInterval, stop: HooksWatchStopSignal) async {
+    static func sleepInterruptibly(
+        interval: TimeInterval,
+        stop: HooksWatchStopSignal,
+        sleep: (UInt64) async throws -> Void = { try await Task.sleep(nanoseconds: $0) }) async
+    {
         var remainingNanoseconds = UInt64((max(0, interval) * 1_000_000_000).rounded())
         while remainingNanoseconds > 0, !stop.isRequested {
             let sleepNanoseconds = min(remainingNanoseconds, Self.hooksWatchSleepTickNanoseconds)
-            try? await Task.sleep(nanoseconds: sleepNanoseconds)
+            try? await sleep(sleepNanoseconds)
             remainingNanoseconds -= sleepNanoseconds
         }
     }
@@ -315,6 +319,11 @@ extension CodexBarCLI {
             return .failure(CLIArgumentError(
                 "--interval must be at least \(Int(Self.hooksWatchMinimumInterval)) seconds."))
         }
+        // Use the same rounded nanosecond representation as sleepInterruptibly. A finite
+        // Double can still overflow UInt64 (or the startup banner's Int conversion).
+        guard UInt64(exactly: (parsed * 1_000_000_000).rounded()) != nil else {
+            return .failure(CLIArgumentError("--interval exceeds the supported sleep range."))
+        }
         return .success(parsed)
     }
 
@@ -328,7 +337,7 @@ extension CodexBarCLI {
         return parsed
     }
 
-    /// Validates explicit `--provider` names without consulting the config.
+    /// Validates explicit `--provider` names and `both`/`all` selections without consulting the config.
     ///
     /// Returns nil when no `--provider` was given, meaning the caller should fall
     /// back to the configured enabled providers. Kept config-free so argument errors
@@ -342,10 +351,10 @@ extension CodexBarCLI {
 
         var selected: [UsageProvider] = []
         for name in raw {
-            guard let provider = ProviderDescriptorRegistry.cliNameMap[name.lowercased()] else {
+            guard let selection = ProviderSelection(argument: name) else {
                 return .failure(CLIArgumentError("Unknown provider: \(name)"))
             }
-            if !selected.contains(provider) {
+            for provider in selection.asList where !selected.contains(provider) {
                 selected.append(provider)
             }
         }
@@ -372,15 +381,11 @@ final class HooksWatchStopSignal: @unchecked Sendable {
     private var requested = false
 
     func request() {
-        self.lock.lock()
-        self.requested = true
-        self.lock.unlock()
+        self.lock.withLock { self.requested = true }
     }
 
     var isRequested: Bool {
-        self.lock.lock()
-        defer { self.lock.unlock() }
-        return self.requested
+        self.lock.withLock { self.requested }
     }
 }
 
@@ -394,15 +399,6 @@ struct HooksWatchOptions: CommanderParsable {
     @Flag(name: .long("verbose"), help: "Print fetch diagnostics")
     var verbose: Bool = false
 
-    @Option(name: .long("format"), help: "Output format: text | json")
-    var format: OutputFormat?
-
-    @Flag(name: .long("json"), help: "Emit JSON")
-    var jsonShortcut: Bool = false
-
-    @Flag(name: .long("json-only"), help: "Emit JSON only (suppress non-JSON output)")
-    var jsonOnly: Bool = false
-
-    @Flag(name: .long("pretty"), help: "Pretty-print JSON output")
-    var pretty: Bool = false
+    @OptionGroup
+    var output: HooksOptions
 }

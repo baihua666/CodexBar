@@ -29,6 +29,15 @@ struct ClaudeSwapAccountMenuDisplay {
             ordinal: self.privacyOrdinal(for: account))
     }
 
+    static func costAccountLabel(
+        for key: String, ordinal: Int, accounts: [ProviderAccountUsageSnapshot], hidePersonalInfo: Bool) -> String
+    {
+        guard let account = accounts.first(where: { $0.localCostAccountKey == key }) else {
+            return L("claude_cost_unlisted_account", String(ordinal))
+        }
+        return self.label(for: account, hidePersonalInfo: hidePersonalInfo)
+    }
+
     static func activatesAccount(_ account: ProviderAccountUsageSnapshot) -> Bool {
         !account.isActive && account.canActivate
     }
@@ -40,7 +49,7 @@ struct ClaudeSwapAccountMenuDisplay {
 
     static func privacyOrdinal(for account: ProviderAccountUsageSnapshot) -> PersonalInfoRedactor.AccountOrdinal? {
         guard account.provider == .claude,
-              account.id.source == ClaudeSwapAccountProjection.sourceName,
+              ClaudeSwapAccountSource(identitySource: account.id.source) != nil,
               let number = Int(account.id.opaqueID)
         else { return nil }
         return PersonalInfoRedactor.AccountOrdinal(number)
@@ -50,7 +59,9 @@ struct ClaudeSwapAccountMenuDisplay {
         for account: ProviderAccountUsageSnapshot,
         planLabel: String?,
         adapterError: String?,
-        switchError: String?) -> UsageMenuCardContext
+        switchError: String?,
+        historySelection: PlanUtilizationHistorySelection? = nil,
+        includesStoredTokenCosts: Bool = false) -> UsageMenuCardContext
     {
         .account(.init(
             snapshot: account.snapshot,
@@ -58,12 +69,17 @@ struct ClaudeSwapAccountMenuDisplay {
                 accountError: account.error,
                 adapterError: adapterError,
                 switchError: switchError),
+            quotaRefreshFailed: account.usesLastKnownUsage || adapterError != nil,
             info: AccountInfo(email: account.displayLabel, plan: nil),
             privacyOrdinal: self.privacyOrdinal(for: account),
+            historySelection: historySelection,
             plan: .label(planLabel),
             planEmphasis: account.isActive ? .active : .none,
             lastKnownUsageCapturedAt: account.usesLastKnownUsage ? account.snapshot?.updatedAt : nil,
-            sourceLabel: ClaudeSwapAccountProjection.sourceLabel))
+            sourceLabel: ClaudeSwapAccountSource(identitySource: account.id.source)?.label
+                ?? ClaudeSwapAccountProjection.sourceLabel,
+            localCostAccountKey: account.localCostAccountKey,
+            includesStoredTokenCosts: includesStoredTokenCosts))
     }
 
     static func actionLabel(

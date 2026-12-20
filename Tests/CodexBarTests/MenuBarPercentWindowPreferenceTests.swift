@@ -1,10 +1,33 @@
-import CodexBarCore
 import Foundation
 import SwiftUI
 import Testing
 @testable import CodexBar
+@testable import CodexBarCore
 
 struct MenuBarPercentWindowPreferenceTests {
+    @Test
+    func `Antigravity picker names cadences instead of promising a model family`() throws {
+        let json = antigravityQuotaSummaryJSON(
+            geminiSession: 1, geminiWeekly: 0.91, claudeSession: 0.88, claudeWeekly: 0.89)
+        let snapshot = try AntigravityStatusProbe.parseQuotaSummaryResponse(Data(json.utf8)).toUsageSnapshot()
+        #expect(MenuBarPercentWindowPreference.session.label(for: .antigravity, snapshot: snapshot) == L("Session"))
+        #expect(MenuBarPercentWindowPreference.weekly.label(for: .antigravity, snapshot: snapshot) == L("Weekly"))
+        let windows = MenuBarLayoutSemanticWindowResolver.windows(provider: .antigravity, snapshot: snapshot)
+        #expect(windows.session?.remainingPercent.rounded() == 88)
+        #expect(windows.weekly?.remainingPercent.rounded() == 89)
+        let named = MenuBarLayoutNamedExtra.windows(provider: .antigravity, snapshot: snapshot)
+        #expect(named.first { $0.id == "antigravity-quota-summary-gemini-5h" }?.window.remainingPercent == 100)
+        #expect(named.first { $0.id == "antigravity-quota-summary-gemini-weekly" }?.window.remainingPercent == 91)
+        let layout = MenuBarLayout(lines: [
+            [.percent(window: .session), .windowResetCountdown(window: .session)],
+            [.percent(window: .weekly), .windowResetCountdown(window: .weekly)],
+        ])
+        #expect(MenuBarPercentWindowPreference.session.applied(to: layout).lines == [
+            [.percent(window: .session), .windowResetCountdown(window: .session)],
+            [.percent(window: .session), .windowResetCountdown(window: .weekly)],
+        ])
+    }
+
     @Test
     func `opencode monthly is available in both percentage controls before data arrives`() {
         #expect(MenuBarPercentWindowPreference.available(for: .opencodego)
@@ -246,7 +269,8 @@ struct MenuBarPercentWindowPreferenceTests {
     @Test
     func `picker stays hidden unless the global style is icon and percent`() {
         let layout = MenuBarLayout(lines: [[.icon, .percent(window: .automatic)]])
-        let options = MenuBarPercentWindowPreference.allCases
+        // Monthly Plan keeps the picker visible in every style; MistralMonthlyPlanPickerTests covers it.
+        let options = MenuBarPercentWindowPreference.standardChoices.filter { $0 != .monthlyPlan }
 
         #expect(MenuBarPercentWindowPreference.isVisible(
             iconStyle: .iconAndPercent,
@@ -270,7 +294,7 @@ struct MenuBarPercentWindowPreferenceTests {
     func `picker hides when session and weekly cannot apply`() {
         let layout = MenuBarLayout(lines: [[.icon, .percent(window: .automatic)]])
         let automaticOnly = MenuBarPercentWindowPreference.available(
-            metrics: ProviderMenuBarMetricCapabilities(supported: [.automatic, .monthlyPlan]))
+            metrics: ProviderMenuBarMetricCapabilities(supported: [.automatic, .extraUsage]))
 
         #expect(automaticOnly == [.automatic])
         #expect(MenuBarPercentWindowPreference.isVisible(
@@ -286,7 +310,7 @@ struct MenuBarPercentWindowPreferenceTests {
     @Test
     func `available options follow provider percent-window capabilities`() {
         let mistralLike = ProviderMenuBarMetricCapabilities(supported: [.automatic, .monthlyPlan])
-        #expect(MenuBarPercentWindowPreference.available(metrics: mistralLike) == [.automatic])
+        #expect(MenuBarPercentWindowPreference.available(metrics: mistralLike) == [.automatic, .monthlyPlan])
 
         let sessionOnlyPrimary = ProviderMenuBarMetricCapabilities(supported: [.automatic, .primary])
         #expect(MenuBarPercentWindowPreference.available(metrics: sessionOnlyPrimary) == [.automatic, .session])
@@ -298,7 +322,7 @@ struct MenuBarPercentWindowPreferenceTests {
 
         #expect(MenuBarPercentWindowPreference.available(
             metrics: .standard) == [.automatic, .session, .weekly])
-        #expect(MenuBarPercentWindowPreference.available(for: .mistral) == [.automatic, .session])
+        #expect(MenuBarPercentWindowPreference.available(for: .mistral) == [.automatic, .session, .monthlyPlan])
         #expect(MenuBarPercentWindowPreference.available(for: .openrouter) == [.automatic, .session])
         #expect(MenuBarPercentWindowPreference.available(for: .codex) == [.automatic, .session, .weekly])
         #expect(MenuBarPercentWindowPreference.isVisible(

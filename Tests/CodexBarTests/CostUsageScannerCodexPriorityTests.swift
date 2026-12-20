@@ -123,17 +123,17 @@ struct CostUsageScannerCodexPriorityTests {
         }
         defer { sqlite3_close(db) }
 
-        let coldQuery = CostUsageScanner._test_codexPriorityAccumulationQuery(
+        let coldQuery = CostUsageScanner.codexPriorityAccumulationPlan(
             db,
             lastRowID: 0,
-            coverageSinceEpoch: 1)
+            coverageSinceEpoch: 1).query
         let coldPlan = try Self.queryPlan(db: db, query: coldQuery, bindings: [1])
         #expect(coldPlan.contains { $0.contains("USING INDEX idx_logs_ts") })
 
-        let unboundedColdQuery = CostUsageScanner._test_codexPriorityAccumulationQuery(
+        let unboundedColdQuery = CostUsageScanner.codexPriorityAccumulationPlan(
             db,
             lastRowID: 0,
-            coverageSinceEpoch: 0)
+            coverageSinceEpoch: 0).query
         let unboundedColdPlan = try Self.queryPlan(
             db: db,
             query: unboundedColdQuery,
@@ -141,34 +141,37 @@ struct CostUsageScannerCodexPriorityTests {
         #expect(unboundedColdPlan.contains { $0.contains("USING INTEGER PRIMARY KEY") })
         #expect(!unboundedColdPlan.contains { $0.contains("USE TEMP B-TREE") })
 
-        let warmQuery = CostUsageScanner._test_codexPriorityAccumulationQuery(
+        let warmQuery = CostUsageScanner.codexPriorityAccumulationPlan(
             db,
             lastRowID: 1,
-            coverageSinceEpoch: 0)
+            coverageSinceEpoch: 0).query
         let warmPlan = try Self.queryPlan(db: db, query: warmQuery, bindings: [1, 0])
         #expect(warmPlan.contains { $0.contains("USING INTEGER PRIMARY KEY") })
 
         let anchorSelectionPlan = try Self.queryPlan(
             db: db,
-            query: CostUsageScanner._test_codexPriorityAnchorSelectionQuery(),
+            query: CostUsageScanner.codexPriorityAnchorSelectionQuery,
             bindings: [1])
         #expect(anchorSelectionPlan.contains { $0.contains("USING INTEGER PRIMARY KEY") })
 
         let anchorMinimumPlan = try Self.queryPlan(
             db: db,
-            query: CostUsageScanner._test_codexPriorityAnchorMinimumQuery(),
+            query: CostUsageScanner.codexPriorityAnchorMinimumQuery,
             bindings: [1])
         #expect(anchorMinimumPlan.contains { $0.contains("USING INTEGER PRIMARY KEY") })
 
         let anchorLookupPlan = try Self.queryPlan(
             db: db,
-            query: CostUsageScanner._test_codexPriorityAnchorLookupQuery(),
+            query: CostUsageScanner.codexPriorityAnchorLookupQuery,
             bindings: [1])
         #expect(anchorLookupPlan.contains { $0.contains("USING INTEGER PRIMARY KEY") })
     }
 
-    @Test
-    func `sqlite scan upgrades priority request alias with completed response model`() throws {
+    @Test(arguments: [
+        #"{"type":"response.completed","response":{"model":"completed-model","input":"private"}}"#,
+        #"{"type": "response.completed", "response": {"model": "completed-model"}}"#,
+    ])
+    func `sqlite scan resolves completed models from compact and spaced JSON`(completedJSON: String) throws {
         let env = try CostUsageTestEnvironment()
         defer { env.cleanup() }
         let dbURL = env.root.appendingPathComponent("logs_2.sqlite")
@@ -182,29 +185,7 @@ struct CostUsageScannerCodexPriorityTests {
             dbURL: dbURL,
             timestamp: "2026-05-10T12:00:01Z",
             body: "thread_id=thread turn.id=turn websocket event: "
-                + #"{"type":"response.completed","response":{"model":"completed-model","input":"private"}}"#)
-
-        let turns = CostUsageScanner.codexPriorityTurns(databaseURL: dbURL)
-
-        #expect(turns["turn"]?.model == "completed-model")
-    }
-
-    @Test
-    func `sqlite scan matches spaced completed response json`() throws {
-        let env = try CostUsageTestEnvironment()
-        defer { env.cleanup() }
-        let dbURL = env.root.appendingPathComponent("logs_2.sqlite")
-        try Self.createTestLogsDatabase(at: dbURL)
-        try Self.insertTestLog(
-            dbURL: dbURL,
-            timestamp: "2026-05-10T12:00:00Z",
-            body: "thread_id=thread turn.id=turn websocket request: "
-                + #"{"type":"response.create","model":"request-alias","service_tier":"priority"}"#)
-        try Self.insertTestLog(
-            dbURL: dbURL,
-            timestamp: "2026-05-10T12:00:01Z",
-            body: "thread_id=thread turn.id=turn websocket event: "
-                + #"{"type": "response.completed", "response": {"model": "completed-model"}}"#)
+                + completedJSON)
 
         let turns = CostUsageScanner.codexPriorityTurns(databaseURL: dbURL)
 
@@ -445,7 +426,7 @@ struct CostUsageScannerCodexPriorityTests {
             completedTurnIDInsertionOrder: [],
             completedTurnIDInsertionOrderStartIndex: 0)
 
-        #expect(!CostUsageScanner._test_accumulateCodexPriorityTurns(db, into: &state))
+        #expect(!CostUsageScanner.accumulateCodexPriorityTurns(db, into: &state))
     }
 
     @Test
@@ -746,6 +727,19 @@ struct CostUsageScannerCodexPriorityTests {
         case prepare
         case step
         case exec
+    }
+}
+
+extension CostUsageScanner {
+    static func codexPriorityTurns(
+        databaseURL: URL? = nil,
+        sinceDayKey: String? = nil,
+        untilDayKey: String? = nil) -> [String: CodexPriorityTurnMetadata]
+    {
+        self.resolveCodexPriorityTurns(
+            databaseURL: databaseURL,
+            sinceDayKey: sinceDayKey,
+            untilDayKey: untilDayKey).turns
     }
 }
 #endif

@@ -15,7 +15,7 @@ public protocol CodexWarmupServicing: Sendable {
 public struct CodexWarmupClient: CodexWarmupServicing {
     public let homePath: String
     public let workspaceID: String
-    private let baseEnvironment: [String: String]
+    @ProcessEnvironment private var baseEnvironment: [String: String]
 
     public init(
         homePath: String,

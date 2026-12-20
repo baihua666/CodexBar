@@ -11,7 +11,7 @@ struct CodexCLIWindowNormalizationTests {
             resetsAt: nil,
             resetDescription: nil)
 
-        let normalized = CodexRateWindowNormalizer._normalizeForTesting(primary: weekly, secondary: nil)
+        let normalized = CodexRateWindowNormalizer.normalize(primary: weekly, secondary: nil)
         #expect(normalized.primary == nil)
         #expect(normalized.secondary?.usedPercent == 5)
         #expect(normalized.secondary?.windowMinutes == 10080)
@@ -25,7 +25,7 @@ struct CodexCLIWindowNormalizationTests {
             resetsAt: nil,
             resetDescription: nil)
 
-        let normalized = CodexRateWindowNormalizer._normalizeForTesting(primary: session, secondary: nil)
+        let normalized = CodexRateWindowNormalizer.normalize(primary: session, secondary: nil)
         #expect(normalized.primary?.usedPercent == 31)
         #expect(normalized.primary?.windowMinutes == 300)
         #expect(normalized.secondary == nil)
@@ -44,7 +44,7 @@ struct CodexCLIWindowNormalizationTests {
             resetsAt: nil,
             resetDescription: nil)
 
-        let normalized = CodexRateWindowNormalizer._normalizeForTesting(primary: session, secondary: weekly)
+        let normalized = CodexRateWindowNormalizer.normalize(primary: session, secondary: weekly)
         #expect(normalized.primary?.usedPercent == 31)
         #expect(normalized.primary?.windowMinutes == 300)
         #expect(normalized.secondary?.usedPercent == 26)
@@ -64,7 +64,7 @@ struct CodexCLIWindowNormalizationTests {
             resetsAt: nil,
             resetDescription: nil)
 
-        let normalized = CodexRateWindowNormalizer._normalizeForTesting(primary: weekly, secondary: unknown)
+        let normalized = CodexRateWindowNormalizer.normalize(primary: weekly, secondary: unknown)
         #expect(normalized.primary?.usedPercent == 17)
         #expect(normalized.primary?.windowMinutes == 540)
         #expect(normalized.secondary?.usedPercent == 43)
@@ -169,58 +169,5 @@ struct CodexCLIWindowNormalizationTests {
             lastErrorDescription: UsageError.noRateLimitsFound.errorDescription)
 
         #expect(availability == .available)
-    }
-
-    @Test
-    func `maps weekly only status snapshot into secondary`() throws {
-        let status = CodexStatusSnapshot(
-            credits: nil,
-            fiveHourPercentLeft: nil,
-            weeklyPercentLeft: 95,
-            fiveHourResetDescription: nil,
-            weeklyResetDescription: "resets next week",
-            fiveHourResetsAt: nil,
-            weeklyResetsAt: nil,
-            rawText: "Weekly limit: 95% left")
-
-        let snapshot = try UsageFetcher._mapCodexStatusForTesting(status)
-        #expect(snapshot.primary == nil)
-        #expect(snapshot.secondary?.usedPercent == 5)
-        #expect(snapshot.secondary?.windowMinutes == 10080)
-    }
-
-    @Test
-    func `maps five hour only status snapshot into primary`() throws {
-        let status = CodexStatusSnapshot(
-            credits: nil,
-            fiveHourPercentLeft: 69,
-            weeklyPercentLeft: nil,
-            fiveHourResetDescription: "resets soon",
-            weeklyResetDescription: nil,
-            fiveHourResetsAt: nil,
-            weeklyResetsAt: nil,
-            rawText: "5h limit: 69% left")
-
-        let snapshot = try UsageFetcher._mapCodexStatusForTesting(status)
-        #expect(snapshot.primary?.usedPercent == 31)
-        #expect(snapshot.primary?.windowMinutes == 300)
-        #expect(snapshot.secondary == nil)
-    }
-
-    @Test
-    func `throws when status snapshot contains no windows`() {
-        let status = CodexStatusSnapshot(
-            credits: nil,
-            fiveHourPercentLeft: nil,
-            weeklyPercentLeft: nil,
-            fiveHourResetDescription: nil,
-            weeklyResetDescription: nil,
-            fiveHourResetsAt: nil,
-            weeklyResetsAt: nil,
-            rawText: "")
-
-        #expect(throws: UsageError.noRateLimitsFound) {
-            try UsageFetcher._mapCodexStatusForTesting(status)
-        }
     }
 }

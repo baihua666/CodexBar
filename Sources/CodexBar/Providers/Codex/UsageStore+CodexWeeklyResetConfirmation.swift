@@ -19,15 +19,6 @@ extension UsageStore {
         let confirmationSnapshot: UsageSnapshot?
     }
 
-    private struct CodexMissingWeeklyAdmissionInput {
-        let rawInitialSnapshot: UsageSnapshot
-        let previousSnapshot: UsageSnapshot?
-        let publicationBaseline: UsageSnapshot?
-        let missingWindowBackfillSnapshot: UsageSnapshot?
-        let publicationInitialOutcome: ProviderFetchOutcome
-        let pendingCandidate: CodexWeeklyResetPublicationCandidate?
-    }
-
     nonisolated static func codexOutcomeAdmittedForPublication(
         initialOutcome: ProviderFetchOutcome,
         previousSnapshot: UsageSnapshot?,
@@ -49,36 +40,41 @@ extension UsageStore {
             return CodexWeeklyResetPublicationAdmission(outcome: initialOutcome, pendingCandidate: candidateForRetry)
         }
         let rawInitialSnapshot = rawInitialResult.usage.scoped(to: .codex)
-        let publicationBaseline = [previousSnapshot, missingWindowBackfillSnapshot]
+        let cachedBaseline = [previousSnapshot, missingWindowBackfillSnapshot]
             .compactMap(\.self)
             .max { $0.updatedAt < $1.updatedAt }
-        let publicationInitialOutcome = if let missingWindowBackfillSnapshot {
-            initialOutcome.replacingUsage(Self.codexBackfillingResetWindows(
-                rawInitialSnapshot,
-                from: missingWindowBackfillSnapshot))
-        } else {
-            initialOutcome
+        let planBaseline = previousSnapshot ?? missingWindowBackfillSnapshot
+        let planChanged = Self.isExactCodexOAuthResult(rawInitialResult)
+            && rawInitialSnapshot.updatedAt > (cachedBaseline?.updatedAt ?? .distantFuture)
+            && Self.codexPlanChanged(from: planBaseline, to: rawInitialSnapshot)
+        // A new subscription has a different quota baseline, not evidence of a reset on the old plan.
+        let previousSnapshot = planChanged ? nil : previousSnapshot
+        let missingWindowBackfillSnapshot = planChanged ? nil : missingWindowBackfillSnapshot
+        let publicationBaseline = planChanged ? nil : cachedBaseline
+        if planChanged { candidateForRetry = nil }
+        let publicationInitialOutcome = initialOutcome.backfillingCodexResetWindows(from: missingWindowBackfillSnapshot)
+
+        func trace(confirmation: UsageSnapshot? = nil) -> CodexWeeklyResetPublicationTrace {
+            CodexWeeklyResetPublicationTrace(
+                previousSnapshot: previousSnapshot,
+                missingWindowBackfillSnapshot: missingWindowBackfillSnapshot,
+                publicationBaseline: publicationBaseline,
+                initialSnapshot: rawInitialSnapshot,
+                confirmationSnapshot: confirmation)
         }
 
         if CodexConsumerProjection.sourceRateWindow(for: .weekly, snapshot: rawInitialSnapshot) == nil {
-            return Self.codexMissingWeeklyAdmission(input: CodexMissingWeeklyAdmissionInput(
-                rawInitialSnapshot: rawInitialSnapshot,
-                previousSnapshot: previousSnapshot,
-                publicationBaseline: publicationBaseline,
-                missingWindowBackfillSnapshot: missingWindowBackfillSnapshot,
-                publicationInitialOutcome: publicationInitialOutcome,
-                pendingCandidate: candidateForRetry))
+            return self.codexMissingWeeklyAdmission(
+                trace: trace(), outcome: publicationInitialOutcome, pendingCandidate: candidateForRetry)
         }
 
         let initialDecision = CodexWeeklyResetConfirmation.initialDecision(
             previous: publicationBaseline,
             initial: rawInitialSnapshot)
-        Self.logCodexWeeklyResetInitialDecision(
-            initialDecision,
-            previousSnapshot: previousSnapshot,
-            missingWindowBackfillSnapshot: missingWindowBackfillSnapshot,
-            publicationBaseline: publicationBaseline,
-            initialSnapshot: rawInitialSnapshot)
+        if initialDecision != .publishInitial {
+            self.logCodexWeeklyResetPublicationDecision(
+                stage: "initial", decision: String(describing: initialDecision), trace: trace())
+        }
         switch initialDecision {
         case .publishInitial:
             return CodexWeeklyResetPublicationAdmission(
@@ -109,12 +105,7 @@ extension UsageStore {
                 stage: "delayedConfirmation",
                 decision: String(describing: evaluation.decision),
                 reason: evaluation.reason,
-                trace: CodexWeeklyResetPublicationTrace(
-                    previousSnapshot: previousSnapshot,
-                    missingWindowBackfillSnapshot: missingWindowBackfillSnapshot,
-                    publicationBaseline: publicationBaseline,
-                    initialSnapshot: rawInitialSnapshot,
-                    confirmationSnapshot: pendingCandidate.snapshot))
+                trace: trace(confirmation: pendingCandidate.snapshot))
             switch evaluation.decision {
             case .publishCurrent:
                 return CodexWeeklyResetPublicationAdmission(
@@ -140,12 +131,7 @@ extension UsageStore {
             return CodexWeeklyResetPublicationAdmission(outcome: nil, pendingCandidate: candidateForRetry)
         }
         let confirmationSnapshot = confirmationResult.usage.scoped(to: .codex)
-        let confirmationTrace = CodexWeeklyResetPublicationTrace(
-            previousSnapshot: previousSnapshot,
-            missingWindowBackfillSnapshot: missingWindowBackfillSnapshot,
-            publicationBaseline: publicationBaseline,
-            initialSnapshot: rawInitialSnapshot,
-            confirmationSnapshot: confirmationSnapshot)
+        let confirmationTrace = trace(confirmation: confirmationSnapshot)
         guard CodexIdentityResolver.normalizeEmail(rawInitialSnapshot.accountEmail(for: .codex)) ==
             CodexIdentityResolver.normalizeEmail(confirmationSnapshot.accountEmail(for: .codex))
         else {
@@ -168,15 +154,8 @@ extension UsageStore {
             trace: confirmationTrace)
         switch confirmationDecision {
         case .publishConfirmation:
-            if let missingWindowBackfillSnapshot {
-                return CodexWeeklyResetPublicationAdmission(
-                    outcome: confirmationOutcome.replacingUsage(Self.codexBackfillingResetWindows(
-                        confirmationSnapshot,
-                        from: missingWindowBackfillSnapshot)),
-                    pendingCandidate: nil)
-            }
             return CodexWeeklyResetPublicationAdmission(
-                outcome: confirmationOutcome,
+                outcome: confirmationOutcome.backfillingCodexResetWindows(from: missingWindowBackfillSnapshot),
                 pendingCandidate: nil)
         case .preservePrevious:
             let candidate = Self.makeCodexDelayedCandidate(
@@ -219,45 +198,30 @@ extension UsageStore {
     }
 
     private nonisolated static func codexMissingWeeklyAdmission(
-        input: CodexMissingWeeklyAdmissionInput) -> CodexWeeklyResetPublicationAdmission
+        trace: CodexWeeklyResetPublicationTrace,
+        outcome: ProviderFetchOutcome,
+        pendingCandidate: CodexWeeklyResetPublicationCandidate?) -> CodexWeeklyResetPublicationAdmission
     {
-        let rawInitialSnapshot = input.rawInitialSnapshot
-        let withheldSuccess: ProviderFetchResult? = if case let .success(result) = input.publicationInitialOutcome
-            .result
-        {
-            result
-        } else {
-            nil
-        }
-        guard rawInitialSnapshot.updatedAt.timeIntervalSinceReferenceDate.isFinite,
-              input.previousSnapshot.map({
-                  $0.updatedAt.timeIntervalSinceReferenceDate.isFinite &&
-                      rawInitialSnapshot.updatedAt > $0.updatedAt
+        let updatedAt = trace.initialSnapshot.updatedAt
+        let result = try? outcome.result.get()
+        let withheld = CodexWeeklyResetPublicationAdmission(
+            outcome: nil, pendingCandidate: pendingCandidate, withheldSuccess: result)
+        guard updatedAt.timeIntervalSinceReferenceDate.isFinite,
+              trace.previousSnapshot.map({
+                  $0.updatedAt.timeIntervalSinceReferenceDate.isFinite && updatedAt > $0.updatedAt
               }) ?? true,
-              input.missingWindowBackfillSnapshot.map({
-                  $0.updatedAt.timeIntervalSinceReferenceDate.isFinite &&
-                      rawInitialSnapshot.updatedAt >= $0.updatedAt
+              trace.missingWindowBackfillSnapshot.map({
+                  $0.updatedAt.timeIntervalSinceReferenceDate.isFinite && updatedAt >= $0.updatedAt
               }) ?? true
-        else {
-            return CodexWeeklyResetPublicationAdmission(
-                outcome: nil,
-                pendingCandidate: input.pendingCandidate,
-                withheldSuccess: withheldSuccess)
-        }
-        if CodexConsumerProjection.sourceRateWindow(for: .weekly, snapshot: input.publicationBaseline) != nil,
-           case let .success(publicationResult) = input.publicationInitialOutcome.result,
-           CodexConsumerProjection.sourceRateWindow(
-               for: .weekly,
-               snapshot: publicationResult.usage.scoped(to: .codex)) == nil
+        else { return withheld }
+
+        if CodexConsumerProjection.sourceRateWindow(for: .weekly, snapshot: trace.publicationBaseline) != nil,
+           let result,
+           CodexConsumerProjection.sourceRateWindow(for: .weekly, snapshot: result.usage.scoped(to: .codex)) == nil
         {
-            return CodexWeeklyResetPublicationAdmission(
-                outcome: nil,
-                pendingCandidate: input.pendingCandidate,
-                withheldSuccess: withheldSuccess)
+            return withheld
         }
-        return CodexWeeklyResetPublicationAdmission(
-            outcome: input.publicationInitialOutcome,
-            pendingCandidate: nil)
+        return CodexWeeklyResetPublicationAdmission(outcome: outcome, pendingCandidate: nil)
     }
 
     private nonisolated static func codexCandidateAfterPreservedInitial(
@@ -279,25 +243,6 @@ extension UsageStore {
             decision: String(describing: evaluation.decision),
             reason: evaluation.reason)
         return evaluation.decision == .discardCandidate ? nil : candidate
-    }
-
-    private nonisolated static func logCodexWeeklyResetInitialDecision(
-        _ decision: CodexWeeklyResetConfirmation.InitialDecision,
-        previousSnapshot: UsageSnapshot?,
-        missingWindowBackfillSnapshot: UsageSnapshot?,
-        publicationBaseline: UsageSnapshot?,
-        initialSnapshot: UsageSnapshot)
-    {
-        guard decision != .publishInitial else { return }
-        self.logCodexWeeklyResetPublicationDecision(
-            stage: "initial",
-            decision: String(describing: decision),
-            trace: CodexWeeklyResetPublicationTrace(
-                previousSnapshot: previousSnapshot,
-                missingWindowBackfillSnapshot: missingWindowBackfillSnapshot,
-                publicationBaseline: publicationBaseline,
-                initialSnapshot: initialSnapshot,
-                confirmationSnapshot: nil))
     }
 
     private nonisolated static func isExactCodexOAuthResult(_ result: ProviderFetchResult) -> Bool {
@@ -341,26 +286,15 @@ extension UsageStore {
         if let reason {
             metadata["reason"] = reason.rawValue
         }
-        Self.appendCodexWeeklyResetTrace(
-            snapshot: trace.previousSnapshot,
-            prefix: "previousSnapshot",
-            metadata: &metadata)
-        Self.appendCodexWeeklyResetTrace(
-            snapshot: trace.missingWindowBackfillSnapshot,
-            prefix: "missingWindowBackfillSnapshot",
-            metadata: &metadata)
-        Self.appendCodexWeeklyResetTrace(
-            snapshot: trace.publicationBaseline,
-            prefix: "publicationBaseline",
-            metadata: &metadata)
-        Self.appendCodexWeeklyResetTrace(
-            snapshot: trace.initialSnapshot,
-            prefix: "initial",
-            metadata: &metadata)
-        Self.appendCodexWeeklyResetTrace(
-            snapshot: trace.confirmationSnapshot,
-            prefix: "confirmation",
-            metadata: &metadata)
+        for (prefix, snapshot) in [
+            ("previousSnapshot", trace.previousSnapshot),
+            ("missingWindowBackfillSnapshot", trace.missingWindowBackfillSnapshot),
+            ("publicationBaseline", trace.publicationBaseline),
+            ("initial", trace.initialSnapshot),
+            ("confirmation", trace.confirmationSnapshot),
+        ] {
+            self.appendCodexWeeklyResetTrace(snapshot: snapshot, prefix: prefix, metadata: &metadata)
+        }
         metadata["initialConfirmationAccountMatches"] = Self.codexWeeklyResetCompatibility(
             snapshots: [trace.initialSnapshot, trace.confirmationSnapshot],
             value: { CodexIdentityResolver.normalizeEmail($0.accountEmail(for: .codex)) })

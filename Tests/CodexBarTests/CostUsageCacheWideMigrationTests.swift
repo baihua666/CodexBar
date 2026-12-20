@@ -5,12 +5,12 @@ import Testing
 #if canImport(SQLite3)
 @Suite(.serialized)
 struct CostUsageCacheWideMigrationTests {
-    @Test
-    func `cache wide migration preserves newest first queue ordering`() throws {
+    @Test(arguments: [false, true])
+    func `cache wide migration preserves newest ordering and discovered waiters`(pendingDiscovery: Bool) throws {
         let env = try CostUsageTestEnvironment()
         defer { env.cleanup() }
         let day = try env.makeLocalNoon(year: 2026, month: 5, day: 10)
-        let corpusSize = CostUsageScanner.codexCatchUpScanCandidateLimit + 1
+        let corpusSize = pendingDiscovery ? 600 : CostUsageScanner.codexCatchUpScanCandidateLimit + 1
         let fileURLs = try Self.writeSyntheticCorpus(env: env, day: day, fileCount: corpusSize)
         let oldestURL = try #require(fileURLs.first)
         let newestURL = try #require(fileURLs.last)
@@ -21,79 +21,43 @@ struct CostUsageCacheWideMigrationTests {
         }
 
         var options = Self.boundedOptions(env: env)
-        options.maxCodexScanDurationPerRefresh = nil
-        _ = CostUsageScanner.loadDailyReport(
+        if !pendingDiscovery { options.maxCodexScanDurationPerRefresh = nil }
+        _ = CostUsageControlledClockScanner.loadDailyReport(
             provider: .codex,
             since: day,
             until: day,
             now: day,
             options: options)
 
-        var migrationCache = CostUsageStoreAccess.read(cacheRoot: env.cacheRoot)
+        var migrationCache = CostUsageStoreAccess.read(cacheRoot: env.cacheRoot, home: env.codexStoreHome)
+        if pendingDiscovery {
+            #expect(migrationCache.codexActiveLookbackState?.pendingFilePaths.isEmpty == true)
+            #expect(migrationCache.codexActiveLookbackState?.currentWindowNextDayKeyByRoot?.isEmpty == false)
+        }
         migrationCache.codexPricingKey = "legacy-pricing-key"
-        CostUsageStoreAccess.replace(cacheRoot: env.cacheRoot, cache: migrationCache)
+        CostUsageStoreAccess.replace(cacheRoot: env.cacheRoot, home: env.codexStoreHome, cache: migrationCache)
 
         options.maxCodexScanDurationPerRefresh = 60
         let recorder = CostUsageScanner.CodexScanWorkRecorder()
         options.codexScanWorkRecorderForTesting = recorder
-        _ = CostUsageScanner.loadDailyReport(
+        _ = CostUsageControlledClockScanner.loadDailyReport(
             provider: .codex,
             since: day,
             until: day,
             now: day.addingTimeInterval(1),
             options: options)
 
-        let migratedCache = CostUsageStoreAccess.read(cacheRoot: env.cacheRoot)
+        let migratedCache = CostUsageStoreAccess.read(cacheRoot: env.cacheRoot, home: env.codexStoreHome)
         #expect(recorder.snapshot().codexFileScanAttempts == CostUsageScanner.codexCatchUpScanCandidateLimit)
         #expect(recorder.attemptedCodexFilePaths().contains(newestURL.path))
-        #expect(!recorder.attemptedCodexFilePaths().contains(oldestURL.path))
-        #expect(migratedCache.codexActiveLookbackState?.pendingFilePaths == [oldestURL.path])
-    }
-
-    @Test
-    func `cache wide migration preserves discovered waiters before reseeded files`() throws {
-        let env = try CostUsageTestEnvironment()
-        defer { env.cleanup() }
-        let day = try env.makeLocalNoon(year: 2026, month: 5, day: 10)
-        let corpusSize = 600
-        let fileURLs = try Self.writeSyntheticCorpus(env: env, day: day, fileCount: corpusSize)
-        let oldestURL = try #require(fileURLs.first)
-        let newestURL = try #require(fileURLs.last)
-        for (index, fileURL) in fileURLs.enumerated() {
-            try FileManager.default.setAttributes(
-                [.modificationDate: day.addingTimeInterval(TimeInterval(index))],
-                ofItemAtPath: fileURL.path)
+        #expect(recorder.attemptedCodexFilePaths().contains(oldestURL.path) == pendingDiscovery)
+        if pendingDiscovery {
+            #expect(migratedCache.codexActiveLookbackState?.pendingFilePaths.count
+                == corpusSize - CostUsageScanner.codexCatchUpScanCandidateLimit)
+            #expect(migratedCache.codexActiveLookbackState?.pendingFilePaths.contains(oldestURL.path) == false)
+        } else {
+            #expect(migratedCache.codexActiveLookbackState?.pendingFilePaths == [oldestURL.path])
         }
-
-        var options = Self.boundedOptions(env: env)
-        _ = CostUsageScanner.loadDailyReport(
-            provider: .codex,
-            since: day,
-            until: day,
-            now: day,
-            options: options)
-        var migrationCache = CostUsageStoreAccess.read(cacheRoot: env.cacheRoot)
-        #expect(migrationCache.codexActiveLookbackState?.pendingFilePaths.isEmpty == true)
-        #expect(migrationCache.codexActiveLookbackState?.currentWindowNextDayKeyByRoot?.isEmpty == false)
-        migrationCache.codexPricingKey = "legacy-pricing-key"
-        CostUsageStoreAccess.replace(cacheRoot: env.cacheRoot, cache: migrationCache)
-
-        let recorder = CostUsageScanner.CodexScanWorkRecorder()
-        options.codexScanWorkRecorderForTesting = recorder
-        _ = CostUsageScanner.loadDailyReport(
-            provider: .codex,
-            since: day,
-            until: day,
-            now: day.addingTimeInterval(1),
-            options: options)
-
-        let migratedCache = CostUsageStoreAccess.read(cacheRoot: env.cacheRoot)
-        #expect(recorder.snapshot().codexFileScanAttempts == CostUsageScanner.codexCatchUpScanCandidateLimit)
-        #expect(recorder.attemptedCodexFilePaths().contains(newestURL.path))
-        #expect(recorder.attemptedCodexFilePaths().contains(oldestURL.path))
-        #expect(migratedCache.codexActiveLookbackState?.pendingFilePaths.count
-            == corpusSize - CostUsageScanner.codexCatchUpScanCandidateLimit)
-        #expect(migratedCache.codexActiveLookbackState?.pendingFilePaths.contains(oldestURL.path) == false)
     }
 
     @Test(arguments: CacheWideMigrationCase.allCases)
@@ -115,14 +79,14 @@ struct CostUsageCacheWideMigrationTests {
         options.codexTraceDatabaseURL = traceDatabaseURL
         options.maxCodexScanDurationPerRefresh = nil
         options.preferNewestCodexSessionsFirst = false
-        _ = CostUsageScanner.loadDailyReport(
+        _ = CostUsageControlledClockScanner.loadDailyReport(
             provider: .codex,
             since: day,
             until: day,
             now: day,
             options: options)
 
-        var migrationCache = CostUsageStoreAccess.read(cacheRoot: env.cacheRoot)
+        var migrationCache = CostUsageStoreAccess.read(cacheRoot: env.cacheRoot, home: env.codexStoreHome)
         #expect(migrationCache.codexActiveLookbackState == nil)
         #expect(migrationCache.codexScanCatchUpPending == false)
         #expect(migrationCache.codexScanCompletedFiles == corpusSize)
@@ -153,19 +117,19 @@ struct CostUsageCacheWideMigrationTests {
                 body: "thread_id=migration-thread turn.id=migration-turn websocket request: "
                     + #"{"type":"response.create","model":"gpt-5.4","service_tier":"priority"}"#)
         }
-        CostUsageStoreAccess.replace(cacheRoot: env.cacheRoot, cache: migrationCache)
+        CostUsageStoreAccess.replace(cacheRoot: env.cacheRoot, home: env.codexStoreHome, cache: migrationCache)
 
         options.maxCodexScanDurationPerRefresh = 60
         let firstRecorder = CostUsageScanner.CodexScanWorkRecorder()
         options.codexScanWorkRecorderForTesting = firstRecorder
-        _ = CostUsageScanner.loadDailyReport(
+        _ = CostUsageControlledClockScanner.loadDailyReport(
             provider: .codex,
             since: day,
             until: day,
             now: day.addingTimeInterval(1),
             options: options)
         let firstMetrics = firstRecorder.snapshot()
-        let firstCache = CostUsageStoreAccess.read(cacheRoot: env.cacheRoot)
+        let firstCache = CostUsageStoreAccess.read(cacheRoot: env.cacheRoot, home: env.codexStoreHome)
         #expect(firstMetrics.codexCandidateSelectionVisits == CostUsageScanner.codexCatchUpScanCandidateLimit)
         #expect(firstMetrics.codexFileScanAttempts == CostUsageScanner.codexCatchUpScanCandidateLimit)
         #expect(firstMetrics.codexProgressAccountingVisits == 0)
@@ -183,14 +147,14 @@ struct CostUsageCacheWideMigrationTests {
 
         let secondRecorder = CostUsageScanner.CodexScanWorkRecorder()
         options.codexScanWorkRecorderForTesting = secondRecorder
-        _ = CostUsageScanner.loadDailyReport(
+        _ = CostUsageControlledClockScanner.loadDailyReport(
             provider: .codex,
             since: day,
             until: day,
             now: day.addingTimeInterval(2),
             options: options)
         let secondMetrics = secondRecorder.snapshot()
-        let secondCache = CostUsageStoreAccess.read(cacheRoot: env.cacheRoot)
+        let secondCache = CostUsageStoreAccess.read(cacheRoot: env.cacheRoot, home: env.codexStoreHome)
         #expect(secondMetrics.codexCandidateSelectionVisits
             == corpusSize - CostUsageScanner.codexCatchUpScanCandidateLimit)
         #expect(secondMetrics.codexFileScanAttempts
@@ -204,13 +168,13 @@ struct CostUsageCacheWideMigrationTests {
 
         let exactRecorder = CostUsageScanner.CodexScanWorkRecorder()
         options.codexScanWorkRecorderForTesting = exactRecorder
-        _ = CostUsageScanner.loadDailyReport(
+        _ = CostUsageControlledClockScanner.loadDailyReport(
             provider: .codex,
             since: day,
             until: day,
             now: day.addingTimeInterval(3),
             options: options)
-        let exactCache = CostUsageStoreAccess.read(cacheRoot: env.cacheRoot)
+        let exactCache = CostUsageStoreAccess.read(cacheRoot: env.cacheRoot, home: env.codexStoreHome)
         #expect(exactRecorder.snapshot().codexCandidateSelectionVisits == 0)
         #expect(exactRecorder.snapshot().codexFileScanAttempts == 0)
         #expect(exactRecorder.snapshot().codexProgressAccountingVisits == corpusSize)
@@ -227,14 +191,14 @@ struct CostUsageCacheWideMigrationTests {
         options.refreshMinIntervalSeconds = 60
         let warmRecorder = CostUsageScanner.CodexScanWorkRecorder()
         options.codexScanWorkRecorderForTesting = warmRecorder
-        _ = CostUsageScanner.loadDailyReport(
+        _ = CostUsageControlledClockScanner.loadDailyReport(
             provider: .codex,
             since: day,
             until: day,
             now: day.addingTimeInterval(4),
             options: options)
         let warmMetrics = warmRecorder.snapshot()
-        let warmCache = CostUsageStoreAccess.read(cacheRoot: env.cacheRoot)
+        let warmCache = CostUsageStoreAccess.read(cacheRoot: env.cacheRoot, home: env.codexStoreHome)
         #expect(warmMetrics.codexCandidateSelectionVisits == 0)
         #expect(warmMetrics.codexFileScanAttempts == 0)
         #expect(warmMetrics.codexProgressAccountingVisits == 0)

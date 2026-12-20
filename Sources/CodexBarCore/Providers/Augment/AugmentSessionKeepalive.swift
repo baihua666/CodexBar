@@ -1,9 +1,6 @@
 import Foundation
 
 #if os(macOS)
-import AppKit
-import UserNotifications
-
 /// Manages automatic session keepalive for Augment to prevent cookie expiration.
 ///
 /// This actor monitors cookie expiration and proactively refreshes the session
@@ -26,27 +23,54 @@ public final class AugmentSessionKeepalive {
 
     // MARK: - State
 
-    private var timerTask: Task<Void, Never>?
+    private(set) var timerTask: Task<Void, Never>?
+    private var refreshTasks: [UUID: Task<Void, Never>] = [:]
+    private var lifecycle = UUID()
+    private var stopped = false
+    private let dependencies: AugmentKeepaliveDependencies
     private var lastRefreshAttempt: Date?
     private var lastSuccessfulRefresh: Date?
-    private var isRefreshing = false
+    var isRefreshing: Bool {
+        !self.refreshTasks.isEmpty
+    }
+
     private let logger: ((String) -> Void)?
-    private var onSessionRecovered: (() async -> Void)?
+    private let onSessionRecovered: (() async -> Void)?
+    private let onLoginRequired: (() -> Void)?
 
     /// Track consecutive failures to stop retrying after too many failures
-    private var consecutiveFailures = 0
-    private let maxConsecutiveFailures = 3 // Stop after 3 failures
-    private var hasGivenUp = false
+    private(set) var consecutiveFailures = 0
+    private let maxConsecutiveFailures = 3
 
     // MARK: - Initialization
 
-    public init(logger: ((String) -> Void)? = nil, onSessionRecovered: (() async -> Void)? = nil) {
+    public convenience init(
+        logger: ((String) -> Void)? = nil,
+        onSessionRecovered: (() async -> Void)? = nil,
+        onLoginRequired: (() -> Void)? = nil)
+    {
+        self.init(
+            dependencies: .live,
+            logger: logger,
+            onSessionRecovered: onSessionRecovered,
+            onLoginRequired: onLoginRequired)
+    }
+
+    init(
+        dependencies: AugmentKeepaliveDependencies,
+        logger: ((String) -> Void)? = nil,
+        onSessionRecovered: (() async -> Void)? = nil,
+        onLoginRequired: (() -> Void)? = nil)
+    {
+        self.dependencies = dependencies
         self.logger = logger
         self.onSessionRecovered = onSessionRecovered
+        self.onLoginRequired = onLoginRequired
     }
 
     deinit {
         self.timerTask?.cancel()
+        self.refreshTasks.values.forEach { $0.cancel() }
     }
 
     // MARK: - Public API
@@ -57,6 +81,8 @@ public final class AugmentSessionKeepalive {
             self.log("Keepalive already running")
             return
         }
+        self.stopped = false
+        let lifecycle = self.lifecycle
 
         self.log("🚀 Starting Augment session keepalive")
         self.log(
@@ -69,21 +95,28 @@ public final class AugmentSessionKeepalive {
             "   - Min refresh interval: \(Int(self.minRefreshInterval))s "
                 + "(\(Self.durationDescription(seconds: self.minRefreshInterval)))")
 
-        self.timerTask = Task.detached(priority: .utility) { [weak self] in
+        let sleep = self.dependencies.sleep
+        let interval = self.checkInterval
+        self.timerTask = Task(priority: .utility) { @MainActor [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(self?.checkInterval ?? 300))
-                await self?.checkAndRefreshIfNeeded()
+                do { try await sleep(.seconds(interval)) } catch { return }
+                guard self?.canRun(lifecycle) == true else { return }
+                await self?.checkAndRefreshIfNeeded(lifecycle: lifecycle)
             }
         }
 
         self.log("✅ Keepalive timer started successfully")
     }
 
-    /// Stop the automatic session keepalive timer
+    /// Stop the timer and invalidate all work from this lifecycle.
     public func stop() {
         self.log("Stopping Augment session keepalive")
+        self.stopped = true
+        self.lifecycle = UUID()
         self.timerTask?.cancel()
         self.timerTask = nil
+        self.refreshTasks.values.forEach { $0.cancel() }
+        self.refreshTasks.removeAll()
     }
 
     /// Manually trigger a session refresh (bypasses rate limiting)
@@ -94,14 +127,22 @@ public final class AugmentSessionKeepalive {
 
     // MARK: - Private Implementation
 
-    private func checkAndRefreshIfNeeded() async {
+    private func canRun(_ lifecycle: UUID) -> Bool {
+        !self.stopped && self.lifecycle == lifecycle && !Task.isCancelled
+    }
+
+    private func requireActive(_ lifecycle: UUID) throws {
+        guard self.canRun(lifecycle) else { throw CancellationError() }
+    }
+
+    private func checkAndRefreshIfNeeded(lifecycle: UUID) async {
+        guard self.canRun(lifecycle) else { return }
         guard !self.isRefreshing else {
             self.log("Refresh already in progress, skipping check")
             return
         }
 
-        // Stop trying if we've given up
-        if self.hasGivenUp {
+        if self.consecutiveFailures >= self.maxConsecutiveFailures {
             self.log("⏸️ Keepalive has given up after \(self.maxConsecutiveFailures) consecutive failures")
             self.log("   User must manually log in to Augment and click 'Refresh Session'")
             return
@@ -118,16 +159,14 @@ public final class AugmentSessionKeepalive {
             }
         }
 
-        // Check if cookies are about to expire
-        let shouldRefresh = await self.shouldRefreshSession()
-        if shouldRefresh {
+        if self.shouldRefreshSession() {
             await self.performRefresh(forced: false)
         }
     }
 
-    private func shouldRefreshSession() async -> Bool {
+    private func shouldRefreshSession() -> Bool {
         do {
-            let session = try AugmentCookieImporter.importSession(logger: self.logger)
+            let session = try self.dependencies.importSession(self.logger)
 
             self.log("📊 Cookie Status Check:")
             self.log("   Total cookies: \(session.cookies.count)")
@@ -144,79 +183,81 @@ public final class AugmentSessionKeepalive {
                 }
             }
 
-            // Find the earliest expiration date among session cookies
-            let expirationDates = session.cookies.compactMap(\.expiresDate)
-
-            guard !expirationDates.isEmpty else {
-                // Session cookies (no expiration) - refresh periodically
+            guard let earliest = session.cookies.lazy.compactMap(\.expiresDate).min() else {
                 self.log("   All cookies are session cookies (no expiration dates)")
-                if let lastRefresh = self.lastSuccessfulRefresh {
-                    let timeSinceRefresh = Date().timeIntervalSince(lastRefresh)
-                    // Refresh every 30 minutes for session cookies
-                    if timeSinceRefresh > 1800 {
-                        self.log("   ⚠️ Need periodic refresh (\(Int(timeSinceRefresh))s since last refresh)")
-                        return true
-                    } else {
-                        self.log("   ✅ Recently refreshed (\(Int(timeSinceRefresh))s ago)")
-                        return false
-                    }
-                } else {
-                    // Never refreshed - do it now
+                guard let lastRefresh = self.lastSuccessfulRefresh else {
                     self.log("   ⚠️ Never refreshed - doing initial refresh")
                     return true
                 }
-            }
-
-            let earliestExpiration = expirationDates.min()!
-            let timeUntilExpiration = earliestExpiration.timeIntervalSinceNow
-            let expiringCookie = session.cookies.first { $0.expiresDate == earliestExpiration }
-
-            if timeUntilExpiration < self.refreshBufferSeconds {
-                self.log("   ⚠️ REFRESH NEEDED:")
-                self.log("      Earliest expiring cookie: \(expiringCookie?.name ?? "unknown")")
-                self.log("      Time until expiration: \(Int(timeUntilExpiration))s")
-                self.log("      Refresh threshold: \(Int(self.refreshBufferSeconds))s")
-                return true
-            } else {
-                self.log("   ✅ Session healthy:")
-                self.log("      Earliest expiring cookie: \(expiringCookie?.name ?? "unknown")")
-                self.log("      Time until expiration: \(Int(timeUntilExpiration))s")
+                let elapsed = Date().timeIntervalSince(lastRefresh)
+                if elapsed > 1800 {
+                    self.log("   ⚠️ Need periodic refresh (\(Int(elapsed))s since last refresh)")
+                    return true
+                }
+                self.log("   ✅ Recently refreshed (\(Int(elapsed))s ago)")
                 return false
             }
+
+            let timeUntilExpiration = earliest.timeIntervalSinceNow
+            let expiringCookie = session.cookies.first { $0.expiresDate == earliest }
+            let needsRefresh = timeUntilExpiration < self.refreshBufferSeconds
+            self.log(needsRefresh ? "   ⚠️ REFRESH NEEDED:" : "   ✅ Session healthy:")
+            self.log("      Earliest expiring cookie: \(expiringCookie?.name ?? "unknown")")
+            self.log("      Time until expiration: \(Int(timeUntilExpiration))s")
+            if needsRefresh {
+                self.log("      Refresh threshold: \(Int(self.refreshBufferSeconds))s")
+            }
+            return needsRefresh
         } catch {
             self.log("✗ Failed to check session: \(error.localizedDescription)")
             return false
         }
     }
 
-    private func performRefresh(forced: Bool) async {
-        self.isRefreshing = true
+    func performRefresh(forced: Bool) async {
+        let lifecycle = self.lifecycle
+        guard self.canRun(lifecycle) else { return }
+        let id = UUID()
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.refreshTasks.removeValue(forKey: id) }
+            guard self.canRun(lifecycle) else { return }
+            await self.performRefreshPass(forced: forced, lifecycle: lifecycle)
+        }
+        self.refreshTasks[id] = task
+        await withTaskCancellationHandler {
+            await task.value
+        } onCancel: {
+            task.cancel()
+        }
+    }
+
+    private func performRefreshPass(forced: Bool, lifecycle: UUID) async {
+        guard self.canRun(lifecycle) else { return }
         self.lastRefreshAttempt = Date()
-        defer { self.isRefreshing = false }
 
         self.log(forced ? "Performing forced session refresh..." : "Performing automatic session refresh...")
 
         // If this is a forced refresh (user clicked "Refresh Session"), reset failure tracking
         if forced {
             self.consecutiveFailures = 0
-            self.hasGivenUp = false
             self.log("🔄 Manual refresh - resetting failure tracking")
         }
 
         do {
             // Step 1: Ping the session endpoint to trigger cookie refresh
-            let refreshed = try await self.pingSessionEndpoint()
+            let refreshed = try await self.pingSessionEndpoint(lifecycle: lifecycle)
+            guard self.canRun(lifecycle) else { return }
 
             if refreshed {
                 // Step 2: Re-import cookies from browser
-                try await Task.sleep(for: .seconds(1)) // Brief delay for browser to update cookies
-                let newSession = try AugmentCookieImporter.importSession(logger: self.logger)
+                try await self.dependencies.sleep(.seconds(1)) // Brief delay for browser to update cookies
+                guard self.canRun(lifecycle) else { return }
+                let newSession = try self.dependencies.importSession(self.logger)
 
-                await AugmentSessionStore.shared.setCookies(newSession.cookies)
-                CookieHeaderCache.store(
-                    provider: .augment,
-                    cookieHeader: newSession.cookieHeader,
-                    sourceLabel: newSession.sourceLabel)
+                await self.dependencies.storeCookies(newSession.cookies)
+                guard self.canRun(lifecycle) else { return }
+                self.dependencies.cacheSession(newSession)
 
                 self.log(
                     "✅ Session refresh successful - imported \(newSession.cookies.count) cookies " +
@@ -225,7 +266,6 @@ public final class AugmentSessionKeepalive {
 
                 // Reset failure tracking on success
                 self.consecutiveFailures = 0
-                self.hasGivenUp = false
 
                 if let callback = self.onSessionRecovered {
                     self.log("🔄 Triggering usage refresh after session refresh")
@@ -233,139 +273,83 @@ public final class AugmentSessionKeepalive {
                 }
             } else {
                 self.log("⚠️ Session refresh returned no new cookies")
-                self.consecutiveFailures += 1
-                self.checkIfShouldGiveUp()
+                self.recordFailure()
             }
         } catch AugmentSessionKeepaliveError.sessionExpired {
+            guard self.canRun(lifecycle) else { return }
             self.log("🔐 Session expired - attempting automatic recovery...")
-            self.consecutiveFailures += 1
-
+            self.recordFailure()
             if self.consecutiveFailures >= self.maxConsecutiveFailures {
-                self.log("❌ Too many consecutive failures (\(self.consecutiveFailures)) - giving up")
-                self.log("   User must manually log in to Augment and click 'Refresh Session'")
-                self.hasGivenUp = true
-                self.notifyUserLoginRequired()
+                self.notifyUserLoginRequired(lifecycle: lifecycle)
             } else {
-                await self.attemptSessionRecovery()
+                await self.attemptSessionRecovery(lifecycle: lifecycle)
             }
         } catch {
+            guard self.canRun(lifecycle), !(error is CancellationError) else { return }
             self.log("✗ Session refresh failed: \(error.localizedDescription)")
-            self.consecutiveFailures += 1
-            self.checkIfShouldGiveUp()
+            self.recordFailure()
         }
     }
 
-    private func checkIfShouldGiveUp() {
+    private func recordFailure() {
+        self.consecutiveFailures += 1
         if self.consecutiveFailures >= self.maxConsecutiveFailures {
             self.log("❌ Too many consecutive failures (\(self.consecutiveFailures)) - giving up")
             self.log("   User must manually log in to Augment and click 'Refresh Session'")
-            self.hasGivenUp = true
-            self.notifyUserLoginRequired()
         }
     }
 
     /// Attempt to recover from an expired session by triggering browser re-authentication
-    private func attemptSessionRecovery() async {
+    private func attemptSessionRecovery(lifecycle: UUID) async {
+        guard self.canRun(lifecycle) else { return }
         self.log("🔄 Attempting automatic session recovery...")
         self.log("   Strategy: Open Augment dashboard to trigger browser re-auth")
 
-        #if os(macOS)
-        // Open the Augment dashboard in the default browser
-        // This will trigger the browser to re-authenticate if the user is still logged in
-        if let url = URL(string: "https://app.augmentcode.com") {
-            _ = await MainActor.run {
-                NSWorkspace.shared.open(url)
-            }
-            self.log("   ✅ Opened Augment dashboard in browser")
-            self.log("   ⏳ Waiting 5 seconds for browser to re-authenticate...")
+        self.dependencies.openDashboard()
+        self.log("   ✅ Opened Augment dashboard in browser")
+        self.log("   ⏳ Waiting 5 seconds for browser to re-authenticate...")
+        do { try await self.dependencies.sleep(.seconds(5)) } catch { return }
+        guard self.canRun(lifecycle) else { return }
 
-            // Wait for browser to potentially re-authenticate
-            try? await Task.sleep(for: .seconds(5))
-
-            // Try to import cookies again
-            do {
-                let newSession = try AugmentCookieImporter.importSession(logger: self.logger)
-                self.log("   ✅ Session recovery successful - imported \(newSession.cookies.count) cookies")
-                self.lastSuccessfulRefresh = Date()
-
-                // Verify the session is actually valid by pinging the API
-                let isValid = try await self.pingSessionEndpoint()
-                if isValid {
-                    self.log("   ✅ Session verified - recovery complete!")
-                    // Notify UsageStore to refresh Augment usage
-                    if let callback = self.onSessionRecovered {
-                        self.log("   🔄 Triggering usage refresh after successful recovery")
-                        await callback()
-                    }
-                } else {
-                    self.log("   ⚠️ Session imported but not yet valid - may need manual login")
-                    self.notifyUserLoginRequired()
+        do {
+            let newSession = try self.dependencies.importSession(self.logger)
+            self.log("   ✅ Session recovery successful - imported \(newSession.cookies.count) cookies")
+            self.lastSuccessfulRefresh = Date()
+            let isValid = try await self.pingSessionEndpoint(lifecycle: lifecycle)
+            guard self.canRun(lifecycle) else { return }
+            if isValid {
+                self.log("   ✅ Session verified - recovery complete!")
+                if let callback = self.onSessionRecovered {
+                    self.log("   🔄 Triggering usage refresh after successful recovery")
+                    await callback()
                 }
-            } catch {
-                self.log("   ✗ Session recovery failed: \(error.localizedDescription)")
-                self.log("   ℹ️ User needs to manually log in to Augment")
-                self.notifyUserLoginRequired()
-            }
-        }
-        #else
-        self.log("   ✗ Automatic recovery not supported on this platform")
-        #endif
-    }
-
-    /// Notify the user that they need to log in to Augment
-    private func notifyUserLoginRequired() {
-        #if os(macOS)
-        self.log("📢 Sending notification: Augment session expired")
-
-        Task {
-            let center = UNUserNotificationCenter.current()
-
-            // Request authorization if needed
-            do {
-                let granted = try await center.requestAuthorization(options: [.alert, .sound])
-                guard granted else {
-                    self.log("⚠️ Notification permission denied")
-                    return
-                }
-            } catch {
-                self.log("✗ Failed to request notification permission: \(error)")
                 return
             }
-
-            // Create notification content
-            let content = UNMutableNotificationContent()
-            content.title = "Augment Session Expired"
-            content.body = "Please log in to app.augmentcode.com to restore your session."
-            content.sound = .default
-
-            // Create trigger (deliver immediately)
-            let request = UNNotificationRequest(
-                identifier: "augment-session-expired-\(UUID().uuidString)",
-                content: content,
-                trigger: nil)
-
-            // Deliver notification
-            do {
-                try await center.add(request)
-                self.log("✅ Notification delivered successfully")
-            } catch {
-                self.log("✗ Failed to deliver notification: \(error)")
-            }
+            self.log("   ⚠️ Session imported but not yet valid - may need manual login")
+        } catch {
+            guard self.canRun(lifecycle), !(error is CancellationError) else { return }
+            self.log("   ✗ Session recovery failed: \(error.localizedDescription)")
+            self.log("   ℹ️ User needs to manually log in to Augment")
         }
-        #endif
+        self.notifyUserLoginRequired(lifecycle: lifecycle)
+    }
+
+    private func notifyUserLoginRequired(lifecycle: UUID) {
+        guard self.canRun(lifecycle) else { return }
+        self.onLoginRequired?()
     }
 
     /// Ping Augment's session endpoint to trigger cookie refresh
-    private func pingSessionEndpoint() async throws -> Bool {
+    private func pingSessionEndpoint(lifecycle: UUID) async throws -> Bool {
+        try self.requireActive(lifecycle)
         // Try to get current cookies first
-        let currentSession = try? AugmentCookieImporter.importSession(logger: self.logger)
+        let currentSession = try? self.dependencies.importSession(self.logger)
         guard let cookieHeader = currentSession?.cookieHeader else {
             self.log("No cookies available for session ping")
             return false
         }
 
         self.log("🔄 Attempting session refresh...")
-        self.log("   Cookies being sent: \(cookieHeader.prefix(100))...")
 
         // Try multiple endpoints - Augment might use different auth patterns
         let endpoints = [
@@ -377,6 +361,7 @@ public final class AugmentSessionKeepalive {
         var receivedUnauthorized = false
 
         for (index, urlString) in endpoints.enumerated() {
+            try self.requireActive(lifecycle)
             self.log("   Trying endpoint \(index + 1)/\(endpoints.count): \(urlString)")
 
             guard let sessionURL = URL(string: urlString) else { continue }
@@ -388,7 +373,8 @@ public final class AugmentSessionKeepalive {
             request.setValue("https://app.augmentcode.com", forHTTPHeaderField: "Referer")
 
             do {
-                let (data, response) = try await ProviderHTTPClient.shared.data(for: request)
+                let (data, response) = try await self.dependencies.send(request)
+                try self.requireActive(lifecycle)
 
                 guard let httpResponse = response as? HTTPURLResponse else {
                     self.log("   ✗ Invalid response type")
@@ -397,50 +383,33 @@ public final class AugmentSessionKeepalive {
 
                 self.log("   Response: HTTP \(httpResponse.statusCode)")
 
-                // Log Set-Cookie headers if present
-                if let setCookies = httpResponse.allHeaderFields["Set-Cookie"] as? String {
-                    self.log("   Set-Cookie headers received: \(setCookies.prefix(100))...")
-                }
-
-                if httpResponse.statusCode == 200 {
-                    // Check if we got a valid session response
-                    if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-                        self.log("   JSON response keys: \(json.keys.joined(separator: ", "))")
-
-                        if json["user"] != nil || json["email"] != nil || json["session"] != nil {
-                            self.log("   ✅ Valid session data found!")
-                            return true
-                        } else {
-                            self.log("   ⚠️ 200 OK but no session data in response")
-                            // Try next endpoint
-                            continue
-                        }
-                    } else {
+                switch httpResponse.statusCode {
+                case 200:
+                    guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
                         self.log("   ⚠️ 200 OK but response is not JSON")
-                        if let responseText = String(data: data, encoding: .utf8) {
-                            self.log("   Response text: \(responseText.prefix(200))...")
-                        }
                         continue
                     }
-                } else if httpResponse.statusCode == 401 {
+                    self.log("   JSON response keys: \(json.keys.joined(separator: ", "))")
+                    if json["user"] != nil || json["email"] != nil || json["session"] != nil {
+                        self.log("   ✅ Valid session data found!")
+                        return true
+                    }
+                    self.log("   ⚠️ 200 OK but no session data in response")
+                case 401:
                     self.log("   ✗ 401 Unauthorized - session expired")
                     receivedUnauthorized = true
-                    // Don't throw immediately - try all endpoints first
-                    continue
-                } else if httpResponse.statusCode == 404 {
+                case 404:
                     self.log("   ✗ 404 Not Found - trying next endpoint")
-                    continue
-                } else {
+                default:
                     self.log("   ✗ HTTP \(httpResponse.statusCode) - trying next endpoint")
-                    continue
                 }
             } catch {
+                guard self.canRun(lifecycle), !(error is CancellationError) else { throw CancellationError() }
                 self.log("   ✗ Request failed: \(error.localizedDescription)")
-                continue
             }
         }
 
-        // If we got 401 from all endpoints, the session is definitely expired
+        // Any 401 signals expiry if no endpoint validated the session.
         if receivedUnauthorized {
             self.log("⚠️ All endpoints returned 401 - session is expired")
             throw AugmentSessionKeepaliveError.sessionExpired

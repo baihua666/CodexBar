@@ -12,8 +12,8 @@ struct ClaudeWebEnterpriseUsageTests {
         }
         """
         let data = Data(json.utf8)
-        let parsed = try ClaudeWebAPIFetcher._parseUsageResponseForTesting(data)
-        #expect(parsed.sessionPercentUsed == 0)
+        let parsed = try ClaudeWebAPIFetcher.parseUsageResponse(data)
+        #expect(parsed.sessionPercentUsed == nil)
         #expect(parsed.weeklyPercentUsed == 42)
     }
 
@@ -30,9 +30,9 @@ struct ClaudeWebEnterpriseUsageTests {
         }
         """
         let data = Data(json.utf8)
-        let parsed = try ClaudeWebAPIFetcher._parseUsageResponseForTesting(data)
+        let parsed = try ClaudeWebAPIFetcher.parseUsageResponse(data)
 
-        #expect(parsed.sessionPercentUsed == 0)
+        #expect(parsed.sessionPercentUsed == nil)
         #expect(parsed.sessionResetsAt == nil)
         #expect(parsed.weeklyPercentUsed == nil)
         #expect(parsed.extraUsageCost?.used == 41.32)

@@ -1,0 +1,244 @@
+import CodexBarCore
+import Foundation
+
+@MainActor
+extension UsageStore {
+    private static let backfillMaxTimestampMismatch: TimeInterval = 5 * 60
+
+    func weeklyPace(
+        provider: UsageProvider,
+        window: RateWindow?,
+        dataConfidence: UsageDataConfidence,
+        now: Date = .init(),
+        minimumElapsedPercent: Double? = nil) -> UsagePace?
+    {
+        guard let window,
+              ProviderDescriptorRegistry.descriptor(for: provider).pace.allowsPace(dataConfidence: dataConfidence),
+              window.remainingPercent > 0 else { return nil }
+        let resolved: UsagePace?
+        let paceWindow = self.paceWindowForElapsedEligibility(provider: provider, window: window)
+        let workDays = self.settings.weeklyProgressWorkDays
+        // Provider-specific by design: only Codex's dashboard yields an account-scoped daily curve for learned pace;
+        // other providers use the generic linear window calculation.
+        if provider == .codex, self.settings.historicalTrackingEnabled {
+            // An explicit work-day schedule takes precedence over learned history.
+            if workDays == nil,
+               self.codexHistoricalDatasetAccountKey == self.codexOwnershipContext().canonicalKey,
+               let historical = CodexHistoricalPaceEvaluator.evaluate(
+                   window: window,
+                   now: now,
+                   dataset: self.codexHistoricalDataset)
+            {
+                resolved = historical
+            } else {
+                resolved = UsagePace.weekly(window: window, now: now, defaultWindowMinutes: 10080, workDays: workDays)
+            }
+        } else {
+            // Expand a monthly sentinel to the real calendar cycle before scoring. The menu card and the
+            // CLI both resolve first, so skipping it here would score a billing period as a flat 30 days
+            // and disagree with them — and a 31-day cycle would exceed the sentinel outright, dropping the
+            // pace for the first day of every long month. Resolution also gives a duration to a reset-dated
+            // window whose provider infers its month (Copilot), so it must run before the duration check.
+            // Generic providers must carry an explicit window duration. Using the 10080-minute fallback for
+            // windows without windowMinutes would fabricate a weekly pace for non-weekly windows
+            // (e.g. Factory monthly with only resetsAt).
+            guard paceWindow.windowMinutes != nil else { return nil }
+            resolved = UsagePace.weekly(
+                window: paceWindow,
+                now: now,
+                workDays: workDays)
+        }
+
+        guard let resolved else { return nil }
+        if resolved.expectedUsedPercent >= 3 { return resolved }
+        let elapsedFloorMet = minimumElapsedPercent.map { minimum in
+            (Self.windowElapsedPercent(window: paceWindow, now: now) ?? 0) >= minimum
+        } ?? false
+        return elapsedFloorMet ? resolved : nil
+    }
+
+    /// Signed pace delta (`+11%`, `-8%`, `0%`) for a menu-bar layout pace token, or nil when the window
+    /// carries no pace-capable metadata. Shared by the status item and the layout editor preview so both
+    /// resolve pace through the same historical/work-day settings as the menu card.
+    func menuBarLayoutPaceText(
+        provider: UsageProvider,
+        window: RateWindow?,
+        dataConfidence: UsageDataConfidence,
+        now: Date = .init(),
+        minimumElapsedPercent: Double? = nil)
+        -> String?
+    {
+        self.weeklyPace(
+            provider: provider,
+            window: window,
+            dataConfidence: dataConfidence,
+            now: now,
+            minimumElapsedPercent: minimumElapsedPercent)
+            .flatMap {
+                MenuBarDisplayText.paceText(pace: $0, reservePositive: self.settings.menuBarPaceReservePositive)
+            }
+    }
+
+    /// Rounded usage-ahead delta for colors and conditional predicates, independent of the display sign.
+    func menuBarLayoutPaceDelta(
+        provider: UsageProvider,
+        window: RateWindow?,
+        dataConfidence: UsageDataConfidence,
+        now: Date = .init(),
+        minimumElapsedPercent: Double? = nil)
+        -> Double?
+    {
+        self.weeklyPace(
+            provider: provider,
+            window: window,
+            dataConfidence: dataConfidence,
+            now: now,
+            minimumElapsedPercent: minimumElapsedPercent)
+            .map { $0.deltaPercent.rounded() }
+    }
+
+    /// A learned Codex curve can stay flat near the start of a weekly window even as the window
+    /// itself advances. The weekly menu token uses elapsed progress as an eligibility fallback,
+    /// while the returned pace still retains the learned expected-use value.
+    func paceWindowForElapsedEligibility(provider: UsageProvider, window: RateWindow) -> RateWindow {
+        // Provider-specific by design: Codex's consumer projection already resolves its historical window.
+        guard provider != .codex else { return window }
+        return ProviderDescriptorRegistry.descriptor(for: provider)
+            .pace
+            .resolvedResetWindowForPace(window)
+    }
+
+    nonisolated static func paceElapsedBoundary(
+        window: RateWindow,
+        minimumElapsedPercent: Double) -> Date?
+    {
+        guard minimumElapsedPercent > 0, let interval = self.paceInterval(window) else { return nil }
+        return interval.start.addingTimeInterval(interval.duration * minimumElapsedPercent / 100)
+    }
+
+    private nonisolated static func paceInterval(_ window: RateWindow) -> (start: Date, duration: TimeInterval)? {
+        guard let resetsAt = window.resetsAt, let minutes = window.windowMinutes, minutes > 0 else { return nil }
+        let duration = TimeInterval(minutes) * 60
+        return (resetsAt.addingTimeInterval(-duration), duration)
+    }
+
+    private static func windowElapsedPercent(window: RateWindow, now: Date) -> Double? {
+        guard let interval = self.paceInterval(window) else { return nil }
+        return min(100, max(0, now.timeIntervalSince(interval.start) / interval.duration * 100))
+    }
+
+    func recordCodexHistoricalSampleIfNeeded(snapshot: UsageSnapshot) {
+        guard self.settings.historicalTrackingEnabled else { return }
+        let projection = self.codexConsumerProjection(
+            surface: .liveCard,
+            snapshotOverride: snapshot,
+            now: snapshot.updatedAt)
+        guard let weekly = projection.rateWindow(for: .weekly) else { return }
+
+        let sampledAt = snapshot.updatedAt
+        let ownership = self.codexOwnershipContext(preferredEmail: snapshot.accountEmail(for: .codex))
+        let historyStore = self.historicalUsageHistoryStore
+        Task.detached(priority: .utility) { [weak self] in
+            _ = await historyStore.recordCodexWeekly(
+                window: weekly,
+                sampledAt: sampledAt,
+                accountKey: ownership.canonicalKey)
+            let dataset = await Self.loadHistoricalDataset(from: historyStore, ownership: ownership)
+            await MainActor.run { [weak self] in
+                self?.setCodexHistoricalDataset(dataset, accountKey: ownership.canonicalKey)
+            }
+        }
+    }
+
+    func refreshHistoricalDatasetIfNeeded() async {
+        if !self.settings.historicalTrackingEnabled {
+            self.setCodexHistoricalDataset(nil, accountKey: nil)
+            return
+        }
+        let ownership = self.codexOwnershipContext()
+        let dataset = await Self.loadHistoricalDataset(from: self.historicalUsageHistoryStore, ownership: ownership)
+        self.setCodexHistoricalDataset(dataset, accountKey: ownership.canonicalKey)
+        if let dashboard = self.openAIDashboard {
+            let authority = self.evaluateCodexDashboardAuthority(
+                dashboard: dashboard,
+                sourceKind: .liveWeb,
+                routingTargetEmail: self.lastOpenAIDashboardTargetEmail)
+            self.backfillCodexHistoricalFromDashboardIfNeeded(
+                dashboard,
+                authorityDecision: authority.decision,
+                attachedAccountEmail: self.codexDashboardAttachmentEmail(from: authority.input))
+        }
+    }
+
+    func backfillCodexHistoricalFromDashboardIfNeeded(
+        _ dashboard: OpenAIDashboardSnapshot,
+        authorityDecision: CodexDashboardAuthorityDecision,
+        attachedAccountEmail: String?)
+    {
+        guard self.settings.historicalTrackingEnabled,
+              authorityDecision.allowedEffects.contains(.historicalBackfill) else { return }
+        let usageBreakdown = OpenAIDashboardDailyBreakdown.removingSkillUsageServices(
+            from: dashboard.usageBreakdown)
+        guard !usageBreakdown.isEmpty else { return }
+
+        let codexSnapshot = self.snapshots[.codex]
+        let ownership = self.codexOwnershipContext(preferredEmail: attachedAccountEmail)
+        let referenceWindow: RateWindow
+        let calibrationAt: Date
+        if let dashboardWeekly = CodexReconciledState.fromAttachedDashboard(
+            snapshot: dashboard,
+            provider: .codex,
+            accountEmail: attachedAccountEmail,
+            accountPlan: nil)?
+            .weekly
+        {
+            referenceWindow = dashboardWeekly
+            calibrationAt = dashboard.updatedAt
+        } else if let codexSnapshot,
+                  let snapshotWeekly = self.codexConsumerProjection(
+                      surface: .liveCard,
+                      snapshotOverride: codexSnapshot,
+                      now: codexSnapshot.updatedAt).rateWindow(for: .weekly)
+        {
+            let mismatch = abs(codexSnapshot.updatedAt.timeIntervalSince(dashboard.updatedAt))
+            guard mismatch <= Self.backfillMaxTimestampMismatch else { return }
+            referenceWindow = snapshotWeekly
+            calibrationAt = min(codexSnapshot.updatedAt, dashboard.updatedAt)
+        } else {
+            return
+        }
+
+        let historyStore = self.historicalUsageHistoryStore
+        Task.detached(priority: .utility) { [weak self] in
+            _ = await historyStore.backfillCodexWeeklyFromUsageBreakdown(
+                usageBreakdown,
+                referenceWindow: referenceWindow,
+                now: calibrationAt,
+                accountKey: ownership.canonicalKey)
+            let dataset = await Self.loadHistoricalDataset(from: historyStore, ownership: ownership)
+            await MainActor.run { [weak self] in
+                self?.setCodexHistoricalDataset(dataset, accountKey: ownership.canonicalKey)
+            }
+        }
+    }
+
+    private nonisolated static func loadHistoricalDataset(
+        from historyStore: HistoricalUsageHistoryStore,
+        ownership: CodexOwnershipContext) async -> CodexHistoricalDataset?
+    {
+        await historyStore.loadCodexDataset(
+            canonicalAccountKey: ownership.canonicalKey,
+            canonicalEmailHashKey: ownership.hasAdjacentEmailScopeAmbiguity ? nil : ownership.canonicalEmailHashKey,
+            legacyEmailHash: ownership.hasAdjacentEmailScopeAmbiguity ? nil : ownership.historicalLegacyEmailHash,
+            hasAdjacentMultiAccountVeto: ownership.hasAdjacentMultiAccountVeto)
+    }
+
+    private func setCodexHistoricalDataset(_ dataset: CodexHistoricalDataset?, accountKey: String?) {
+        guard dataset != nil || self.codexHistoricalDataset != nil ||
+            self.codexHistoricalDatasetAccountKey != accountKey
+        else { return }
+        self.codexHistoricalDataset = dataset
+        self.codexHistoricalDatasetAccountKey = accountKey
+        self.historicalPaceRevision += 1
+    }
+}

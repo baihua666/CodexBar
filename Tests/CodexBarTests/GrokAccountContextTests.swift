@@ -1,5 +1,6 @@
 import Foundation
 import Testing
+@testable import CodexBar
 @testable import CodexBarCore
 
 struct GrokAccountContextTests {
@@ -265,13 +266,86 @@ struct GrokAccountContextTests {
         #expect(calls.value == (stage == "proxy" ? ["proxy"] : ["proxy", stage]))
     }
 
+    @Test
+    func `missing RPC billing retains local tokens through the proxy fallback`() async throws {
+        // Keep the CLI settings request offline even when this routing regression fails.
+        URLProtocol.registerClass(GrokAccountFixtureURLProtocol.self)
+        defer { URLProtocol.unregisterClass(GrokAccountFixtureURLProtocol.self) }
+        let fixture = try GrokAccountFixture()
+        defer { fixture.remove() }
+        try fixture.write(account: "a")
+        let context = fixture.context(sourceMode: .auto, includeOptionalUsage: false)
+        let binary = try #require(context.env["GROK_CLI_PATH"])
+        let script = """
+        #!/bin/sh
+        if [ "$1" = "usage" ]; then
+            printf '%s\\n' '{"status":"ok","period":"weekly","usedPercent":90,"partialFailure":null}'
+            exit 0
+        fi
+        if [ "$1" = "--version" ]; then
+            printf '%s\\n' 'grok synthetic-version'
+            exit 0
+        fi
+        IFS= read -r initialize_request
+        printf '%s\\n' '{"jsonrpc":"2.0","id":1,"result":{}}'
+        IFS= read -r billing_request || exit 0
+        printf '%s\\n' '{"jsonrpc":"2.0","id":2,"error":{"code":-32601,"message":"Method not found"}}'
+        """
+        try script.write(toFile: binary, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: binary)
+        let session = fixture.home.appendingPathComponent("sessions/project/session", isDirectory: true)
+        try FileManager.default.createDirectory(at: session, withIntermediateDirectories: true)
+        try Data("""
+        {"totalTokensBeforeCompaction":40,"contextTokensUsed":2,"primaryModelId":"example-model"}
+        """.utf8).write(to: session.appendingPathComponent("signals.json"))
+        let artifact = session.appendingPathComponent("artifacts/nested-session")
+        try FileManager.default.createDirectory(at: artifact, withIntermediateDirectories: true)
+        try Data(#"{"contextTokensUsed":900,"primaryModelId":"artifact-model"}"#.utf8)
+            .write(to: artifact.appendingPathComponent("signals.json"))
+        var web = GrokWebFetchStrategy()
+        web.remainingResetsLookup = { _, _, _ in .empty }
+        let oauth = GrokOAuthFetchStrategy(
+            proxyBilling: { _ in GrokWebBillingSnapshot(usedPercent: 37, resetsAt: nil) },
+            grpcBilling: { _ in
+                Issue.record("Known proxy usage does not need gRPC enrichment")
+                throw GrokWebBillingError.invalidResponse
+            },
+            webStrategy: web,
+            settingsTier: { _ in nil })
+        let pipeline = ProviderFetchPipeline(resolveStrategies: { _ in [GrokCLIFetchStrategy(), oauth] })
+        let outcome = await pipeline.fetch(context: context, provider: .grok)
+        let result = try outcome.result.get()
+
+        #expect(outcome.attempts.count == 2)
+        #expect(outcome.attempts.first?.wasAvailable == true)
+        #expect(outcome.attempts.first?.errorDescription?.contains("Method not found") == true)
+        #expect(result.sourceLabel == "grok-cli-proxy")
+        #expect(result.usage.primary?.usedPercent == 37)
+        let history = try #require(result.usage.costUsage)
+        #expect(history.last30DaysTokens == 42)
+        #expect(history.daily.map(\.totalTokens) == [42])
+        #expect(history.daily.map(\.requestCount) == [1])
+        #expect(history.daily.map(\.modelsUsed) == [["example-model"]])
+        #expect(history.last30DaysCostUSD == nil)
+        #expect(history.costProvenance == .unknown)
+        let model = SpendDashboardModel.build(
+            inputs: [.init(provider: .grok, displayName: "Grok", snapshot: history)],
+            requestedDays: 30,
+            now: history.updatedAt)
+        let shared = try #require(ShareStatsBuilder.make(model: model))
+        #expect(shared.providers.map(\.provider) == [.grok])
+        #expect(shared.providers.first?.totalTokens == 42)
+        #expect(shared.providers.first?.estimatedCost == nil)
+        // Usage JSON intentionally omits live-only history; its absence is not evidence of lost app data.
+        let data = try JSONEncoder().encode(result.usage)
+        let json = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        #expect(json["costUsage"] == nil)
+    }
+
     private static func expectAccountA(_ credentials: GrokCredentials?) {
         #expect(credentials?.accessToken == "fake-token-a")
-        #expect(credentials?.refreshToken == "fake-refresh-a")
         #expect(credentials?.email == "a@example.com")
         #expect(credentials?.teamId == "team-a")
-        #expect(credentials?.userId == "user-a")
-        #expect(credentials?.scope == "https://auth.x.ai::fake-client")
         #expect(credentials?.authMode == "oidc")
         #expect(credentials?.isExpired == false)
     }
@@ -279,7 +353,7 @@ struct GrokAccountContextTests {
 
 extension GrokWebFetchStrategy {
     static var isolated: Self {
-        Self(localSummary: { _ in nil }, cliVersion: { _ in nil }, remainingResetsLookup: { _, _, _ in .empty })
+        Self(localSummary: { _ in nil }, remainingResetsLookup: { _, _, _ in .empty })
     }
 }
 
@@ -312,7 +386,10 @@ private struct GrokAccountFixture: Sendable {
         try? FileManager.default.removeItem(at: self.home)
     }
 
-    func context(sourceMode: ProviderSourceMode = .oauth) -> ProviderFetchContext {
+    func context(
+        sourceMode: ProviderSourceMode = .oauth,
+        includeOptionalUsage: Bool = true) -> ProviderFetchContext
+    {
         #if os(macOS)
         let browserDetection = BrowserDetection(
             homeDirectory: self.home.path,
@@ -330,16 +407,12 @@ private struct GrokAccountFixture: Sendable {
             "GROK_CLI_PATH": self.home.appendingPathComponent("missing-grok").path,
             "PATH": self.home.path,
         ]
-        return ProviderFetchContext(
+        return ProviderFetchTestFixture.make(
             runtime: .cli,
             sourceMode: sourceMode,
             includeCredits: true,
-            webTimeout: 1,
-            webDebugDumpHTML: false,
-            verbose: false,
+            includeOptionalUsage: includeOptionalUsage,
             env: environment,
-            settings: nil,
-            fetcher: UsageFetcher(environment: environment),
             claudeFetcher: ClaudeUsageFetcher(browserDetection: browserDetection),
             browserDetection: browserDetection)
     }
@@ -368,4 +441,18 @@ private actor GrokBillingGate {
         self.continuation?.resume()
         self.continuation = nil
     }
+}
+
+private final class GrokAccountFixtureURLProtocol: URLProtocol {
+    override static func canInit(with request: URLRequest) -> Bool {
+        request.value(forHTTPHeaderField: "Authorization") == "Bearer fake-token-a"
+    }
+
+    override static func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        self.client?.urlProtocol(self, didFailWithError: URLError(.notConnectedToInternet))
+    }
+
+    override func stopLoading() {}
 }

@@ -4,6 +4,43 @@ import Testing
 
 struct OpenCodeUsageParserTests {
     @Test
+    func `candidate ties prefer higher usage and never reuse a window`() throws {
+        let text = """
+        {"week":{"rolling":[{"percent":12,"resetInSec":30},{"percent":42,"resetInSec":30}]},
+         "month":[{"percent":65,"resetInSec":10}]}
+        """
+        let now = Date(timeIntervalSince1970: 0)
+        let base = try OpenCodeUsageFetcher.parseSubscription(text: text, now: now)
+        let go = try OpenCodeGoUsageFetcher.parseSubscription(text: text, now: now)
+        #expect(base.rollingUsagePercent == 42)
+        #expect(base.weeklyUsagePercent == 12)
+        #expect(go.rollingUsagePercent == 42)
+        #expect(go.weeklyUsagePercent == 12)
+        #expect(go.monthlyUsagePercent == 65)
+    }
+
+    @Test
+    func `legacy base parser still requires two windows while Go permits rolling only`() throws {
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        let text = #"{"rollingUsage":{"usagePercent":17,"resetInSec":600}}"#
+        #expect(throws: OpenCodeUsageError.self) {
+            try OpenCodeUsageFetcher.parseSubscription(text: text, now: now)
+        }
+        let go = try OpenCodeGoUsageFetcher.parseSubscription(text: text, now: now)
+        #expect(go.rollingUsagePercent == 17)
+        #expect(!go.hasWeeklyUsage)
+    }
+
+    @Test
+    func `legacy base candidate arrays retain both unnamed windows`() throws {
+        let text = #"[{"percent":17,"resetInSec":600},{"percent":75,"resetInSec":7200}]"#
+        let snapshot = try OpenCodeUsageFetcher.parseSubscription(
+            text: text, now: Date(timeIntervalSince1970: 1_700_000_000))
+        #expect(snapshot.rollingUsagePercent == 17)
+        #expect(snapshot.weeklyUsagePercent == 75)
+    }
+
+    @Test
     func `parses workspace I ds`() {
         let text = ";0x00000089;((self.$R=self.$R||{})[\"codexbar\"]=[]," +
             "($R=>$R[0]=[$R[1]={id:\"wrk_01K6AR1ZET89H8NB691FQ2C2VB\",name:\"Default\",slug:null}])" +

@@ -9,10 +9,7 @@ struct CostUsageFetcherCacheSnapshotTests {
         defer { env.cleanup() }
 
         let now = try env.makeLocalNoon(year: 2026, month: 4, day: 8)
-        let options = CostUsageScanner.Options(
-            codexSessionsRoot: env.codexSessionsRoot,
-            cacheRoot: env.cacheRoot,
-            codexTraceDatabaseURL: env.root.appendingPathComponent("missing-traces.sqlite"))
+        let options = Self.options(env: env)
         var cache = CostUsageCache()
         cache.scanSinceKey = "2026-04-06"
         cache.scanUntilKey = "2026-04-08"
@@ -34,6 +31,7 @@ struct CostUsageFetcherCacheSnapshotTests {
         cache.days = fixtureDays
         CostUsageStoreAccess.replace(
             cacheRoot: env.cacheRoot,
+            home: env.codexStoreHome,
             cache: cache,
             calendar: options.calendar)
 
@@ -54,16 +52,14 @@ struct CostUsageFetcherCacheSnapshotTests {
         defer { env.cleanup() }
 
         let now = try env.makeLocalNoon(year: 2026, month: 4, day: 8)
-        let options = CostUsageScanner.Options(
-            codexSessionsRoot: env.codexSessionsRoot,
-            cacheRoot: env.cacheRoot,
-            codexTraceDatabaseURL: env.root.appendingPathComponent("missing-traces.sqlite"))
+        let options = Self.options(env: env)
         var cache = CostUsageCache()
         cache.scanSinceKey = "2026-04-08"
         cache.scanUntilKey = "2026-04-08"
         cache.roots = CostUsageScanner.codexRootsFingerprint(options: options)
         CostUsageStoreAccess.replace(
             cacheRoot: env.cacheRoot,
+            home: env.codexStoreHome,
             cache: cache,
             calendar: options.calendar)
 
@@ -83,10 +79,7 @@ struct CostUsageFetcherCacheSnapshotTests {
         defer { env.cleanup() }
 
         let now = try env.makeLocalNoon(year: 2026, month: 4, day: 8)
-        let options = CostUsageScanner.Options(
-            codexSessionsRoot: env.codexSessionsRoot,
-            cacheRoot: env.cacheRoot,
-            codexTraceDatabaseURL: env.root.appendingPathComponent("missing-traces.sqlite"))
+        let options = Self.options(env: env)
         let scanTime = now.addingTimeInterval(-60)
         var cache = CostUsageCache()
         cache.lastScanUnixMs = Int64(scanTime.timeIntervalSince1970 * 1000)
@@ -96,6 +89,7 @@ struct CostUsageFetcherCacheSnapshotTests {
         cache.roots = CostUsageScanner.codexRootsFingerprint(options: options)
         CostUsageStoreAccess.replace(
             cacheRoot: env.cacheRoot,
+            home: env.codexStoreHome,
             cache: cache,
             calendar: options.calendar)
         let cached = await CostUsageFetcher.loadCachedCodexTokenSnapshotResult(
@@ -109,6 +103,14 @@ struct CostUsageFetcherCacheSnapshotTests {
         #expect(cached?.snapshot.last30DaysTokens == 0)
         #expect(cached?.snapshot.last30DaysCostUSD == 0)
         #expect(cached?.snapshot.historyCoverageIsEstablished == true)
+        #expect(cached?.snapshot.detailsAreComplete == true)
+        let totalsOnly = await CostUsageFetcher.loadCachedCodexTokenSnapshotResult(
+            now: now,
+            historyDays: 1,
+            includePiSessions: false,
+            includeProjectAndSessionBreakdowns: false,
+            scannerOptions: options)
+        #expect(totalsOnly?.snapshot.detailsAreComplete == false)
         #expect(cached?.lastRefreshAt == scanTime)
     }
 
@@ -142,6 +144,7 @@ struct CostUsageFetcherCacheSnapshotTests {
         cache.roots = CostUsageScanner.codexRootsFingerprint(options: options)
         CostUsageStoreAccess.replace(
             cacheRoot: env.cacheRoot,
+            home: env.codexStoreHome,
             cache: cache,
             calendar: calendar)
 
@@ -167,10 +170,7 @@ struct CostUsageFetcherCacheSnapshotTests {
         defer { env.cleanup() }
 
         let now = try env.makeLocalNoon(year: 2026, month: 4, day: 8)
-        let options = CostUsageScanner.Options(
-            codexSessionsRoot: env.codexSessionsRoot,
-            cacheRoot: env.cacheRoot,
-            codexTraceDatabaseURL: env.root.appendingPathComponent("missing-traces.sqlite"))
+        let options = Self.options(env: env)
         var cache = CostUsageCache()
         cache.lastScanUnixMs = Int64(now.addingTimeInterval(-60).timeIntervalSince1970 * 1000)
         cache.scanSinceKey = "2026-04-07"
@@ -180,6 +180,7 @@ struct CostUsageFetcherCacheSnapshotTests {
         cache.codexScanCatchUpPending = true
         CostUsageStoreAccess.replace(
             cacheRoot: env.cacheRoot,
+            home: env.codexStoreHome,
             cache: cache,
             calendar: options.calendar)
 
@@ -198,10 +199,7 @@ struct CostUsageFetcherCacheSnapshotTests {
         defer { env.cleanup() }
 
         let now = try env.makeLocalNoon(year: 2026, month: 4, day: 8)
-        let options = CostUsageScanner.Options(
-            codexSessionsRoot: env.codexSessionsRoot,
-            cacheRoot: env.cacheRoot,
-            codexTraceDatabaseURL: env.root.appendingPathComponent("missing-traces.sqlite"))
+        let options = Self.options(env: env)
         let line = CostUsageScanner.CodexBufferedFastLine(
             lineIndex: 1,
             ordinal: nil,
@@ -222,6 +220,7 @@ struct CostUsageFetcherCacheSnapshotTests {
             codexBufferedUnresolvedForkLines: [line])
         CostUsageStoreAccess.replace(
             cacheRoot: env.cacheRoot,
+            home: env.codexStoreHome,
             cache: cache,
             calendar: options.calendar)
 
@@ -240,24 +239,7 @@ struct CostUsageFetcherCacheSnapshotTests {
         defer { env.cleanup() }
 
         let day = try env.makeLocalNoon(year: 2026, month: 4, day: 8)
-        try Self.writeCodexSessionFile(
-            homeRoot: env.codexHomeRoot,
-            env: env,
-            day: day,
-            filename: "cached.jsonl",
-            tokens: 42)
-
-        let options = CostUsageScanner.Options(
-            codexSessionsRoot: env.codexSessionsRoot,
-            cacheRoot: env.cacheRoot,
-            codexTraceDatabaseURL: env.root.appendingPathComponent("missing-traces.sqlite"))
-        _ = try await CostUsageFetcher.loadTokenSnapshot(
-            provider: .codex,
-            now: day,
-            historyDays: 1,
-            allowPricingRefresh: false,
-            includePiSessions: false,
-            scannerOptions: options)
+        let options = try await Self.seedNativeCache(env: env, day: day)
 
         let cached = await CostUsageFetcher.loadCachedCodexTokenSnapshot(
             now: day,
@@ -289,10 +271,7 @@ struct CostUsageFetcherCacheSnapshotTests {
             day: day,
             filename: "active-tail.jsonl",
             tokens: 42)
-        var options = CostUsageScanner.Options(
-            codexSessionsRoot: env.codexSessionsRoot,
-            cacheRoot: env.cacheRoot,
-            codexTraceDatabaseURL: env.root.appendingPathComponent("missing-traces.sqlite"))
+        var options = Self.options(env: env)
         options.refreshMinIntervalSeconds = 0
 
         let established = try await CostUsageFetcher.loadTokenSnapshot(
@@ -302,7 +281,7 @@ struct CostUsageFetcherCacheSnapshotTests {
             allowPricingRefresh: false,
             includePiSessions: false,
             scannerOptions: options)
-        let establishedCache = CostUsageStoreAccess.read(cacheRoot: env.cacheRoot)
+        let establishedCache = CostUsageStoreAccess.read(cacheRoot: env.cacheRoot, home: env.codexStoreHome)
         #expect(established.historyCoverageIsEstablished)
         #expect(established.last30DaysTokens == 53)
         #expect(establishedCache.codexScanCatchUpPending != true)
@@ -337,7 +316,7 @@ struct CostUsageFetcherCacheSnapshotTests {
             allowPricingRefresh: false,
             includePiSessions: false,
             scannerOptions: options)
-        let pendingCache = CostUsageStoreAccess.read(cacheRoot: env.cacheRoot)
+        let pendingCache = CostUsageStoreAccess.read(cacheRoot: env.cacheRoot, home: env.codexStoreHome)
         let cached = await CostUsageFetcher.loadCachedCodexTokenSnapshotResult(
             now: appendedAt,
             historyDays: 30,
@@ -373,6 +352,8 @@ struct CostUsageFetcherCacheSnapshotTests {
         #expect(cached?.snapshot.historyCoverageIsEstablished == true)
         #expect(cached?.snapshot.last30DaysTokens == 42)
         #expect(cached?.staleSnapshotUpdatedAt == established.updatedAt)
+        #expect(!partial.detailsAreComplete)
+        #expect(cached?.snapshot.detailsAreComplete == false)
         #expect(cached?.lastRefreshAt == nil)
     }
 
@@ -382,26 +363,9 @@ struct CostUsageFetcherCacheSnapshotTests {
         defer { env.cleanup() }
 
         let day = try env.makeLocalNoon(year: 2026, month: 4, day: 8)
-        try Self.writeCodexSessionFile(
-            homeRoot: env.codexHomeRoot,
-            env: env,
-            day: day,
-            filename: "cached.jsonl",
-            tokens: 42)
+        let options = try await Self.seedNativeCache(env: env, day: day)
 
-        let options = CostUsageScanner.Options(
-            codexSessionsRoot: env.codexSessionsRoot,
-            cacheRoot: env.cacheRoot,
-            codexTraceDatabaseURL: env.root.appendingPathComponent("missing-traces.sqlite"))
-        _ = try await CostUsageFetcher.loadTokenSnapshot(
-            provider: .codex,
-            now: day,
-            historyDays: 1,
-            allowPricingRefresh: false,
-            includePiSessions: false,
-            scannerOptions: options)
-
-        let cache = CostUsageStoreAccess.read(cacheRoot: env.cacheRoot)
+        let cache = CostUsageStoreAccess.read(cacheRoot: env.cacheRoot, home: env.codexStoreHome)
         #expect(cache.lastScanUnixMs > 0)
         let scanTime = Date(timeIntervalSince1970: TimeInterval(cache.lastScanUnixMs) / 1000)
 
@@ -423,32 +387,9 @@ struct CostUsageFetcherCacheSnapshotTests {
         defer { env.cleanup() }
 
         let day = try env.makeLocalNoon(year: 2026, month: 4, day: 8)
-        try Self.writeCodexSessionFile(
-            homeRoot: env.codexHomeRoot,
-            env: env,
-            day: day,
-            filename: "cached.jsonl",
-            tokens: 42)
-        try Self.writePiCodexSessionFile(env: env, day: day, tokens: 165)
+        let (options, piOptions) = try await Self.seedMixedCache(env: env, day: day)
 
-        let options = CostUsageScanner.Options(
-            codexSessionsRoot: env.codexSessionsRoot,
-            cacheRoot: env.cacheRoot,
-            codexTraceDatabaseURL: env.root.appendingPathComponent("missing-traces.sqlite"))
-        let piOptions = PiSessionCostScanner.Options(
-            piSessionsRoot: env.piSessionsRoot,
-            cacheRoot: env.cacheRoot,
-            refreshMinIntervalSeconds: 0)
-        _ = try await CostUsageFetcher.loadTokenSnapshot(
-            provider: .codex,
-            now: day,
-            historyDays: 1,
-            allowPricingRefresh: false,
-            refreshPricingInBackground: false,
-            scannerOptions: options,
-            piScannerOptions: piOptions)
-
-        let nativeCache = CostUsageStoreAccess.read(cacheRoot: env.cacheRoot)
+        let nativeCache = CostUsageStoreAccess.read(cacheRoot: env.cacheRoot, home: env.codexStoreHome)
         var piCache = PiSessionCostCacheIO.load(cacheRoot: env.cacheRoot)
         #expect(nativeCache.lastScanUnixMs > 0)
         #expect(piCache.lastScanUnixMs > 0)
@@ -460,9 +401,11 @@ struct CostUsageFetcherCacheSnapshotTests {
         let cached = await CostUsageFetcher.loadCachedCodexTokenSnapshotResult(
             now: hydratedAt,
             historyDays: 1,
-            scannerOptions: options)
+            scannerOptions: options,
+            piScannerOptions: piOptions)
 
         #expect(cached?.snapshot.sessionTokens == 207)
+        #expect(cached?.snapshot.detailsAreComplete == false)
         #expect(cached?.snapshot.updatedAt == oldestScanTime)
         #expect(cached?.snapshot.updatedAt != hydratedAt)
         #expect(cached?.lastRefreshAt == nil)
@@ -476,10 +419,7 @@ struct CostUsageFetcherCacheSnapshotTests {
         let day = try env.makeLocalNoon(year: 2026, month: 4, day: 8)
         try Self.writePiCodexSessionFile(env: env, day: day, tokens: 165)
 
-        let options = CostUsageScanner.Options(
-            codexSessionsRoot: env.codexSessionsRoot,
-            cacheRoot: env.cacheRoot,
-            codexTraceDatabaseURL: env.root.appendingPathComponent("missing-traces.sqlite"))
+        let options = Self.options(env: env)
         let piOptions = PiSessionCostScanner.Options(
             piSessionsRoot: env.piSessionsRoot,
             cacheRoot: env.cacheRoot,
@@ -500,7 +440,8 @@ struct CostUsageFetcherCacheSnapshotTests {
         let cached = await CostUsageFetcher.loadCachedCodexTokenSnapshotResult(
             now: day.addingTimeInterval(50 * 60),
             historyDays: 1,
-            scannerOptions: options)
+            scannerOptions: options,
+            piScannerOptions: piOptions)
 
         #expect(cached?.snapshot.sessionTokens == 165)
         #expect(cached?.snapshot.updatedAt == piScanTime)
@@ -508,54 +449,35 @@ struct CostUsageFetcherCacheSnapshotTests {
     }
 
     @Test
-    func `cached codex token snapshot keeps native scan time when pi cache lacks one`() async throws {
+    func `cached codex token snapshot excludes unmeasured Pi cache and retains native scan time`() async throws {
         let env = try CostUsageTestEnvironment()
         defer { env.cleanup() }
 
         let day = try env.makeLocalNoon(year: 2026, month: 4, day: 8)
-        try Self.writeCodexSessionFile(
-            homeRoot: env.codexHomeRoot,
-            env: env,
-            day: day,
-            filename: "cached.jsonl",
-            tokens: 42)
-        try Self.writePiCodexSessionFile(env: env, day: day, tokens: 165)
-
-        let options = CostUsageScanner.Options(
-            codexSessionsRoot: env.codexSessionsRoot,
-            cacheRoot: env.cacheRoot,
-            codexTraceDatabaseURL: env.root.appendingPathComponent("missing-traces.sqlite"))
-        let piOptions = PiSessionCostScanner.Options(
-            piSessionsRoot: env.piSessionsRoot,
-            cacheRoot: env.cacheRoot,
-            refreshMinIntervalSeconds: 0)
-        _ = try await CostUsageFetcher.loadTokenSnapshot(
-            provider: .codex,
-            now: day,
-            historyDays: 1,
-            allowPricingRefresh: false,
-            refreshPricingInBackground: false,
-            scannerOptions: options,
-            piScannerOptions: piOptions)
+        let (options, piOptions) = try await Self.seedMixedCache(env: env, day: day)
 
         var piCache = PiSessionCostCacheIO.load(cacheRoot: env.cacheRoot)
         piCache.lastScanUnixMs = 0
         PiSessionCostCacheIO.save(cache: piCache, cacheRoot: env.cacheRoot)
 
-        let nativeCache = CostUsageStoreAccess.read(cacheRoot: env.cacheRoot)
+        let nativeCache = CostUsageStoreAccess.read(cacheRoot: env.cacheRoot, home: env.codexStoreHome)
         #expect(nativeCache.lastScanUnixMs > 0)
         let nativeScanTime = Date(
             timeIntervalSince1970: TimeInterval(nativeCache.lastScanUnixMs) / 1000)
 
         let hydratedAt = day.addingTimeInterval(50 * 60)
-        let cached = await CostUsageFetcher.loadCachedCodexTokenSnapshot(
+        let cached = await CostUsageFetcher.loadCachedCodexTokenSnapshotResult(
             now: hydratedAt,
             historyDays: 1,
-            scannerOptions: options)
+            scannerOptions: options,
+            piScannerOptions: piOptions)
 
-        #expect(cached?.sessionTokens == 207)
-        #expect(cached?.updatedAt == nativeScanTime)
-        #expect(cached?.updatedAt != hydratedAt)
+        #expect(cached?.snapshot.sessionTokens == 42)
+        #expect(cached?.snapshot.historyCoverageIsEstablished == false)
+        #expect(cached?.accounting == .nativeOnly)
+        #expect(cached?.lastRefreshAt == nil)
+        #expect(cached?.snapshot.updatedAt == nativeScanTime)
+        #expect(cached?.snapshot.updatedAt != hydratedAt)
     }
 
     @Test
@@ -564,24 +486,7 @@ struct CostUsageFetcherCacheSnapshotTests {
         defer { env.cleanup() }
 
         let day = try env.makeLocalNoon(year: 2026, month: 4, day: 8)
-        try Self.writeCodexSessionFile(
-            homeRoot: env.codexHomeRoot,
-            env: env,
-            day: day,
-            filename: "cached.jsonl",
-            tokens: 42)
-
-        let options = CostUsageScanner.Options(
-            codexSessionsRoot: env.codexSessionsRoot,
-            cacheRoot: env.cacheRoot,
-            codexTraceDatabaseURL: env.root.appendingPathComponent("missing-traces.sqlite"))
-        _ = try await CostUsageFetcher.loadTokenSnapshot(
-            provider: .codex,
-            now: day,
-            historyDays: 1,
-            allowPricingRefresh: false,
-            includePiSessions: false,
-            scannerOptions: options)
+        let options = try await Self.seedNativeCache(env: env, day: day)
 
         let expanded = await CostUsageFetcher.loadCachedCodexTokenSnapshot(
             now: day,
@@ -605,24 +510,7 @@ struct CostUsageFetcherCacheSnapshotTests {
         defer { env.cleanup() }
 
         let day = try env.makeLocalNoon(year: 2026, month: 4, day: 8)
-        try Self.writeCodexSessionFile(
-            homeRoot: env.codexHomeRoot,
-            env: env,
-            day: day,
-            filename: "cached.jsonl",
-            tokens: 42)
-
-        let options = CostUsageScanner.Options(
-            codexSessionsRoot: env.codexSessionsRoot,
-            cacheRoot: env.cacheRoot,
-            codexTraceDatabaseURL: env.root.appendingPathComponent("missing-traces.sqlite"))
-        _ = try await CostUsageFetcher.loadTokenSnapshot(
-            provider: .codex,
-            now: day,
-            historyDays: 1,
-            allowPricingRefresh: false,
-            includePiSessions: false,
-            scannerOptions: options)
+        let options = try await Self.seedNativeCache(env: env, day: day)
 
         let current = await CostUsageFetcher.loadCachedCodexTokenSnapshot(
             now: day,
@@ -631,9 +519,9 @@ struct CostUsageFetcherCacheSnapshotTests {
             scannerOptions: options)
         #expect(current?.projects.count == 1)
 
-        var cache = CostUsageStoreAccess.read(cacheRoot: env.cacheRoot)
+        var cache = CostUsageStoreAccess.read(cacheRoot: env.cacheRoot, home: env.codexStoreHome)
         cache.codexProjectMetadataVersion = nil
-        CostUsageStoreAccess.replace(cacheRoot: env.cacheRoot, cache: cache)
+        CostUsageStoreAccess.replace(cacheRoot: env.cacheRoot, home: env.codexStoreHome, cache: cache)
 
         let legacy = await CostUsageFetcher.loadCachedCodexTokenSnapshot(
             now: day,
@@ -650,28 +538,11 @@ struct CostUsageFetcherCacheSnapshotTests {
         defer { env.cleanup() }
 
         let day = try env.makeLocalNoon(year: 2026, month: 4, day: 8)
-        try Self.writeCodexSessionFile(
-            homeRoot: env.codexHomeRoot,
-            env: env,
-            day: day,
-            filename: "cached.jsonl",
-            tokens: 42)
+        let options = try await Self.seedNativeCache(env: env, day: day)
 
-        let options = CostUsageScanner.Options(
-            codexSessionsRoot: env.codexSessionsRoot,
-            cacheRoot: env.cacheRoot,
-            codexTraceDatabaseURL: env.root.appendingPathComponent("missing-traces.sqlite"))
-        _ = try await CostUsageFetcher.loadTokenSnapshot(
-            provider: .codex,
-            now: day,
-            historyDays: 1,
-            allowPricingRefresh: false,
-            includePiSessions: false,
-            scannerOptions: options)
-
-        var cache = CostUsageStoreAccess.read(cacheRoot: env.cacheRoot)
+        var cache = CostUsageStoreAccess.read(cacheRoot: env.cacheRoot, home: env.codexStoreHome)
         cache.roots = [env.root.appendingPathComponent("other/sessions", isDirectory: true).path: 0]
-        CostUsageStoreAccess.replace(cacheRoot: env.cacheRoot, cache: cache)
+        CostUsageStoreAccess.replace(cacheRoot: env.cacheRoot, home: env.codexStoreHome, cache: cache)
 
         let cached = await CostUsageFetcher.loadCachedCodexTokenSnapshot(
             now: day,
@@ -682,45 +553,28 @@ struct CostUsageFetcherCacheSnapshotTests {
         #expect(cached == nil)
     }
 
-    @Test
-    func `cached codex token snapshot merges cached pi sessions`() async throws {
+    @Test(arguments: [false, true])
+    func `cached Pi sessions merge only with matching native roots`(mismatchedRoots: Bool) async throws {
         let env = try CostUsageTestEnvironment()
         defer { env.cleanup() }
 
         let day = try env.makeLocalNoon(year: 2026, month: 4, day: 8)
-        try Self.writeCodexSessionFile(
-            homeRoot: env.codexHomeRoot,
-            env: env,
-            day: day,
-            filename: "cached.jsonl",
-            tokens: 42)
-        try Self.writePiCodexSessionFile(env: env, day: day, tokens: 165)
+        let (options, piOptions) = try await Self.seedMixedCache(env: env, day: day)
 
-        let options = CostUsageScanner.Options(
-            codexSessionsRoot: env.codexSessionsRoot,
-            cacheRoot: env.cacheRoot,
-            codexTraceDatabaseURL: env.root.appendingPathComponent("missing-traces.sqlite"))
-        let piOptions = PiSessionCostScanner.Options(
-            piSessionsRoot: env.piSessionsRoot,
-            cacheRoot: env.cacheRoot,
-            refreshMinIntervalSeconds: 0)
-        _ = try await CostUsageFetcher.loadTokenSnapshot(
-            provider: .codex,
-            now: day,
-            historyDays: 1,
-            allowPricingRefresh: false,
-            refreshPricingInBackground: false,
-            scannerOptions: options,
-            piScannerOptions: piOptions)
-
+        if mismatchedRoots {
+            var cache = CostUsageStoreAccess.read(cacheRoot: env.cacheRoot, home: env.codexStoreHome)
+            cache.roots = [env.root.appendingPathComponent("other/sessions", isDirectory: true).path: 0]
+            CostUsageStoreAccess.replace(cacheRoot: env.cacheRoot, home: env.codexStoreHome, cache: cache)
+        }
         let cached = await CostUsageFetcher.loadCachedCodexTokenSnapshot(
             now: day,
             historyDays: 1,
-            scannerOptions: options)
+            scannerOptions: options,
+            piScannerOptions: piOptions)
 
-        #expect(cached?.sessionTokens == 207)
-        #expect(cached?.last30DaysTokens == 207)
-        #expect(cached?.sessions.isEmpty == true)
+        #expect(cached?.sessionTokens == (mismatchedRoots ? 165 : 207))
+        #expect(cached?.last30DaysTokens == (mismatchedRoots ? 165 : 207))
+        if !mismatchedRoots { #expect(cached?.sessions.isEmpty == true) }
     }
 
     @Test
@@ -745,54 +599,8 @@ struct CostUsageFetcherCacheSnapshotTests {
         let cached = await CostUsageFetcher.loadCachedCodexTokenSnapshot(
             now: day,
             historyDays: 1,
-            scannerOptions: CostUsageScanner.Options(
-                codexSessionsRoot: env.codexSessionsRoot,
-                cacheRoot: env.cacheRoot,
-                codexTraceDatabaseURL: env.root.appendingPathComponent("missing-traces.sqlite")))
-
-        #expect(cached?.sessionTokens == 165)
-        #expect(cached?.last30DaysTokens == 165)
-    }
-
-    @Test
-    func `cached codex token snapshot still loads pi sessions when native cache roots mismatch`() async throws {
-        let env = try CostUsageTestEnvironment()
-        defer { env.cleanup() }
-
-        let day = try env.makeLocalNoon(year: 2026, month: 4, day: 8)
-        try Self.writeCodexSessionFile(
-            homeRoot: env.codexHomeRoot,
-            env: env,
-            day: day,
-            filename: "cached.jsonl",
-            tokens: 42)
-        try Self.writePiCodexSessionFile(env: env, day: day, tokens: 165)
-
-        let options = CostUsageScanner.Options(
-            codexSessionsRoot: env.codexSessionsRoot,
-            cacheRoot: env.cacheRoot,
-            codexTraceDatabaseURL: env.root.appendingPathComponent("missing-traces.sqlite"))
-        let piOptions = PiSessionCostScanner.Options(
-            piSessionsRoot: env.piSessionsRoot,
-            cacheRoot: env.cacheRoot,
-            refreshMinIntervalSeconds: 0)
-        _ = try await CostUsageFetcher.loadTokenSnapshot(
-            provider: .codex,
-            now: day,
-            historyDays: 1,
-            allowPricingRefresh: false,
-            refreshPricingInBackground: false,
-            scannerOptions: options,
+            scannerOptions: Self.options(env: env),
             piScannerOptions: piOptions)
-
-        var cache = CostUsageStoreAccess.read(cacheRoot: env.cacheRoot)
-        cache.roots = [env.root.appendingPathComponent("other/sessions", isDirectory: true).path: 0]
-        CostUsageStoreAccess.replace(cacheRoot: env.cacheRoot, cache: cache)
-
-        let cached = await CostUsageFetcher.loadCachedCodexTokenSnapshot(
-            now: day,
-            historyDays: 1,
-            scannerOptions: options)
 
         #expect(cached?.sessionTokens == 165)
         #expect(cached?.last30DaysTokens == 165)
@@ -820,10 +628,7 @@ struct CostUsageFetcherCacheSnapshotTests {
             filename: "cached.jsonl",
             tokens: 42)
 
-        var options = CostUsageScanner.Options(
-            codexSessionsRoot: env.codexSessionsRoot,
-            cacheRoot: env.cacheRoot,
-            codexTraceDatabaseURL: env.root.appendingPathComponent("missing-traces.sqlite"))
+        var options = Self.options(env: env)
         options.calendar = losAngeles
         options.refreshMinIntervalSeconds = 0
         _ = try await CostUsageFetcher.loadTokenSnapshot(
@@ -852,6 +657,172 @@ struct CostUsageFetcherCacheSnapshotTests {
 }
 
 extension CostUsageFetcherCacheSnapshotTests {
+    @Test
+    func `codex snapshots narrow a wider previous report while catch up is pending`() async throws {
+        let env = try CostUsageTestEnvironment()
+        defer { env.cleanup() }
+
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try #require(TimeZone(identifier: "Asia/Shanghai"))
+        let now = try #require(calendar.date(from: DateComponents(year: 2026, month: 4, day: 8, hour: 12)))
+        var options = CostUsageScanner.Options(
+            codexSessionsRoot: env.codexSessionsRoot,
+            cacheRoot: env.cacheRoot,
+            codexTraceDatabaseURL: env.root.appendingPathComponent("missing-traces.sqlite"),
+            calendar: calendar)
+        // Keep the pending report available during the foreground read without advancing the fixture.
+        options.refreshMinIntervalSeconds = 120
+        let wideDays = 365
+        let wideRange = CostUsageScanner.CostUsageDayRange(
+            since: CostReportingPeriod.rolling(days: wideDays).bounds(now: now, calendar: calendar).lowerBound,
+            until: now,
+            calendar: calendar)
+
+        // March 10 is the first requested day. March 9 is still inside the scanner's one-day padding.
+        let olderHour = try #require(calendar.date(from: DateComponents(year: 2026, month: 3, day: 9, hour: 23)))
+        let hourly = [
+            CostUsageHourlyEntry(hour: olderHour, totalTokens: 11, costUSD: 0.5),
+            CostUsageHourlyEntry(hour: olderHour.addingTimeInterval(3600), totalTokens: 42, costUSD: 1.25),
+        ]
+        let report = CostUsageDailyReport(
+            data: hourly.map { entry in
+                CostUsageDailyReport.Entry(
+                    date: CostUsageScanner.CostUsageDayRange.dayKey(from: entry.hour, calendar: calendar),
+                    inputTokens: entry.totalTokens,
+                    outputTokens: 0,
+                    totalTokens: entry.totalTokens,
+                    costUSD: entry.costUSD,
+                    modelsUsed: nil,
+                    modelBreakdowns: nil)
+            },
+            summary: .init(totalInputTokens: 53, totalOutputTokens: 0, totalTokens: 53, totalCostUSD: 1.75),
+            hourly: hourly,
+            quotaSlices: hourly.map { entry in
+                CostUsageTimedEntry(
+                    timestamp: entry.hour.addingTimeInterval(60),
+                    totalTokens: entry.totalTokens,
+                    costUSD: entry.costUSD)
+            })
+        let previousScanAt = now.addingTimeInterval(-60)
+        var cache = CostUsageCache()
+        cache.lastScanUnixMs = Int64(previousScanAt.timeIntervalSince1970 * 1000)
+        cache.scanSinceKey = wideRange.scanSinceKey
+        cache.scanUntilKey = wideRange.scanUntilKey
+        cache.timeZoneIdentifier = calendar.timeZone.identifier
+        cache.roots = CostUsageScanner.codexRootsFingerprint(options: options)
+        cache.codexScanCatchUpPending = true
+        cache.codexPricingKey = CostUsageScanner.codexPricingKey(modelsDevArtifact: nil)
+        cache.codexProjectMetadataVersion = CostUsageScanner.codexProjectMetadataVersion
+        cache.codexPreviousReport = CostUsageCodexPreviousReport(
+            report: report,
+            cache: cache,
+            reportSinceKey: wideRange.sinceKey,
+            reportUntilKey: wideRange.untilKey)
+        CostUsageStoreAccess.replace(
+            cacheRoot: env.cacheRoot,
+            home: env.codexStoreHome,
+            cache: cache,
+            calendar: calendar)
+
+        let narrow = try #require(await CostUsageFetcher.loadCachedCodexTokenSnapshotResult(
+            now: now,
+            historyDays: 30,
+            includePiSessions: false,
+            includeProjectAndSessionBreakdowns: false,
+            scannerOptions: options,
+            environment: [:]))
+        #expect(narrow.staleSnapshotUpdatedAt == previousScanAt)
+        #expect(narrow.snapshot.daily.map(\.date) == ["2026-03-10"])
+        #expect(narrow.snapshot.last30DaysTokens == 42)
+        #expect(narrow.snapshot.last30DaysCostUSD == 1.25)
+        #expect(narrow.snapshot.hourly == [report.hourly[1]])
+        #expect(narrow.snapshot.quotaSlices == [report.quotaSlices[1]])
+
+        let wide = try #require(await CostUsageFetcher.loadCachedCodexTokenSnapshotResult(
+            now: now,
+            historyDays: wideDays,
+            includePiSessions: false,
+            includeProjectAndSessionBreakdowns: false,
+            scannerOptions: options,
+            environment: [:]))
+        #expect(wide.snapshot.daily.map(\.date) == ["2026-03-09", "2026-03-10"])
+        #expect(wide.snapshot.last30DaysTokens == 53)
+        #expect(wide.snapshot.last30DaysCostUSD == 1.75)
+        #expect(wide.snapshot.hourly == report.hourly)
+        #expect(wide.snapshot.quotaSlices == report.quotaSlices)
+
+        let refreshed = try await CostUsageFetcher.loadTokenSnapshot(
+            provider: .codex,
+            environment: [:],
+            now: now,
+            historyDays: 30,
+            allowPricingRefresh: false,
+            includePiSessions: false,
+            scannerOptions: options)
+        #expect(refreshed.updatedAt == previousScanAt)
+        #expect(refreshed.daily.map(\.date) == ["2026-03-10"])
+        #expect(refreshed.last30DaysTokens == 42)
+        #expect(refreshed.last30DaysCostUSD == 1.25)
+        #expect(refreshed.hourly == [report.hourly[1]])
+        #expect(refreshed.quotaSlices == [report.quotaSlices[1]])
+    }
+
+    private static func options(env: CostUsageTestEnvironment) -> CostUsageScanner.Options {
+        CostUsageScanner.Options(
+            codexSessionsRoot: env.codexSessionsRoot,
+            cacheRoot: env.cacheRoot,
+            codexTraceDatabaseURL: env.root.appendingPathComponent("missing-traces.sqlite"))
+    }
+
+    private static func seedNativeCache(
+        env: CostUsageTestEnvironment, day: Date) async throws -> CostUsageScanner.Options
+    {
+        try self.writeCodexSessionFile(
+            homeRoot: env.codexHomeRoot,
+            env: env,
+            day: day,
+            filename: "cached.jsonl",
+            tokens: 42)
+
+        let options = Self.options(env: env)
+        _ = try await CostUsageFetcher.loadTokenSnapshot(
+            provider: .codex,
+            now: day,
+            historyDays: 1,
+            allowPricingRefresh: false,
+            includePiSessions: false,
+            scannerOptions: options)
+        return options
+    }
+
+    private static func seedMixedCache(
+        env: CostUsageTestEnvironment, day: Date) async throws
+        -> (CostUsageScanner.Options, PiSessionCostScanner.Options)
+    {
+        try self.writeCodexSessionFile(
+            homeRoot: env.codexHomeRoot,
+            env: env,
+            day: day,
+            filename: "cached.jsonl",
+            tokens: 42)
+        try self.writePiCodexSessionFile(env: env, day: day, tokens: 165)
+
+        let options = Self.options(env: env)
+        let piOptions = PiSessionCostScanner.Options(
+            piSessionsRoot: env.piSessionsRoot,
+            cacheRoot: env.cacheRoot,
+            refreshMinIntervalSeconds: 0)
+        _ = try await CostUsageFetcher.loadTokenSnapshot(
+            provider: .codex,
+            now: day,
+            historyDays: 1,
+            allowPricingRefresh: false,
+            refreshPricingInBackground: false,
+            scannerOptions: options,
+            piScannerOptions: piOptions)
+        return (options, piOptions)
+    }
+
     @discardableResult
     private static func writeCodexSessionFile(
         homeRoot: URL,

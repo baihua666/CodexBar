@@ -1,9 +1,66 @@
-import CodexBarCore
+import AppKit
 import Foundation
+import SwiftUI
 import Testing
 @testable import CodexBar
+@testable import CodexBarCore
 
 struct MenuCardAntigravityTests {
+    @MainActor
+    @Test
+    func `documented CLI quota has no retired account label and renders synthetic proof`() throws {
+        let parsed = try AntigravityStatusProbe.parseQuotaSummaryResponse(
+            Data(antigravityQuotaSummaryJSON().utf8))
+        let now = Date(timeIntervalSince1970: 1_781_507_200)
+        let snapshot = try AntigravityStatusSnapshot.usageSnapshot(
+            from: #require(parsed.quotaSummary), accountEmail: nil, accountPlan: nil, updatedAt: now)
+        for before in [true, false] {
+            let usage = before ? snapshot.withAccountLabel("saved-account@example.test", for: .antigravity) : snapshot
+            let model = UsageMenuCardView.Model.make(.init(
+                provider: .antigravity,
+                metadata: AntigravityProviderDescriptor.descriptor.metadata,
+                snapshot: usage,
+                credits: nil,
+                creditsError: nil,
+                dashboardError: nil,
+                tokenSnapshot: nil,
+                tokenError: nil,
+                account: AccountInfo(email: nil, plan: nil),
+                isRefreshing: false,
+                lastError: nil,
+                usageBarsShowUsed: false,
+                resetTimeDisplayStyle: .countdown,
+                tokenCostUsageEnabled: false,
+                showOptionalCreditsAndExtraUsage: true,
+                sourceLabel: before ? "oauth" : "cli",
+                hidePersonalInfo: false,
+                now: now))
+            #expect(model.metrics.count == 4)
+            #expect(model.email == (before ? "saved-account@example.test" : ""))
+            guard let directory = ProcessInfo.processInfo.environment["CODEXBAR_ANTIGRAVITY_CLI_MENU_PROOF_DIR"] else {
+                continue
+            }
+            let environment = ProcessInfo.processInfo.environment
+            try #require(environment["CODEXBAR_SUPPRESS_TEST_KEYCHAIN_ACCESS"] == "1")
+            try #require(environment["CODEXBAR_TEST_CODEX_FILE_ISOLATION"] == "1")
+            let output = URL(fileURLWithPath: directory)
+            try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
+            try CodexBarLocalizationOverride.$appLanguage.withValue("en") {
+                let renderer = ImageRenderer(content: UsageMenuCardView(
+                    model: model, width: StatusItemController.menuCardBaseWidth)
+                    .padding(12)
+                    .background(Color(nsColor: .windowBackgroundColor))
+                    .environment(\.colorScheme, .light)
+                    .environment(\.locale, Locale(identifier: "en_US")))
+                renderer.scale = 2
+                let bitmap = try NSBitmapImageRep(cgImage: #require(renderer.cgImage))
+                let data = try #require(bitmap.representation(using: .png, properties: [:]))
+                try data
+                    .write(to: output.appendingPathComponent(before ? "menu-before-synthetic.png" : "menu-after.png"))
+            }
+        }
+    }
+
     @Test
     func `antigravity identity only snapshot shows limits unavailable`() throws {
         let now = Date(timeIntervalSince1970: 1_742_771_200)
@@ -89,12 +146,12 @@ struct MenuCardAntigravityTests {
         #expect(model.metrics[0].percentLabel == "95% left")
     }
 
-    @Test
-    func `legacy antigravity family row renders session pace without mutating duration`() throws {
+    @Test(arguments: [false, true])
+    func `antigravity family row forecasts only an explicit session duration`(hasDuration: Bool) throws {
         let now = Date(timeIntervalSince1970: 0)
         let window = RateWindow(
             usedPercent: 80,
-            windowMinutes: nil,
+            windowMinutes: hasDuration ? 300 : nil,
             resetsAt: now.addingTimeInterval(2 * 3600),
             resetDescription: nil)
         let snapshot = UsageSnapshot(
@@ -128,11 +185,11 @@ struct MenuCardAntigravityTests {
             hidePersonalInfo: false,
             now: now))
 
-        #expect(snapshot.primary?.windowMinutes == nil)
-        #expect(model.metrics.map(\.detailLeftText) == ["20% in deficit"])
-        #expect(model.metrics.map(\.detailRightText) == ["Projected empty in 45m"])
-        #expect(model.metrics[0].pacePercent == 40)
-        #expect(model.metrics[0].paceOnTop == false)
+        #expect(snapshot.primary?.windowMinutes == (hasDuration ? 300 : nil))
+        #expect(model.metrics[0].percent == 20)
+        #expect(model.metrics.map(\.detailLeftText) == [hasDuration ? "20% in deficit" : nil])
+        #expect(model.metrics.map(\.detailRightText) == [hasDuration ? "Projected empty in 45m" : nil])
+        #expect(model.metrics[0].pacePercent == (hasDuration ? 40 : nil))
     }
 
     @Test
@@ -515,7 +572,7 @@ struct MenuCardAntigravityTests {
     }
 
     @Test
-    func `antigravity quota summary hides an untouched model family`() throws {
+    func `antigravity CLI quota summary keeps enabled untouched model families`() throws {
         let now = Date(timeIntervalSince1970: 1_735_000_000)
         let model = try Self.quotaSummaryModel(
             windows: [
@@ -529,6 +586,8 @@ struct MenuCardAntigravityTests {
         #expect(model.metrics.map(\.id) == [
             "antigravity-quota-summary-gemini-5h",
             "antigravity-quota-summary-gemini-weekly",
+            "antigravity-quota-summary-3p-5h",
+            "antigravity-quota-summary-3p-weekly",
         ])
     }
 
@@ -555,6 +614,7 @@ struct MenuCardAntigravityTests {
             "antigravity-quota-summary-3p-5h",
             "antigravity-quota-summary-3p-weekly",
         ])
+        #expect(model.metrics.last?.statusText == "Unavailable")
     }
 
     @Test
@@ -600,7 +660,7 @@ struct MenuCardAntigravityTests {
     }
 
     @Test
-    func `antigravity hides a renamed third party pair when it is untouched`() throws {
+    func `antigravity CLI keeps a renamed third party pair when it is untouched`() throws {
         let now = Date(timeIntervalSince1970: 1_735_000_000)
         let model = try Self.quotaSummaryModel(
             windows: [
@@ -618,6 +678,8 @@ struct MenuCardAntigravityTests {
         #expect(model.metrics.map(\.id) == [
             "antigravity-quota-summary-gemini-5h",
             "antigravity-quota-summary-gemini-weekly",
+            "antigravity-quota-summary-3p-5h",
+            "antigravity-quota-summary-3p-weekly",
         ])
     }
 
@@ -644,7 +706,7 @@ struct MenuCardAntigravityTests {
     }
 
     @Test
-    func `antigravity hides an unfamiliar family pair when it is untouched`() throws {
+    func `antigravity CLI keeps an unfamiliar family pair when it is untouched`() throws {
         let now = Date(timeIntervalSince1970: 1_735_000_000)
         let model = try Self.quotaSummaryModel(
             windows: [
@@ -658,12 +720,14 @@ struct MenuCardAntigravityTests {
         #expect(model.metrics.map(\.id) == [
             "antigravity-quota-summary-gemini-5h",
             "antigravity-quota-summary-gemini-weekly",
+            "antigravity-quota-summary-grok-5h",
+            "antigravity-quota-summary-grok-weekly",
         ])
     }
 
     @Test
     func `antigravity provider details keep every family`() throws {
-        // Provider details is the diagnostic surface, so it lists lanes the menu curates away.
+        // Provider details retain every reported family for either source.
         let now = Date(timeIntervalSince1970: 1_735_000_000)
         let model = try Self.quotaSummaryModel(
             windows: [
@@ -681,6 +745,27 @@ struct MenuCardAntigravityTests {
             "antigravity-quota-summary-3p-5h",
             "antigravity-quota-summary-3p-weekly",
         ])
+    }
+
+    @Test
+    func `enabled unused Gemini quotas survive visibility filtering`() throws {
+        let model = try Self.quotaSummaryModel(
+            windows: [
+                Self.quotaSummaryWindow(id: "gemini-5h", title: "Gemini 5-hour", usedPercent: 0),
+                Self.quotaSummaryWindow(id: "gemini-weekly", title: "Gemini weekly", usedPercent: 0, weekly: true),
+                Self.quotaSummaryWindow(id: "3p-5h", title: "Claude/GPT 5-hour", usedPercent: 20),
+                Self.quotaSummaryWindow(id: "3p-weekly", title: "Claude/GPT weekly", usedPercent: 40, weekly: true),
+            ],
+            now: Date(timeIntervalSince1970: 1_735_000_000))
+            .applyingUsageItemVisibility(hiddenItemIDs: [
+                .metric("antigravity-quota-summary-3p-5h"),
+                .metric("antigravity-quota-summary-3p-weekly"),
+            ])
+        #expect(model.metrics.map(\.id) == [
+            "antigravity-quota-summary-gemini-5h",
+            "antigravity-quota-summary-gemini-weekly",
+        ])
+        #expect(model.metrics.allSatisfy { $0.percent == 0 && $0.statusText == nil })
     }
 
     private static func quotaSummaryWindow(
@@ -736,6 +821,7 @@ struct MenuCardAntigravityTests {
             tokenCostUsageEnabled: false,
             showOptionalCreditsAndExtraUsage: false,
             showsAllUsageLanes: showsAllUsageLanes,
+            sourceLabel: "cli",
             hidePersonalInfo: false,
             now: now))
     }

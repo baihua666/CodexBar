@@ -52,7 +52,7 @@ actor ClaudeCLISession {
     private struct SessionIdentity: Equatable {
         let binaryPath: String
         let accountScope: String?
-        let environment: [String: String]
+        @ProcessEnvironment private(set) var environment: [String: String]
     }
 
     private struct CaptureRequest {
@@ -60,7 +60,7 @@ actor ClaudeCLISession {
         let binary: String
         let accountScope: String?
         let timeout: TimeInterval
-        let environment: [String: String]
+        @ProcessEnvironment private(set) var environment: [String: String]
         let idleTimeout: TimeInterval?
         let stopOnSubstrings: [String]
         let stopWhenNormalized: (@Sendable (String) -> Bool)?
@@ -73,39 +73,31 @@ actor ClaudeCLISession {
     private var primaryHandle: FileHandle?
     private var secondaryHandle: FileHandle?
     private var processGroup: pid_t?
+    private var rootProcessIdentity: TTYProcessTreeTerminator.ProcessIdentity?
+    private var ownershipReaper: ProcessOwnershipReaper?
     private var sessionIdentity: SessionIdentity?
     private var startedAt: Date?
+    private var launchedInProbeDirectory = false
     private let operationGate = AsyncOperationGate()
+    private let workingDirectory: URL?
 
-    private let promptSends: [String: String] = [
-        "Do you trust the files in this folder?": "y\r",
-        "Quick safety check:": "\r",
-        "Yes, I trust this folder": "\r",
-        "Ready to code here?": "\r",
-        "Press Enter to continue": "\r",
-    ]
+    init(workingDirectory: URL? = nil) {
+        self.workingDirectory = workingDirectory
+    }
+
+    /// Workspace permission prompts use the directory-constrained handler below, never a generic Enter response.
+    private let continuePrompts = ["Press Enter to continue"]
 
     private static func normalizedNeedle(_ text: String) -> String {
         String(text.lowercased().filter { !$0.isWhitespace })
     }
 
-    private static func commandPaletteSends(for subcommand: String) -> [String: String] {
-        let normalized = subcommand.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        switch normalized {
-        case "/usage":
-            // Claude's command palette can render several "Show ..." actions together; only auto-confirm the
-            // usage-related actions here so we do not accidentally execute /status.
-            return [
-                "Show plan": "\r",
-                "Show plan usage limits": "\r",
-            ]
-        case "/status":
-            return [
-                "Show Claude Code": "\r",
-                "Show Claude Code status": "\r",
-            ]
-        default:
-            return [:]
+    private static func commandPalettePrompt(for subcommand: String) -> String? {
+        // Claude can render several "Show ..." actions together; confirm only the requested panel's action.
+        switch subcommand.lowercased() {
+        case "/usage": "Show plan"
+        case "/status": "Show Claude Code"
+        default: nil
         }
     }
 
@@ -151,50 +143,21 @@ actor ClaudeCLISession {
     }
 
     private func captureExclusive(request: CaptureRequest) async throws -> String {
-        let subcommand = request.subcommand
-        let binary = request.binary
-        let accountScope = request.accountScope
-        let timeout = request.timeout
-        let environment = request.environment
-        let idleTimeout = request.idleTimeout
-        let stopOnSubstrings = request.stopOnSubstrings
-        let stopWhenNormalized = request.stopWhenNormalized
-        let settleAfterStop = request.settleAfterStop
-        let sendEnterEvery = request.sendEnterEvery
-
-        try self.ensureStarted(binary: binary, accountScope: accountScope, environment: environment)
-        if let startedAt {
-            let sinceStart = Date().timeIntervalSince(startedAt)
-            // Claude's TUI can drop early keystrokes while it's still initializing. Wait a bit longer than the
-            // original 0.4s to ensure slash commands reliably open their panels.
-            if sinceStart < 2.0 {
-                let delay = UInt64((2.0 - sinceStart) * 1_000_000_000)
-                try await Task.sleep(nanoseconds: delay)
-            }
+        defer { self.releaseSleepInhibitors() }
+        if try self.ensureStarted(request: request) {
+            // Dismiss /usage or /status before typing; keep Escape separate from the next command's input.
+            try self.send("\u{1b}")
+            try await Task.sleep(nanoseconds: 150_000_000)
         }
-        self.drainOutput()
-
-        let trimmed = subcommand.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmed.isEmpty {
-            try self.send(trimmed)
-            try self.send("\r")
-        }
-
-        let stopNeedles = stopOnSubstrings.map { Self.normalizedNeedle($0) }
-        var sendMap = self.promptSends
-        for (needle, keys) in Self.commandPaletteSends(for: trimmed) {
-            sendMap[needle] = keys
-        }
-        let sendNeedles = sendMap.map { (needle: Self.normalizedNeedle($0.key), keys: $0.value) }
-        let cursorQuery = Data([0x1B, 0x5B, 0x36, 0x6E])
-        let needleLengths =
-            stopOnSubstrings.map(\.utf8.count) +
-            sendMap.keys.map(\.utf8.count) +
-            [cursorQuery.count]
-        let maxNeedle = needleLengths.max() ?? cursorQuery.count
-        var scanBuffer = StreamScanBuffer(maxNeedle: maxNeedle)
+        var readyAt = (self.startedAt ?? Date()).addingTimeInterval(2)
+        var commandSent = false
+        let trimmed = request.subcommand.trimmingCharacters(in: .whitespacesAndNewlines)
+        let stopNeedles = request.stopOnSubstrings.map(Self.normalizedNeedle)
+        let sendNeedles = (self.continuePrompts + [Self.commandPalettePrompt(for: trimmed)].compactMap(\.self))
+            .map(Self.normalizedNeedle)
         var triggeredSends = Set<String>()
-
+        let cursorQuery = Data([0x1B, 0x5B, 0x36, 0x6E])
+        var scanBuffer = StreamScanBuffer(maxNeedle: cursorQuery.count)
         var buffer = BoundedOutputBuffer()
         func appendOutput(_ data: Data) throws {
             guard buffer.append(data) else {
@@ -202,111 +165,127 @@ actor ClaudeCLISession {
                 throw SessionError.outputTooLarge
             }
         }
-        var scanTailText = ""
-        var normalizedScan = ""
-        var utf8Carry = Data()
-        let deadline = Date().addingTimeInterval(timeout)
+        var deadline = max(Date(), readyAt).addingTimeInterval(request.timeout)
         var lastOutputAt = Date()
         var lastEnterAt = Date()
+        var uncheckedFrame = false
+        var usagePanelOpen = false
+        var trustPending = false
+        var trustKeysLeft = 4
         var stoppedEarly = false
-        // Only send periodic Enter when the caller explicitly asks for it (used for /usage rendering).
-        // For /status, periodic input can keep producing output and prevent idle-timeout short-circuiting.
-        let effectiveEnterEvery: TimeInterval? = sendEnterEvery
-
         while Date() < deadline {
             let newData = self.readChunk()
             if !newData.isEmpty {
                 try appendOutput(newData)
                 lastOutputAt = Date()
-                Self.appendScanText(newData: newData, scanTailText: &scanTailText, utf8Carry: &utf8Carry)
-                if scanTailText.count > 8192 {
-                    scanTailText = String(scanTailText.suffix(8192))
-                }
-                normalizedScan = Self.normalizedNeedle(TextParsing.stripANSICodes(scanTailText))
-
-                let scanData = scanBuffer.append(newData)
-                if scanData.range(of: cursorQuery) != nil {
+                uncheckedFrame = true
+                if scanBuffer.append(newData).range(of: cursorQuery) != nil {
                     try? self.send("\u{1b}[1;1R")
                 }
-
-                for item in sendNeedles where !triggeredSends.contains(item.needle) {
-                    if normalizedScan.contains(item.needle) {
-                        try? self.send(item.keys)
-                        triggeredSends.insert(item.needle)
+            }
+            // Startup and command captures share one prompt path. Decode the retained bytes together so split UTF-8
+            // and cursor redraws cannot turn the default No selection into an accidental confirmation.
+            if uncheckedFrame, Date().timeIntervalSince(lastOutputAt) >= 0.2 || self.process?.isRunning == false,
+               let text = String(data: buffer.data, encoding: .utf8)
+            {
+                uncheckedFrame = false
+                let screen = ClaudeCLIScreen.render(text)
+                let normalized = Self.normalizedNeedle(screen)
+                if commandSent, trimmed == "/usage" {
+                    usagePanelOpen = usagePanelOpen || ClaudeStatusProbe.usageCaptureHasQuotaValue(normalized)
+                }
+                let trustKeys = Self.workspaceTrustKeys(onScreen: screen, acceptsTrust: self.launchedInProbeDirectory)
+                trustPending = trustKeys != nil || normalized.contains("quicksafetycheck:") ||
+                    normalized.contains("doyoutrustthefilesinthisfolder?") ||
+                    normalized.contains("readytocodehere?")
+                if trustPending {
+                    if self.process?.isRunning == true, trustKeysLeft > 0, let trustKeys {
+                        try self.send(trustKeys)
+                        trustKeysLeft = trustKeys == "\u{1b}" ? 0 : trustKeysLeft - 1
+                        readyAt = Date().addingTimeInterval(2)
+                    }
+                } else {
+                    if commandSent, stopNeedles.contains(where: normalized.contains)
+                        || (request.stopWhenNormalized?(normalized) == true)
+                    {
+                        stoppedEarly = true
+                        break
+                    }
+                    for needle in sendNeedles where !usagePanelOpen && !triggeredSends.contains(needle) {
+                        if self.process?.isRunning == true, normalized.contains(needle) {
+                            try? self.send("\r")
+                            triggeredSends.insert(needle)
+                            if !commandSent { readyAt = Date().addingTimeInterval(2) }
+                        }
                     }
                 }
-
-                if stopNeedles
-                    .contains(where: normalizedScan.contains) || (stopWhenNormalized?(normalizedScan) == true)
+            }
+            if !commandSent, !trustPending, !uncheckedFrame, Date() >= readyAt {
+                buffer.removeAll(keepingCapacity: true)
+                if !trimmed.isEmpty { try self.send(trimmed + "\r") }
+                commandSent = true
+                lastOutputAt = Date()
+                lastEnterAt = Date()
+                deadline = Date().addingTimeInterval(request.timeout)
+            }
+            if commandSent, !trustPending, !uncheckedFrame {
+                if request.idleTimeout.map({ !buffer.isEmpty && Date().timeIntervalSince(lastOutputAt) >= $0 }) == true
                 {
                     stoppedEarly = true
                     break
                 }
+                self.sendPeriodicEnterIfNeeded(
+                    every: usagePanelOpen ? nil : request.sendEnterEvery,
+                    lastEnterAt: &lastEnterAt)
             }
-
-            if self.shouldStopForIdleTimeout(
-                idleTimeout: idleTimeout,
-                bufferIsEmpty: buffer.isEmpty,
-                lastOutputAt: lastOutputAt)
-            {
-                stoppedEarly = true
-                break
-            }
-
-            self.sendPeriodicEnterIfNeeded(every: effectiveEnterEvery, lastEnterAt: &lastEnterAt)
-
             if let proc = self.process, !proc.isRunning {
+                Self.log.warning(
+                    "Claude CLI session exited during capture",
+                    metadata: ["status": "\(proc.terminationStatus)"])
                 throw SessionError.processExited
             }
-
             try await Task.sleep(nanoseconds: 60_000_000)
         }
-
         if stoppedEarly {
-            let settle = max(0, min(settleAfterStop, deadline.timeIntervalSinceNow))
-            if settle > 0 {
-                let settleDeadline = Date().addingTimeInterval(settle)
-                while Date() < settleDeadline {
-                    let newData = self.readChunk()
-                    if !newData.isEmpty {
-                        try appendOutput(newData)
-                    }
-                    try await Task.sleep(nanoseconds: 50_000_000)
-                }
+            let settleDeadline = min(deadline, Date().addingTimeInterval(max(0, request.settleAfterStop)))
+            while Date() < settleDeadline {
+                try appendOutput(self.readChunk())
+                try await Task.sleep(nanoseconds: 50_000_000)
             }
         }
-
-        guard !buffer.data.isEmpty, let text = String(data: buffer.data, encoding: .utf8) else {
-            throw SessionError.timedOut
-        }
+        guard commandSent, !trustPending, !buffer.isEmpty,
+              let text = String(data: buffer.data, encoding: .utf8) else { throw SessionError.timedOut }
         return text
     }
 
-    private static func appendScanText(newData: Data, scanTailText: inout String, utf8Carry: inout Data) {
-        // PTY reads can split multibyte UTF-8 sequences. Keep a small carry buffer so prompt/stop scanning doesn't
-        // drop chunks when the decode fails due to an incomplete trailing sequence.
-        var combined = Data()
-        combined.reserveCapacity(utf8Carry.count + newData.count)
-        combined.append(utf8Carry)
-        combined.append(newData)
-
-        if let chunk = String(data: combined, encoding: .utf8) {
-            scanTailText.append(chunk)
-            utf8Carry.removeAll(keepingCapacity: true)
-            return
+    /// Returns the key for the workspace trust dialog on screen, or nil when it is not shown. Without `acceptsTrust`,
+    /// Escape cancels the dialog whichever option is selected. With it, an arrow moves the `❯` marker toward "Yes, I
+    /// trust this folder" and Enter follows once the marker is on it; nil while no marker is found, so Enter can never
+    /// confirm a different option.
+    static func workspaceTrustKeys(onScreen screen: String, acceptsTrust: Bool) -> String? {
+        let normalized = Self.normalizedNeedle(screen)
+        let lines = screen.components(separatedBy: "\n")
+        let option = "yes,itrustthisfolder"
+        guard let optionRow = lines.firstIndex(where: { Self.normalizedNeedle($0).contains(option) }) else {
+            if normalized.contains("quicksafetycheck:") { return acceptsTrust ? nil : "\u{1b}" }
+            if normalized.contains("doyoutrustthefilesinthisfolder?") { return acceptsTrust ? "y\r" : "\u{1b}" }
+            if normalized.contains("readytocodehere?") { return acceptsTrust ? "\r" : "\u{1b}" }
+            return nil
         }
-
-        for trimCount in 1...3 where combined.count > trimCount {
-            let prefix = combined.dropLast(trimCount)
-            if let chunk = String(data: prefix, encoding: .utf8) {
-                scanTailText.append(chunk)
-                utf8Carry = Data(combined.suffix(trimCount))
-                return
-            }
+        guard acceptsTrust else { return "\u{1b}" }
+        // Only accept a marker from the same option list; blank lines separate it from the dialog's other text.
+        let isBlank = { (row: Int) in lines[row].allSatisfy(\.isWhitespace) }
+        var firstRow = optionRow
+        while firstRow > lines.startIndex, !isBlank(firstRow - 1) {
+            firstRow -= 1
         }
-
-        // If the data is still not UTF-8 decodable, keep only a small suffix to avoid unbounded growth.
-        utf8Carry = Data(combined.suffix(12))
+        var lastRow = optionRow
+        while lastRow < lines.endIndex - 1, !isBlank(lastRow + 1) {
+            lastRow += 1
+        }
+        guard let markerRow = (firstRow...lastRow).first(where: { lines[$0].contains("❯") }) else { return nil }
+        if markerRow == optionRow { return "\r" }
+        return markerRow < optionRow ? "\u{1b}[B" : "\u{1b}[A"
     }
 
     func reset() async {
@@ -316,24 +295,26 @@ actor ClaudeCLISession {
         await self.operationGate.release(id: operationID)
     }
 
-    private func ensureStarted(
-        binary: String,
-        accountScope: String?,
-        environment: [String: String]) throws
-    {
+    /// Returns whether the existing process was reused.
+    private func ensureStarted(request: CaptureRequest) throws -> Bool {
         let sessionIdentity = SessionIdentity(
-            binaryPath: binary,
-            accountScope: accountScope,
-            environment: Self.launchEnvironment(baseEnv: environment))
+            binaryPath: request.binary,
+            accountScope: request.accountScope,
+            environment: Self.launchEnvironment(baseEnv: request.environment))
         if let proc = self.process, proc.isRunning, self.sessionIdentity == sessionIdentity {
             Self.log.debug("Claude CLI session reused")
-            return
+            return true
         }
         self.cleanup()
+        let workingDirectory = try self.workingDirectory ?? Self.isolatedProbeWorkingDirectoryURL()
 
         var primaryFD: Int32 = -1
         var secondaryFD: Int32 = -1
-        var win = winsize(ws_row: 50, ws_col: 160, ws_xpixel: 0, ws_ypixel: 0)
+        var win = winsize(
+            ws_row: UInt16(ClaudeCLIScreen.rows),
+            ws_col: UInt16(ClaudeCLIScreen.columns),
+            ws_xpixel: 0,
+            ws_ypixel: 0)
         guard openpty(&primaryFD, &secondaryFD, nil, nil, &win) == 0 else {
             Self.log.warning("Claude CLI PTY openpty failed")
             throw SessionError.launchFailed("openpty failed")
@@ -344,8 +325,7 @@ actor ClaudeCLISession {
         let secondaryHandle = FileHandle(fileDescriptor: secondaryFD, closeOnDealloc: true)
 
         let proc = Process()
-        let resolvedURL = URL(fileURLWithPath: binary)
-        let workingDirectory = ClaudeStatusProbe.preparedProbeWorkingDirectoryURL()
+        let resolvedURL = URL(fileURLWithPath: request.binary)
         // A crashed probe can leave a JSONL behind. Claude treats `--session-id` as creation-only when that local
         // transcript exists, so clear the probe-owned artifact before reusing the account-side identifier.
         ClaudeProbeSessionArtifactCleaner.cleanupProbeSessionArtifacts(
@@ -356,10 +336,12 @@ actor ClaudeCLISession {
         let disableWatchdog = sessionIdentity.environment["CODEXBAR_DISABLE_CLAUDE_WATCHDOG"] == "1"
         if !disableWatchdog,
            resolvedURL.lastPathComponent == "claude",
-           let watchdog = TTYCommandRunner.locateBundledHelper("CodexBarClaudeWatchdog")
+           let watchdog = TTYCommandRunner.locateBundledHelper(
+               "CodexBarClaudeWatchdog",
+               environment: sessionIdentity.environment)
         {
             proc.executableURL = URL(fileURLWithPath: watchdog)
-            proc.arguments = ["--", binary] + claudeArguments
+            proc.arguments = ["--", request.binary] + claudeArguments
         } else {
             proc.executableURL = resolvedURL
             proc.arguments = claudeArguments
@@ -369,8 +351,10 @@ actor ClaudeCLISession {
         proc.standardError = secondaryHandle
 
         proc.currentDirectoryURL = workingDirectory
+        let ownershipReaper = ProcessOwnershipReaper()
         var env = sessionIdentity.environment
         env["PWD"] = workingDirectory.path
+        env[ProcessOwnershipReaper.environmentKey] = ownershipReaper.marker
         proc.environment = env
 
         guard TTYCommandRunner.beginActiveProcessLaunchForAppShutdown() else {
@@ -384,7 +368,7 @@ actor ClaudeCLISession {
             try proc.run()
             Self.log.debug(
                 "Claude CLI session started",
-                metadata: ["binary": URL(fileURLWithPath: binary).lastPathComponent])
+                metadata: ["binary": resolvedURL.lastPathComponent])
         } catch {
             Self.log.warning("Claude CLI launch failed", metadata: ["error": error.localizedDescription])
             try? primaryHandle.close()
@@ -395,7 +379,7 @@ actor ClaudeCLISession {
         let pid = proc.processIdentifier
         guard TTYCommandRunner.registerActiveProcessForAppShutdown(
             pid: pid,
-            binary: URL(fileURLWithPath: binary).lastPathComponent)
+            binary: resolvedURL.lastPathComponent)
         else {
             proc.terminate()
             kill(pid, SIGKILL)
@@ -405,7 +389,7 @@ actor ClaudeCLISession {
         }
 
         var processGroup: pid_t?
-        if setpgid(pid, pid) == 0 {
+        if setpgid(pid, pid) == 0 || getpgid(pid) == pid {
             processGroup = pid
             TTYCommandRunner.updateActiveProcessGroupForAppShutdown(pid: pid, processGroup: processGroup)
         }
@@ -415,12 +399,25 @@ actor ClaudeCLISession {
         self.primaryHandle = primaryHandle
         self.secondaryHandle = secondaryHandle
         self.processGroup = processGroup
+        self.rootProcessIdentity = TTYProcessTreeTerminator.processIdentity(for: pid)
+        self.ownershipReaper = ownershipReaper
         self.sessionIdentity = sessionIdentity
         self.startedAt = Date()
+        // Only the dedicated probe directory may be trusted, never `probeWorkingDirectoryURL()`'s temporary fallback.
+        self.launchedInProbeDirectory = ClaudeStatusProbe.isDedicatedProbeWorkingDirectory(workingDirectory)
+        return false
     }
 
-    /// Opt usage probes out of Remote Control without changing saved settings or managed policy.
-    static let probeSettingsArguments = ["--settings", #"{"remoteControlAtStartup":false}"#]
+    static func isolatedProbeWorkingDirectoryURL() throws -> URL {
+        let directory = ClaudeStatusProbe.preparedProbeWorkingDirectoryURL()
+        guard ClaudeStatusProbe.isDedicatedProbeWorkingDirectory(directory) else {
+            throw SessionError.ioFailed("Cannot prepare Claude's isolated probe directory.")
+        }
+        return directory
+    }
+
+    /// Opt usage probes out of Remote Control and the user's hooks without changing saved settings or managed policy.
+    static let probeSettingsArguments = ["--settings", #"{"remoteControlAtStartup":false,"disableAllHooks":true}"#]
 
     static func launchArguments(sessionID: UUID) -> [String] {
         // Reuse a probe-owned ID: interactive `/usage` cannot use print-only no-persistence.
@@ -470,28 +467,98 @@ actor ClaudeCLISession {
     }
 
     static func launchEnvironment(baseEnv: [String: String] = ProcessInfo.processInfo.environment) -> [String: String] {
-        var env = self.scrubbedClaudeEnvironment(from: TTYCommandRunner.enrichedEnvironment(baseEnv: baseEnv))
+        var env = TTYCommandRunner.enrichedEnvironment(baseEnv: baseEnv)
+        for key in env.keys where key.hasPrefix("ANTHROPIC_")
+            || key == ClaudeOAuthCredentialsStore.environmentTokenKey
+            || key == ClaudeOAuthCredentialsStore.environmentScopesKey
+        {
+            env.removeValue(forKey: key)
+        }
         // Passive status and auth probes must not mutate or update the user's Claude CLI installation.
         env["DISABLE_AUTOUPDATER"] = "1"
+        // Claude's fullscreen renderer diffs the first /usage frame against a startup screen that the capture has
+        // already dropped, so the replay loses unchanged cells such as "Current week (all models)". The classic
+        // renderer draws the panel into fresh rows. This variable overrides CLAUDE_CODE_NO_FLICKER and `tui`.
+        env["CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN"] = "1"
         return env
     }
 
-    private static func scrubbedClaudeEnvironment(from base: [String: String]) -> [String: String] {
-        var env = base
-        let explicitKeys: [String] = [
-            ClaudeOAuthCredentialsStore.environmentTokenKey,
-            ClaudeOAuthCredentialsStore.environmentScopesKey,
-        ]
-        for key in explicitKeys {
-            env.removeValue(forKey: key)
+    #if canImport(Darwin)
+    private func currentLiveTreeIdentities() -> Set<TTYProcessTreeTerminator.ProcessIdentity> {
+        guard let proc = self.process, proc.isRunning,
+              let rootIdentity = self.rootProcessIdentity
+              ?? TTYProcessTreeTerminator.processIdentity(for: proc.processIdentifier),
+              TTYProcessTreeTerminator.isCurrent(rootIdentity)
+        else { return [] }
+        let rootPID = rootIdentity.pid
+        let treePIDs = Set([rootPID] + TTYProcessTreeTerminator.descendantPIDs(of: rootPID))
+        let uid = getuid()
+        var identities: Set<TTYProcessTreeTerminator.ProcessIdentity> = []
+        for pid in treePIDs {
+            guard let info = DarwinProcessEnumerator.processInfo(pid: pid),
+                  info.pbi_uid == uid,
+                  pid == rootPID || treePIDs.contains(pid_t(info.pbi_ppid)),
+                  let identity = TTYProcessTreeTerminator.processIdentity(for: pid),
+                  TTYProcessTreeTerminator.isCurrent(identity)
+            else { continue }
+            identities.insert(identity)
         }
-        for key in env.keys where key.hasPrefix("ANTHROPIC_") {
-            env.removeValue(forKey: key)
+        return identities
+    }
+
+    private func ownsProcess(
+        _ identity: TTYProcessTreeTerminator.ProcessIdentity,
+        marker: String?,
+        liveTreeIdentities: Set<TTYProcessTreeTerminator.ProcessIdentity>) -> Bool
+    {
+        let pid = identity.pid
+        guard pid > 1, pid != getpid(),
+              let info = DarwinProcessEnumerator.processInfo(pid: pid),
+              info.pbi_uid == getuid(),
+              TTYProcessTreeTerminator.isCurrent(identity)
+        else { return false }
+        if liveTreeIdentities.contains(identity) {
+            return true
         }
-        return env
+        let group = getpgid(pid)
+        if group > 1, group != getpgrp(),
+           liveTreeIdentities.contains(where: { leader in
+               leader.pid == group
+                   && identity.startToken >= leader.startToken
+                   && TTYProcessTreeTerminator.isCurrent(leader)
+                   && getpgid(leader.pid) == group
+           })
+        {
+            return TTYProcessTreeTerminator.isCurrent(identity) && getpgid(pid) == group
+        }
+        guard let marker else { return false }
+        let environment = DarwinProcessEnumerator.environment(
+            pid: pid,
+            names: [ProcessOwnershipReaper.environmentKey])
+        return environment?[ProcessOwnershipReaper.environmentKey] == marker
+            && TTYProcessTreeTerminator.isCurrent(identity)
+    }
+    #endif
+
+    private func releaseSleepInhibitors() {
+        #if canImport(Darwin)
+        let marker = self.ownershipReaper?.marker
+        let liveTreeIdentities = self.currentLiveTreeIdentities()
+        guard marker != nil || !liveTreeIdentities.isEmpty else { return }
+        for pid in DarwinProcessEnumerator.allPIDs() {
+            guard DarwinProcessEnumerator.executablePath(pid: pid) == "/usr/bin/caffeinate",
+                  let identity = TTYProcessTreeTerminator.processIdentity(for: pid),
+                  self.ownsProcess(identity, marker: marker, liveTreeIdentities: liveTreeIdentities),
+                  TTYProcessTreeTerminator.isCurrent(identity)
+            else { continue }
+            kill(identity.pid, SIGTERM)
+        }
+        #endif
     }
 
     private func cleanup() {
+        self.releaseSleepInhibitors()
+        let ownershipReaper = self.ownershipReaper
         if self.process != nil {
             Self.log.debug("Claude CLI session stopping")
         }
@@ -502,6 +569,7 @@ actor ClaudeCLISession {
         try? self.secondaryHandle?.close()
 
         let descendants = self.process.map { TTYProcessTreeTerminator.descendantPIDs(of: $0.processIdentifier) } ?? []
+        let descendantIdentities = descendants.compactMap { TTYProcessTreeTerminator.processIdentity(for: $0) }
         if let proc = self.process, proc.isRunning {
             proc.terminate()
         }
@@ -510,25 +578,30 @@ actor ClaudeCLISession {
                 rootPID: proc.processIdentifier,
                 processGroup: self.processGroup,
                 signal: SIGTERM,
-                knownDescendants: descendants)
+                knownDescendants: descendantIdentities.filter(TTYProcessTreeTerminator.isCurrent).map(\.pid))
         }
         let waitDeadline = Date().addingTimeInterval(1.0)
         if let proc = self.process {
             while proc.isRunning, Date() < waitDeadline {
                 usleep(100_000)
             }
+            let liveDescendants = descendantIdentities.filter(TTYProcessTreeTerminator.isCurrent).map(\.pid)
             if proc.isRunning {
                 TTYProcessTreeTerminator.terminateProcessTree(
                     rootPID: proc.processIdentifier,
                     processGroup: self.processGroup,
                     signal: SIGKILL,
-                    knownDescendants: descendants)
+                    knownDescendants: liveDescendants)
             } else {
-                for pid in descendants where pid > 0 {
+                for pid in liveDescendants where pid > 0 {
                     kill(pid, SIGKILL)
                 }
             }
+            ownershipReaper?.reap(processGroup: self.processGroup)
             TTYCommandRunner.unregisterActiveProcessForAppShutdown(pid: proc.processIdentifier)
+            ProcessExitRelease.afterExit(proc)
+        } else {
+            ownershipReaper?.reap(processGroup: self.processGroup)
         }
 
         self.process = nil
@@ -536,8 +609,11 @@ actor ClaudeCLISession {
         self.secondaryHandle = nil
         self.primaryFD = -1
         self.processGroup = nil
+        self.rootProcessIdentity = nil
+        self.ownershipReaper = nil
         self.sessionIdentity = nil
         self.startedAt = nil
+        self.launchedInProbeDirectory = false
     }
 
     private func readChunk() -> Data {
@@ -555,19 +631,6 @@ actor ClaudeCLISession {
         return appended
     }
 
-    private func drainOutput() {
-        _ = self.readChunk()
-    }
-
-    private func shouldStopForIdleTimeout(
-        idleTimeout: TimeInterval?,
-        bufferIsEmpty: Bool,
-        lastOutputAt: Date) -> Bool
-    {
-        guard let idleTimeout, !bufferIsEmpty else { return false }
-        return Date().timeIntervalSince(lastOutputAt) >= idleTimeout
-    }
-
     private func sendPeriodicEnterIfNeeded(every: TimeInterval?, lastEnterAt: inout Date) {
         guard let every, Date().timeIntervalSince(lastEnterAt) >= every else { return }
         try? self.send("\r")
@@ -575,9 +638,7 @@ actor ClaudeCLISession {
     }
 
     private func send(_ text: String) throws {
-        guard let data = text.data(using: .utf8) else { return }
-        guard self.primaryFD >= 0 else { throw SessionError.processExited }
-        try self.writeAllToPrimary(data)
+        try self.writeAllToPrimary(Data(text.utf8))
     }
 
     private func writeAllToPrimary(_ data: Data) throws {

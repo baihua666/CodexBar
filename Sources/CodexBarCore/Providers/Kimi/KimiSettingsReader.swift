@@ -5,7 +5,7 @@ public enum KimiSettingsReader {
     public static let codeAPIBaseURLEnvironmentKey = "KIMI_CODE_BASE_URL"
     public static let codeHomeEnvironmentKey = "KIMI_CODE_HOME"
     public static let codeOAuthHostEnvironmentKeys = ["KIMI_CODE_OAUTH_HOST", "KIMI_OAUTH_HOST"]
-    public static let defaultCodeAPIBaseURL = URL(string: "https://api.kimi.com")!
+    public static let defaultCodeAPIBaseURL = KimiRegion.china.apiBaseURL
     private static let codePlatform = "kimi_code_cli"
 
     public static func authToken(environment: [String: String] = ProcessInfo.processInfo.environment) -> String? {
@@ -14,19 +14,15 @@ public enum KimiSettingsReader {
     }
 
     public static func apiKey(environment: [String: String] = ProcessInfo.processInfo.environment) -> String? {
-        for key in self.apiKeyEnvironmentKeys {
-            if let value = SettingsValue.cleaned(environment[key]) {
-                return value
-            }
-        }
-        return nil
+        SettingsValue.cleaned(environment[self.apiKeyEnvironmentKeys[0]])
     }
 
     public static func codeAPIBaseURL(
+        region: KimiRegion = .china,
         environment: [String: String] = ProcessInfo.processInfo.environment) throws -> URL
     {
         guard let raw = SettingsValue.cleaned(environment[self.codeAPIBaseURLEnvironmentKey]) else {
-            return self.defaultCodeAPIBaseURL
+            return region.apiBaseURL
         }
 
         guard URL(string: raw)?.scheme != nil,
@@ -38,24 +34,22 @@ public enum KimiSettingsReader {
     }
 
     public static func kimiCodeAccessToken(
+        region: KimiRegion = .china,
         environment: [String: String] = ProcessInfo.processInfo.environment,
         now: Date = Date()) -> String?
     {
-        guard !self.hasCodeEndpointOverride(environment: environment),
-              let credential = self.kimiCodeCredential(environment: environment)
-        else {
-            return nil
-        }
+        guard let credential = self.kimiCodeCredential(region: region, environment: environment),
+              let expiresAt = credential.expiresAt, expiresAt.isFinite,
+              expiresAt > now.addingTimeInterval(60).timeIntervalSince1970 else { return nil }
         let token = credential.accessToken.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !token.isEmpty, self.isKimiCodeCredentialFresh(credential, now: now) else { return nil }
-        return token
+        return token.isEmpty ? nil : token
     }
 
     public static func hasKimiCodeCredential(
+        region: KimiRegion = .china,
         environment: [String: String] = ProcessInfo.processInfo.environment) -> Bool
     {
-        guard !self.hasCodeEndpointOverride(environment: environment),
-              let credential = self.kimiCodeCredential(environment: environment)
+        guard let credential = self.kimiCodeCredential(region: region, environment: environment)
         else {
             return false
         }
@@ -86,17 +80,17 @@ public enum KimiSettingsReader {
         return self.codeOAuthHostEnvironmentKeys.contains { SettingsValue.cleaned(environment[$0]) != nil }
     }
 
-    private static func kimiCodeCredential(environment: [String: String]) -> KimiCodeOAuthCredential? {
+    private static func kimiCodeCredential(
+        region: KimiRegion,
+        environment: [String: String]) -> KimiCodeOAuthCredential?
+    {
+        // The CLI file has no issuing-host metadata; keep its historical China-only scope.
+        guard region == .china, !self.hasCodeEndpointOverride(environment: environment) else { return nil }
         let url = self.kimiCodeHomeURL(environment: environment)
             .appendingPathComponent("credentials", isDirectory: true)
             .appendingPathComponent("kimi-code.json")
         guard let data = try? Data(contentsOf: url) else { return nil }
         return try? JSONDecoder().decode(KimiCodeOAuthCredential.self, from: data)
-    }
-
-    private static func isKimiCodeCredentialFresh(_ credential: KimiCodeOAuthCredential, now: Date) -> Bool {
-        guard let expiresAt = credential.expiresAt, expiresAt.isFinite else { return false }
-        return expiresAt > now.addingTimeInterval(60).timeIntervalSince1970
     }
 
     private static func kimiCodeDeviceID(environment: [String: String]) -> String {
@@ -129,13 +123,13 @@ public enum KimiSettingsReader {
             .appendingPathComponent(".kimi-code", isDirectory: true)
     }
 
-    private static func asciiHeaderValue(_ raw: String, fallback: String = "unknown") -> String {
+    private static func asciiHeaderValue(_ raw: String) -> String {
         var ascii = ""
         for scalar in raw.unicodeScalars where (0x20...0x7E).contains(scalar.value) {
             ascii.unicodeScalars.append(scalar)
         }
         let value = ascii.trimmingCharacters(in: .whitespacesAndNewlines)
-        return value.isEmpty ? fallback : value
+        return value.isEmpty ? "unknown" : value
     }
 
     private static var operatingSystemName: String {

@@ -10,6 +10,8 @@ actor CLIServeOperationCoordinator<Value: Sendable> {
     typealias Instant = ContinuousClock.Instant
     typealias Now = @Sendable () -> Instant
     typealias SleepUntil = @Sendable (Instant) async throws -> Void
+    typealias PublishPartial = @Sendable (Value) async -> Void
+    typealias Source = @Sendable (@escaping PublishPartial) async -> Value
 
     struct Snapshot: Equatable, Sendable {
         let operationCount: Int
@@ -34,12 +36,13 @@ actor CLIServeOperationCoordinator<Value: Sendable> {
         let generation: UInt64
         let fingerprint: String
         var deadline: Instant?
-        let makeValue: @Sendable () async -> Value
+        let makeValue: Source
         let acceptValue: @Sendable (Value) async -> Value
         var sourceTask: Task<Void, Never>?
         var deadlineTask: Task<Void, Never>?
         var waiters: [Waiter]
         var phase: OperationPhase
+        var partialValue: Value?
     }
 
     private struct Slot {
@@ -52,7 +55,7 @@ actor CLIServeOperationCoordinator<Value: Sendable> {
         let fingerprint: String
         let deadline: Instant?
         let timeoutValue: Value
-        let makeValue: @Sendable () async -> Value
+        let makeValue: Source
         let acceptValue: @Sendable (Value) async -> Value
     }
 
@@ -66,6 +69,7 @@ actor CLIServeOperationCoordinator<Value: Sendable> {
     // Callers validate route keys and provider keys come from UsageProvider, so
     // retained canceled work has a small, closed key space.
     private var slots: [String: Slot] = [:]
+    private var lastRefreshStarts: [String: Instant] = [:]
     private var nextGeneration: UInt64 = 0
     private var isShutDown = false
 
@@ -87,6 +91,25 @@ actor CLIServeOperationCoordinator<Value: Sendable> {
         accept: @Sendable @escaping (Value) async -> Value = { $0 },
         operation makeValue: @Sendable @escaping () async -> Value) async -> Value
     {
+        await self.value(
+            for: key,
+            fingerprint: fingerprint,
+            deadline: deadline,
+            timeoutValue: timeoutValue,
+            accept: accept,
+            operationWithProgress: { _ in await makeValue() })
+    }
+
+    /// Partial values are caller-prepared timeout fallbacks, never committed through `accept`.
+    /// They belong to the source generation, so all coalesced waiters see the same progress.
+    func value(
+        for key: String,
+        fingerprint: String,
+        deadline: Instant?,
+        timeoutValue: Value,
+        accept: @Sendable @escaping (Value) async -> Value = { $0 },
+        operationWithProgress makeValue: @escaping Source) async -> Value
+    {
         let request = OperationRequest(
             key: key,
             fingerprint: fingerprint,
@@ -98,7 +121,7 @@ actor CLIServeOperationCoordinator<Value: Sendable> {
 
         self.expireOverdueOperations(for: key)
         guard let slot = self.slots[key], let active = slot.active else {
-            return await self.installActive(request)
+            return await self.install(request, target: .active)
         }
 
         if active.fingerprint == fingerprint, active.phase != .timedOut {
@@ -115,7 +138,7 @@ actor CLIServeOperationCoordinator<Value: Sendable> {
         if let pending = self.slots[key]?.pending {
             self.timeoutPending(for: key, generation: pending.generation)
         }
-        return await self.installPending(request)
+        return await self.install(request, target: .pending)
     }
 
     func shutdown() {
@@ -132,8 +155,20 @@ actor CLIServeOperationCoordinator<Value: Sendable> {
             self.timeoutPending(for: key, generation: generation)
         }
         for (key, generation) in active {
-            self.shutdownActive(for: key, generation: generation)
+            self.timeoutActive(for: key, generation: generation, includingAccepting: true)
         }
+    }
+
+    /// Called inside an owned source operation, so a wait retains the provider's coalescing slot.
+    func waitForRefreshInterval(for key: String, minimumInterval: Duration) async throws {
+        if let lastStart = self.lastRefreshStarts[key] {
+            let nextStart = lastStart.advanced(by: minimumInterval)
+            if nextStart > self.now() {
+                try await self.sleepUntil(nextStart)
+            }
+        }
+        try Task.checkCancellation()
+        self.lastRefreshStarts[key] = self.now()
     }
 
     func snapshot() -> Snapshot {
@@ -152,7 +187,8 @@ actor CLIServeOperationCoordinator<Value: Sendable> {
         return self.nextGeneration
     }
 
-    private func installActive(_ request: OperationRequest) async -> Value {
+    private func install(_ request: OperationRequest, target: WaitTarget) async -> Value {
+        let startNow = target == .active || self.slots[request.key]?.active == nil
         let generation = self.allocateGeneration()
         let waiterID = UUID()
         return await withTaskCancellationHandler {
@@ -169,52 +205,24 @@ actor CLIServeOperationCoordinator<Value: Sendable> {
                         id: waiterID,
                         continuation: continuation,
                         timeoutValue: request.timeoutValue))
-                operation.sourceTask = self.makeSourceTask(
-                    key: request.key,
-                    generation: generation,
-                    makeValue: request.makeValue)
+                if startNow {
+                    operation.sourceTask = self.makeSourceTask(
+                        key: request.key,
+                        generation: generation,
+                        makeValue: request.makeValue)
+                } else if self.slots[request.key]?.active == nil {
+                    continuation.resume(returning: request.timeoutValue)
+                    return
+                }
                 operation.deadlineTask = self.makeDeadlineTask(
                     key: request.key,
                     generation: generation,
                     deadline: request.deadline)
-                self.slots[request.key] = Slot(active: operation, pending: nil)
-            }
-        } onCancel: {
-            Task { await self.cancelWaiter(id: waiterID, for: request.key) }
-        }
-    }
-
-    private func installPending(_ request: OperationRequest) async -> Value {
-        guard self.slots[request.key]?.active != nil else {
-            return await self.installActive(request)
-        }
-
-        let generation = self.allocateGeneration()
-        let waiterID = UUID()
-        return await withTaskCancellationHandler {
-            await withCheckedContinuation { continuation in
-                guard !Task.isCancelled, !self.isShutDown, !self.isExpired(request.deadline) else {
-                    continuation.resume(returning: request.timeoutValue)
-                    return
+                if startNow {
+                    self.slots[request.key] = Slot(active: operation, pending: nil)
+                } else {
+                    self.slots[request.key]?.pending = operation
                 }
-                guard var slot = self.slots[request.key], slot.active != nil else {
-                    continuation.resume(returning: request.timeoutValue)
-                    return
-                }
-
-                var operation = self.makeOperation(
-                    request,
-                    generation: generation,
-                    waiter: Waiter(
-                        id: waiterID,
-                        continuation: continuation,
-                        timeoutValue: request.timeoutValue))
-                operation.deadlineTask = self.makeDeadlineTask(
-                    key: request.key,
-                    generation: generation,
-                    deadline: request.deadline)
-                slot.pending = operation
-                self.slots[request.key] = slot
             }
         } onCancel: {
             Task { await self.cancelWaiter(id: waiterID, for: request.key) }
@@ -284,18 +292,33 @@ actor CLIServeOperationCoordinator<Value: Sendable> {
             sourceTask: nil,
             deadlineTask: nil,
             waiters: [waiter],
-            phase: .running)
+            phase: .running,
+            partialValue: nil)
     }
 
     private func makeSourceTask(
         key: String,
         generation: UInt64,
-        makeValue: @Sendable @escaping () async -> Value) -> Task<Void, Never>
+        makeValue: @escaping Source) -> Task<Void, Never>
     {
         Task.detached { [self] in
-            let value = await makeValue()
+            let value = await makeValue { partial in
+                await self.publishPartial(partial, for: key, generation: generation)
+            }
             await self.sourceProduced(value, for: key, generation: generation)
         }
+    }
+
+    private func publishPartial(_ value: Value, for key: String, generation: UInt64) {
+        guard var slot = self.slots[key],
+              var operation = slot.active,
+              operation.generation == generation,
+              operation.phase == .running,
+              !self.isExpired(operation.deadline)
+        else { return }
+        operation.partialValue = value
+        slot.active = operation
+        self.slots[key] = slot
     }
 
     private func makeDeadlineTask(
@@ -323,7 +346,7 @@ actor CLIServeOperationCoordinator<Value: Sendable> {
             let waiter = active.waiters.remove(at: index)
             slot.active = active
             self.slots[key] = slot
-            waiter.continuation.resume(returning: waiter.timeoutValue)
+            waiter.continuation.resume(returning: active.partialValue ?? waiter.timeoutValue)
             if active.waiters.isEmpty, active.phase == .running {
                 self.timeoutActive(for: key, generation: active.generation)
             }
@@ -368,14 +391,12 @@ actor CLIServeOperationCoordinator<Value: Sendable> {
         }
     }
 
-    private func timeoutActive(for key: String, generation: UInt64) {
+    private func timeoutActive(for key: String, generation: UInt64, includingAccepting: Bool = false) {
         guard var slot = self.slots[key],
               var operation = slot.active,
               operation.generation == generation,
-              operation.phase == .running
-        else {
-            return
-        }
+              operation.phase == .running || (includingAccepting && operation.phase == .accepting)
+        else { return }
 
         operation.phase = .timedOut
         operation.sourceTask?.cancel()
@@ -387,31 +408,7 @@ actor CLIServeOperationCoordinator<Value: Sendable> {
         self.slots[key] = slot
 
         for waiter in waiters {
-            waiter.continuation.resume(returning: waiter.timeoutValue)
-        }
-    }
-
-    private func shutdownActive(for key: String, generation: UInt64) {
-        guard var slot = self.slots[key],
-              var operation = slot.active,
-              operation.generation == generation
-        else {
-            return
-        }
-        if operation.phase == .running {
-            self.timeoutActive(for: key, generation: generation)
-            return
-        }
-        guard operation.phase == .accepting else { return }
-
-        operation.phase = .timedOut
-        operation.sourceTask?.cancel()
-        let waiters = operation.waiters
-        operation.waiters.removeAll()
-        slot.active = operation
-        self.slots[key] = slot
-        for waiter in waiters {
-            waiter.continuation.resume(returning: waiter.timeoutValue)
+            waiter.continuation.resume(returning: operation.partialValue ?? waiter.timeoutValue)
         }
     }
 
@@ -446,56 +443,34 @@ actor CLIServeOperationCoordinator<Value: Sendable> {
         }
         guard var operation = slot.active, operation.generation == generation else { return }
 
-        if operation.phase == .timedOut {
-            // Keep ownership through the commit so a newer generation cannot
-            // start and then be overwritten by this older result.
-            let acceptedValue = await operation.acceptValue(value)
-
-            guard var refreshed = self.slots[key],
-                  let completed = refreshed.active,
-                  completed.generation == generation
-            else {
-                return
-            }
-
-            refreshed.active = nil
-            if let pending = refreshed.pending,
-               pending.fingerprint == completed.fingerprint
-            {
-                pending.deadlineTask?.cancel()
-                refreshed.pending = nil
-                self.store(refreshed, for: key)
-                for waiter in pending.waiters {
-                    waiter.continuation.resume(returning: acceptedValue)
-                }
-                return
-            }
-
-            self.store(refreshed, for: key)
-            self.promotePending(for: key)
-            return
+        // Keep the slot through the bounded cache commit. A late result may
+        // satisfy an identical pending request, but shutdown during acceptance
+        // must still release the original waiters.
+        let wasTimedOut = operation.phase == .timedOut
+        if !wasTimedOut {
+            operation.phase = .accepting
+            operation.deadlineTask?.cancel()
+            operation.deadlineTask = nil
+            slot.active = operation
+            self.slots[key] = slot
         }
-
-        // Source completion wins the deadline only on this actor turn. `accept`
-        // is restricted to bounded in-process projection/cache work: keep the
-        // slot owned through that commit so a newer generation cannot start and
-        // then be overwritten by this older result. Shutdown still releases the
-        // waiters even if a commit is briefly queued on another actor.
-        operation.phase = .accepting
-        operation.deadlineTask?.cancel()
-        operation.deadlineTask = nil
-        slot.active = operation
-        self.slots[key] = slot
         let acceptedValue = await operation.acceptValue(value)
-
         guard var refreshed = self.slots[key],
               let completed = refreshed.active,
               completed.generation == generation
-        else {
+        else { return }
+
+        refreshed.active = nil
+        if wasTimedOut, let pending = refreshed.pending, pending.fingerprint == completed.fingerprint {
+            pending.deadlineTask?.cancel()
+            refreshed.pending = nil
+            self.store(refreshed, for: key)
+            for waiter in pending.waiters {
+                waiter.continuation.resume(returning: acceptedValue)
+            }
             return
         }
 
-        refreshed.active = nil
         self.store(refreshed, for: key)
         if completed.phase == .accepting {
             for waiter in completed.waiters {

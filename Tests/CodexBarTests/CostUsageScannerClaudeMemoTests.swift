@@ -2,7 +2,7 @@ import Foundation
 import Testing
 @testable import CodexBarCore
 
-@Suite(.serialized)
+@Suite(.serialized, CostUsageClaudeCacheFixtures())
 struct CostUsageScannerClaudeMemoTests {
     @Test(arguments: [false, true])
     func `atomic transcript replacement discards prior rows in warm and cold processes`(cold: Bool) throws {
@@ -181,7 +181,7 @@ struct CostUsageScannerClaudeMemoTests {
         #expect(metrics == CostUsageScanner.ClaudeScanWorkMetrics())
     }
 
-    @Test(arguments: [nil, 0, 4, CostUsageClaudeReportMemo.reportSemanticsVersion + 1] as [Int?])
+    @Test(arguments: [nil, 0, 4, 5, 6, 7, 9, CostUsageClaudeReportMemo.reportSemanticsVersion + 1] as [Int?])
     func `cold process rejects reports from incompatible semantics`(revision: Int?) throws {
         let env = try CostUsageTestEnvironment()
         defer { env.cleanup() }
@@ -191,7 +191,7 @@ struct CostUsageScannerClaudeMemoTests {
         let initial = self.load(day: day, options: options)
         let sourceStamp = CostUsageClaudeFileStamp.read(at: sourceURL)
         let memoURL = CostUsageClaudeReportMemo.reportMemoFileURL(cacheFileURL: self.cacheURL(env: env))
-        var envelope = try #require(JSONSerialization.jsonObject(with: Data(contentsOf: memoURL)) as? [String: Any])
+        var envelope = try claudeMemoObjectForTesting(at: memoURL)
         envelope["reportSemanticsVersion"] = revision
         envelope["report"] = [
             "type": "codexbar-claude-report-memo", "data": [],
@@ -207,10 +207,11 @@ struct CostUsageScannerClaudeMemoTests {
         #expect(!initial.quotaSlices.isEmpty)
         #expect(restarted.hourly == initial.hourly)
         #expect(restarted.quotaSlices == initial.quotaSlices)
+        // Publication evicts decoded source rows; a memo miss reloads the persisted artifact once.
         #expect(metrics.cacheDecodes == 1)
         #expect(metrics.transcriptParses == 0)
         #expect(CostUsageClaudeFileStamp.read(at: sourceURL) == sourceStamp)
-        let rewritten = try #require(JSONSerialization.jsonObject(with: Data(contentsOf: memoURL)) as? [String: Any])
+        let rewritten = try claudeMemoObjectForTesting(at: memoURL)
         #expect(rewritten["reportSemanticsVersion"] as? Int == CostUsageClaudeReportMemo.reportSemanticsVersion)
     }
 
@@ -230,6 +231,7 @@ struct CostUsageScannerClaudeMemoTests {
             try Data("invalid JSON".utf8).write(to: memoURL)
         }
 
+        CostUsageClaudeCacheIO.evictArtifactMemoForTesting(at: self.cacheURL(env: env))
         let (restarted, metrics) = self.recordedLoad(day: day, options: options)
 
         #expect(restarted.data == initial.data)
@@ -289,6 +291,7 @@ struct CostUsageScannerClaudeMemoTests {
         #expect(metrics.cacheDecodes == 1)
         #expect(metrics.transcriptParses == 1)
         #expect(metrics.incrementalTranscriptParses == 1)
+        #expect(metrics.reconciliations == 1)
         #expect(metrics.cacheEncodes == 1)
     }
 
@@ -410,6 +413,7 @@ struct CostUsageScannerClaudeMemoTests {
 
         if cold {
             CostUsageScanner.evictClaudeReportMemoForTesting(provider: .claude, cacheRoot: env.cacheRoot)
+            CostUsageClaudeCacheIO.evictArtifactMemoForTesting(at: cacheURL)
         }
         let (repriced, metrics) = self.recordedLoad(day: day, options: options)
 
@@ -516,7 +520,7 @@ struct CostUsageScannerClaudeMemoTests {
         let options = self.options(env: env)
         let original = self.load(day: day, options: options)
         let memoURL = CostUsageClaudeReportMemo.reportMemoFileURL(cacheFileURL: self.cacheURL(env: env))
-        var memo = try #require(JSONSerialization.jsonObject(with: Data(contentsOf: memoURL)) as? [String: Any])
+        var memo = try claudeMemoObjectForTesting(at: memoURL)
         var report = try #require(memo["report"] as? [String: Any])
         var days = try #require(report["data"] as? [[String: Any]])
         var models = try #require(days[0]["modelBreakdowns"] as? [[String: Any]])
@@ -539,6 +543,7 @@ struct CostUsageScannerClaudeMemoTests {
         memo["report"] = report
         try JSONSerialization.data(withJSONObject: memo).write(to: memoURL)
         CostUsageScanner.evictClaudeReportMemoForTesting(provider: .claude, cacheRoot: env.cacheRoot)
+        CostUsageClaudeCacheIO.evictArtifactMemoForTesting(at: self.cacheURL(env: env))
         let (loaded, work) = self.recordedLoad(day: day, options: options)
         let valid = ["absent", "zero", "positive"].contains(fixture)
         if valid {
@@ -610,22 +615,13 @@ struct CostUsageScannerClaudeMemoTests {
         input: Int,
         model: String = "claude-sonnet-4-20250514") -> [String: Any]
     {
-        [
-            "type": "assistant",
-            "timestamp": env.isoString(for: day),
-            "sessionId": "session-\(id)",
-            "requestId": "request-\(id)",
-            "message": [
-                "id": "message-\(id)",
-                "model": model,
-                "usage": [
-                    "input_tokens": input,
-                    "cache_creation_input_tokens": 0,
-                    "cache_read_input_tokens": 0,
-                    "output_tokens": 0,
-                ],
-            ],
-        ]
+        CostUsageLogFixture.claude(
+            timestamp: env.isoString(for: day),
+            model: model,
+            usage: (input: input, cacheCreation: 0, cacheRead: 0, output: 0),
+            messageID: "message-\(id)",
+            requestID: "request-\(id)",
+            sessionID: "session-\(id)")
     }
 
     private func catalog(model: String, inputRate: Double) throws -> ModelsDevCatalog {

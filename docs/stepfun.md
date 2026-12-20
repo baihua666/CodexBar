@@ -23,6 +23,10 @@ authenticated via an Oasis-Token obtained through a username + password login fl
    - **Manual mode**: Paste an Oasis-Token directly in Settings → Providers → StepFun.
    - **Environment variables**: `STEPFUN_USERNAME` + `STEPFUN_PASSWORD`, or `STEPFUN_TOKEN`.
 
+   The CLI reads the same saved username and password as the app. `codexbar config set-cookie --provider stepfun`
+   switches to Manual without overwriting the password. If you used an older CLI to set a token alongside a
+   username, set the token again. The old shared field cannot safely distinguish that token from a password.
+
 2. **Rate limit endpoint**
    - `POST https://platform.stepfun.com/api/step.openapi.devcenter.Dashboard/QueryStepPlanRateLimit`
    - Request headers: `Cookie: Oasis-Token=<token>`, `Content-Type: application/json`
@@ -52,12 +56,13 @@ authenticated via an Oasis-Token obtained through a username + password login fl
   - **Secondary window** (bottom bar): weekly rate limit (10 080 minutes).
   - `usedPercent` is computed as `(1.0 - left_rate) × 100`.
 - **Credit-based plans** (`plan_family: 2`, e.g. Mini, Pro):
-  - **Primary window** (top bar): combined credit balance, weighted from `credit_buckets`
+  - **Primary window** (top bar): labeled **Credit**, showing the combined credit balance weighted from `credit_buckets`
     residual/total values when available.
   - Without bucket sizes, uses `subscription_credit_left_rate` (or `topup_credit_left_rate` when
     no subscription rate exists); the independent percentages cannot be safely added.
   - No secondary window — credit plans don't have 5h/weekly rate-limit windows.
   - Credit plans with no balance data yet display no quota windows until a credit balance is available.
+  - Missing or zero reset timestamps remain unknown: no reset line or monthly pace is invented for those balances.
   - `usedPercent = (1.0 - credit_left_rate) × 100`.
 - Plan name is shown as the `loginMethod` label in the menu card (e.g. "Plus").
 - When auth source is set to **Off**, no background refreshes occur.

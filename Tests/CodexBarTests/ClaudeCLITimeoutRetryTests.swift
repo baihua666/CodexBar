@@ -3,7 +3,7 @@ import Testing
 @testable import CodexBar
 @testable import CodexBarCore
 
-@Suite(.serialized)
+@Suite(.serialized, ClaudeOAuthDefaultsFixtures())
 struct ClaudeCLITimeoutRetryTests {
     private actor AttemptRecorder {
         private var count = 0
@@ -72,7 +72,7 @@ struct ClaudeCLITimeoutRetryTests {
         let recorded = await attempts.snapshot()
         #expect(recorded.count == 2)
         #expect(recorded.timeouts == [24, 60])
-        #expect(snapshot.primary.usedPercent == 9)
+        #expect(snapshot.primary?.usedPercent == 9)
         #expect(snapshot.secondary?.usedPercent == 12)
         #expect(snapshot.accountEmail == "cli@example.com")
     }
@@ -135,7 +135,7 @@ struct ClaudeCLITimeoutRetryTests {
         }
 
         let snapshot = try await self.withLoggedInCLIWithoutOAuth {
-            try await self.withClaudeWebStub(handler: { request in
+            try await ClaudeFetcherTestFixture.withWebStub(handler: { request in
                 webRequests.record(request.url?.path ?? "<missing>")
                 throw URLError(.userAuthenticationRequired)
             }, operation: {
@@ -151,7 +151,7 @@ struct ClaudeCLITimeoutRetryTests {
         #expect(recorded.count == 2)
         #expect(recorded.timeouts == [12, 60])
         #expect(webRequests.snapshot().isEmpty)
-        #expect(snapshot.primary.usedPercent == 5)
+        #expect(snapshot.primary?.usedPercent == 5)
         #expect(snapshot.secondary?.usedPercent == 7)
         #expect(snapshot.accountEmail == "loading-cli@example.com")
     }
@@ -194,7 +194,7 @@ struct ClaudeCLITimeoutRetryTests {
         let recorded = await attempts.snapshot()
         #expect(recorded.count == 2)
         #expect(recorded.timeouts == [12, 60])
-        #expect(snapshot.primary.usedPercent == 28)
+        #expect(snapshot.primary?.usedPercent == 28)
         #expect(snapshot.secondary?.usedPercent == 36)
         #expect(snapshot.accountEmail == "auto-cli@example.com")
     }
@@ -276,6 +276,9 @@ struct ClaudeCLITimeoutRetryTests {
         ClaudeCLIRateLimitGate.resetForTesting()
         defer { ClaudeCLIRateLimitGate.resetForTesting() }
         ClaudeCLIRateLimitGate.recordRateLimit()
+        ClaudeOAuthKeychainPromptPreference.withApplicationUserDefaultsOverrideForTesting(InMemoryUserDefaults()) {
+            ClaudeCLIRateLimitGate.recordSuccess()
+        }
 
         let attempts = AttemptRecorder()
         let fetcher = ClaudeUsageFetcher(
@@ -321,49 +324,44 @@ struct ClaudeCLITimeoutRetryTests {
         let recorded = await attempts.snapshot()
         #expect(recorded.count == 1)
         #expect(recorded.timeouts == [24])
-        #expect(snapshot.primary.usedPercent == 11)
+        #expect(snapshot.primary?.usedPercent == 11)
         #expect(snapshot.secondary?.usedPercent == 17)
         #expect(snapshot.accountEmail == "manual-cli@example.com")
         #expect(ClaudeCLIRateLimitGate.currentBlockedUntil() == nil)
     }
 
-    private func withLoggedInCLIWithoutOAuth<T>(operation: () async throws -> T) async rethrows -> T {
-        let missingCredentialsURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent("missing-claude-creds-\(UUID().uuidString).json")
-        return try await KeychainCacheStore.withServiceOverrideForTesting("rat-107-\(UUID().uuidString)") {
-            KeychainCacheStore.setTestStoreForTesting(true)
-            defer { KeychainCacheStore.setTestStoreForTesting(false) }
-            return try await ClaudeOAuthCredentialsStore.withIsolatedMemoryCacheForTesting {
-                try await ClaudeOAuthCredentialsStore.withIsolatedCredentialsFileTrackingForTesting {
-                    try await ClaudeOAuthCredentialsStore.withCredentialsURLOverrideForTesting(missingCredentialsURL) {
-                        try await ClaudeOAuthCredentialsStore.withKeychainAccessOverrideForTesting(true) {
-                            try await ClaudeOAuthCredentialsStore.withClaudeKeychainOverridesForTesting(
-                                data: nil,
-                                fingerprint: nil)
-                            {
-                                try await ClaudeCLIAuthStatusProbe.withResultOverrideForTesting(true) {
-                                    try await operation()
-                                }
-                            }
-                        }
-                    }
-                }
+    @Test
+    func `CLI cooldown stores are isolated and inherited by child tasks`() async {
+        let now = Date(timeIntervalSince1970: 1000)
+        let deadline = now.addingTimeInterval(300)
+        ClaudeCLIRateLimitGate.recordRateLimit(now: now)
+        defer { ClaudeCLIRateLimitGate.resetForTesting() }
+
+        await Task {
+            #expect(ClaudeCLIRateLimitGate.currentBlockedUntil(now: now) == deadline)
+            let other = InMemoryUserDefaults()
+            ClaudeOAuthKeychainPromptPreference.withApplicationUserDefaultsOverrideForTesting(other) {
+                #expect(ClaudeCLIRateLimitGate.currentBlockedUntil(now: now) == nil)
+                ClaudeCLIRateLimitGate.recordRateLimit(now: now)
+                #expect(ClaudeCLIRateLimitGate.currentBlockedUntil(now: now) == deadline)
+                #expect(!other.dictionaryRepresentation().isEmpty)
+                ClaudeCLIRateLimitGate.recordSuccess()
+                #expect(ClaudeCLIRateLimitGate.currentBlockedUntil(now: now) == nil)
+                ClaudeCLIRateLimitGate.recordRateLimit(now: now)
+                ClaudeCLIRateLimitGate.resetForTesting()
+                #expect(ClaudeCLIRateLimitGate.currentBlockedUntil(now: now) == nil)
+                ClaudeCLIRateLimitGate.recordRateLimit(now: now)
+                #expect(ClaudeCLIRateLimitGate.currentBlockedUntil(now: deadline) == nil)
+                #expect(other.dictionaryRepresentation().isEmpty)
             }
-        }
+        }.value
+
+        #expect(ClaudeCLIRateLimitGate.currentBlockedUntil(now: now) == deadline)
     }
 
-    private func withClaudeWebStub<T>(
-        handler: @escaping (URLRequest) throws -> (HTTPURLResponse, Data),
-        operation: () async throws -> T) async rethrows -> T
-    {
-        let registered = URLProtocol.registerClass(ClaudeAutoFetcherStubURLProtocol.self)
-        ClaudeAutoFetcherStubURLProtocol.handler = handler
-        defer {
-            if registered {
-                URLProtocol.unregisterClass(ClaudeAutoFetcherStubURLProtocol.self)
-            }
-            ClaudeAutoFetcherStubURLProtocol.handler = nil
+    private func withLoggedInCLIWithoutOAuth<T>(operation: () async throws -> T) async rethrows -> T {
+        try await ClaudeFetcherTestFixture.withNoOAuthCredentials {
+            try await ClaudeCLIAuthStatusProbe.withResultOverrideForTesting(true, operation: operation)
         }
-        return try await operation()
     }
 }

@@ -112,49 +112,6 @@ public struct CostUsageQuotaWeek: Sendable, Equatable {
     }
 }
 
-/// An estimated local Codex conversation total derived from one session log.
-/// This is intentionally distinct from account-level billing or quota data.
-public struct CostUsageSessionBreakdown: Sendable, Equatable, Identifiable {
-    public let sessionID: String
-    public let lastActivity: Date
-    public let inputTokens: Int?
-    public let cachedInputTokens: Int?
-    public let outputTokens: Int?
-    public let reasoningTokens: Int?
-    public let totalTokens: Int?
-    public let requestCount: Int?
-    public let costUSD: Double?
-    public let modelBreakdowns: [CostUsageDailyReport.ModelBreakdown]
-
-    public var id: String {
-        self.sessionID
-    }
-
-    public init(
-        sessionID: String,
-        lastActivity: Date,
-        inputTokens: Int?,
-        cachedInputTokens: Int?,
-        outputTokens: Int?,
-        reasoningTokens: Int? = nil,
-        totalTokens: Int?,
-        requestCount: Int?,
-        costUSD: Double?,
-        modelBreakdowns: [CostUsageDailyReport.ModelBreakdown])
-    {
-        self.sessionID = sessionID
-        self.lastActivity = lastActivity
-        self.inputTokens = inputTokens
-        self.cachedInputTokens = cachedInputTokens
-        self.outputTokens = outputTokens
-        self.reasoningTokens = reasoningTokens
-        self.totalTokens = totalTokens
-        self.requestCount = requestCount
-        self.costUSD = costUSD
-        self.modelBreakdowns = modelBreakdowns
-    }
-}
-
 /// An hour-aligned bucket used by spend charts and legacy quota history.
 public struct CostUsageHourlyEntry: Sendable, Equatable {
     public let hour: Date
@@ -204,21 +161,50 @@ public struct CostUsageTimedEntry: Sendable, Equatable {
     }
 }
 
+/// Grok Bot slice of Cursor's usage events: real `chargedCents` and request count.
+///
+/// Grok Bot events (`grok-bot-*`) carry no `tokenUsage`, so there are no real tokens and no
+/// API-equivalent price to show; surfacing the charged total and request count avoids leaving
+/// Grok Bot activity invisible behind a `$0.00 · 0 tokens` API-rate summary.
+public struct CursorGrokBotSpend: Sendable, Equatable, Codable {
+    public let chargedUSD: Double
+    public let requests: Int
+
+    public init(chargedUSD: Double, requests: Int) {
+        self.chargedUSD = chargedUSD
+        self.requests = requests
+    }
+}
+
 public struct CostUsageTokenSnapshot: Sendable, Equatable {
     public let sessionTokens: Int?
     public let sessionCostUSD: Double?
-    public let sessionRequests: Int?
+    public internal(set) var sessionRequests: Int?
     public let last30DaysTokens: Int?
     public let last30DaysCostUSD: Double?
-    public let last30DaysRequests: Int?
+    public internal(set) var last30DaysRequests: Int?
     public let currencyCode: String
     public let historyDays: Int
     public let historyCoverageIsEstablished: Bool
-    public let historyLabel: String?
+    /// `true` when the source was read but the read stopped short — a missing SQLite sidecar, an
+    /// exhausted scan budget, or rows that failed to decode. The rows present are usable, but every
+    /// total derived from them is a lower bound, so no surface may present them as complete.
+    public let historyScanIsPartial: Bool
+    /// Set by the Codex fetcher when the only gap in an otherwise finished read is a fork whose
+    /// parent is confirmed missing (and any merged supplemental history is complete). The scan window is
+    /// covered; totals stay lower bounds because the fork carries no measured usage. Retained reports
+    /// keep this coverage while staleness gates a pending scan. Copies made through `init` start `false`.
+    package var hasSettledMissingParentGap = false
+    public var historyLabel: String?
+    public var reportingPeriod: CostReportingPeriod?
     /// Provider-metered spend over the same window as `last30DaysCostUSD` — what the plan
     /// actually deducts, as opposed to the API-rate estimate. Only some providers (e.g. Cursor)
     /// report this; `nil` when unknown.
     public let meteredCostUSD: Double?
+    /// Cursor only: the Grok Bot slice of `meteredCostUSD` (already included in it), from the same events.
+    public let cursorGrokBot: CursorGrokBotSpend?
+    /// Records where the history was read, independently of how its costs were priced.
+    package internal(set) var isFromTokscaleCache = false
     /// How this snapshot's costs were produced. Never infer this solely from whether a
     /// cost figure exists — Bedrock and OpenAI Admin costs are vendor-reported.
     public let costProvenance: CostProvenance
@@ -226,13 +212,20 @@ public struct CostUsageTokenSnapshot: Sendable, Equatable {
     /// non-reversible fingerprint, not account identity, and is not emitted by CLI payloads.
     public let credentialScopeFingerprint: String?
     public let daily: [CostUsageDailyReport.Entry]
+    /// Whether this read produced the complete project and session projection, including a confirmed empty result.
+    public let detailsAreComplete: Bool
     public let projects: [CostUsageProjectBreakdown]
     public let sessions: [CostUsageSessionBreakdown]
     /// Hour-aligned buckets for spend charts and legacy quota history.
     public let hourly: [CostUsageHourlyEntry]
     /// Exact event-time slices for quota-window projection. Empty for legacy/coarse providers.
-    public let quotaSlices: [CostUsageTimedEntry]
+    public private(set) var quotaSlices: [CostUsageTimedEntry]
     public let updatedAt: Date
+    /// A projected window's end; the source observation timestamp stays unchanged.
+    public internal(set) var historyEndDate: Date?
+    /// Calendar used for projected day keys or supplied by a native reporting feed.
+    public internal(set) var bucketCalendar: Calendar?
+    private(set) var quotaProjectionMemo = CostUsageQuotaProjectionMemo()
 
     public init(
         sessionTokens: Int?,
@@ -244,13 +237,16 @@ public struct CostUsageTokenSnapshot: Sendable, Equatable {
         currencyCode: String = "USD",
         historyDays: Int = 30,
         historyCoverageIsEstablished: Bool = true,
+        historyScanIsPartial: Bool = false,
         historyLabel: String? = nil,
         meteredCostUSD: Double? = nil,
+        cursorGrokBot: CursorGrokBotSpend? = nil,
         costProvenance: CostProvenance = .unknown,
         credentialScopeFingerprint: String? = nil,
         daily: [CostUsageDailyReport.Entry],
         projects: [CostUsageProjectBreakdown] = [],
         sessions: [CostUsageSessionBreakdown] = [],
+        detailsAreComplete: Bool = false,
         hourly: [CostUsageHourlyEntry] = [],
         quotaSlices: [CostUsageTimedEntry] = [],
         updatedAt: Date)
@@ -265,11 +261,14 @@ public struct CostUsageTokenSnapshot: Sendable, Equatable {
         self.currencyCode = normalizedCurrencyCode.isEmpty ? "XXX" : normalizedCurrencyCode
         self.historyDays = historyDays
         self.historyCoverageIsEstablished = historyCoverageIsEstablished
+        self.historyScanIsPartial = historyScanIsPartial
         self.historyLabel = historyLabel
         self.meteredCostUSD = meteredCostUSD
+        self.cursorGrokBot = cursorGrokBot
         self.costProvenance = costProvenance
         self.credentialScopeFingerprint = credentialScopeFingerprint
         self.daily = daily
+        self.detailsAreComplete = detailsAreComplete
         self.projects = projects
         self.sessions = sessions
         self.hourly = hourly
@@ -277,20 +276,38 @@ public struct CostUsageTokenSnapshot: Sendable, Equatable {
         self.updatedAt = updatedAt
     }
 
-    public func currentDayEntry(calendar: Calendar = .current) -> CostUsageDailyReport.Entry? {
-        Self.entry(in: self.daily, forLocalDayContaining: self.updatedAt, calendar: calendar)
+    package func droppingQuotaSlices() -> Self {
+        guard !self.quotaSlices.isEmpty else { return self }
+        var copy = self
+        copy.quotaSlices = []
+        // The shared memo belongs to the original immutable entries, including their exact slices.
+        copy.quotaProjectionMemo = CostUsageQuotaProjectionMemo()
+        return copy
     }
 
-    public func summary(forLastDays requestedDays: Int, calendar: Calendar = .current) -> CostUsageWindowSummary {
+    /// Coverage is established *and* the read of that coverage ran to completion. Surfaces that
+    /// fabricate certainty — zero-filling absent days, dropping a partial-history hint, marking a
+    /// window complete — must gate on this rather than on `historyCoverageIsEstablished` alone.
+    public var historyIsFullyScanned: Bool {
+        self.historyCoverageIsEstablished && !self.historyScanIsPartial
+    }
+
+    public func currentDayEntry(calendar: Calendar = .current) -> CostUsageDailyReport.Entry? {
+        Self.entry(
+            in: self.daily,
+            forLocalDayContaining: self.historyEndDate ?? self.updatedAt,
+            calendar: self.bucketCalendar ?? calendar)
+    }
+
+    public func summary(forLastDays requestedDays: Int, calendar sourceCalendar: Calendar = .current)
+        -> CostUsageWindowSummary
+    {
+        let calendar = self.bucketCalendar ?? sourceCalendar
         let days = max(1, requestedDays)
-        let today = calendar.startOfDay(for: self.updatedAt)
-        let start = calendar.date(byAdding: .day, value: -(days - 1), to: today) ?? today
-        let startKey = CostUsageLocalDay.key(from: start, calendar: calendar)
-        let endKey = CostUsageLocalDay.key(from: today, calendar: calendar)
-        let entries = self.daily.filter { entry in
-            guard let dayKey = Self.localDayKey(for: entry.date, calendar: calendar) else { return false }
-            return dayKey >= startKey && dayKey <= endKey
-        }
+        let entries = CostReportingPeriod.rolling(days: days).entries(
+            self.daily,
+            now: self.historyEndDate ?? self.updatedAt,
+            calendar: calendar)
         let costs = entries.compactMap(\.costUSD)
         let tokens = entries.compactMap(\.totalTokens)
         let requests = entries.compactMap(\.requestCount)
@@ -369,11 +386,11 @@ public struct CostUsageTokenSnapshot: Sendable, Equatable {
         }
     }
 
-    fileprivate static func localDayKey(for rawDate: String, calendar: Calendar) -> String? {
+    static func localDayKey(for rawDate: String, calendar: Calendar) -> String? {
         let trimmed = rawDate.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.count >= 10 {
             let prefix = String(trimmed.prefix(10))
-            if prefix.count == 10, prefix[prefix.index(prefix.startIndex, offsetBy: 4)] == "-",
+            if prefix[prefix.index(prefix.startIndex, offsetBy: 4)] == "-",
                prefix[prefix.index(prefix.startIndex, offsetBy: 7)] == "-"
             {
                 return prefix
@@ -387,7 +404,9 @@ public struct CostUsageTokenSnapshot: Sendable, Equatable {
 public struct CostUsageProjectBreakdown: Sendable, Equatable {
     public static let unknownProjectName = "Unknown project"
 
-    public let name: String
+    public internal(set) var name: String
+    /// Explicit desktop chat ownership is display metadata, never an accounting key.
+    public internal(set) var isProjectless: Bool
     public let path: String?
     public let totalTokens: Int?
     public let totalCostUSD: Double?
@@ -402,7 +421,8 @@ public struct CostUsageProjectBreakdown: Sendable, Equatable {
         totalCostUSD: Double?,
         daily: [CostUsageDailyReport.Entry],
         modelBreakdowns: [CostUsageDailyReport.ModelBreakdown]?,
-        sources: [CostUsageProjectSourceBreakdown] = [])
+        sources: [CostUsageProjectSourceBreakdown] = [],
+        isProjectless: Bool = false)
     {
         self.name = name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             ? Self.unknownProjectName
@@ -414,6 +434,7 @@ public struct CostUsageProjectBreakdown: Sendable, Equatable {
         self.daily = daily
         self.modelBreakdowns = modelBreakdowns
         self.sources = sources
+        self.isProjectless = isProjectless
     }
 }
 
@@ -446,6 +467,9 @@ public struct CostUsageProjectSourceBreakdown: Sendable, Equatable {
 }
 
 public struct CostUsageDailyReport: Sendable, Codable {
+    #if DEBUG
+    @TaskLocal static var entryAccumulationObserverForTesting: (@Sendable () -> Void)?
+    #endif
     public struct ModelBreakdown: Sendable, Codable, Equatable {
         public let modelName: String
         public let costUSD: Double?
@@ -461,6 +485,11 @@ public struct CostUsageDailyReport: Sendable, Codable {
         public let standardTokens: Int?
         public let priorityTokens: Int?
         public let incompleteRequestCount: Int?
+        /// Provenance marker (#4752 point 2): this breakdown's cost comes from a source
+        /// that **recorded** the amounts itself (e.g. the OpenCode local database), not
+        /// from CodexBar's per-model pricing. Report-model case only — never persisted in
+        /// the store's enums, resolved from the registration at read time.
+        public let sourceRecorded: Bool?
 
         private enum CodingKeys: String, CodingKey {
             case modelName
@@ -479,6 +508,7 @@ public struct CostUsageDailyReport: Sendable, Codable {
             case standardTokens
             case priorityTokens
             case incompleteRequestCount
+            case sourceRecorded
         }
 
         public init(from decoder: Decoder) throws {
@@ -501,6 +531,7 @@ public struct CostUsageDailyReport: Sendable, Codable {
             self.standardTokens = try container.decodeIfPresent(Int.self, forKey: .standardTokens)
             self.priorityTokens = try container.decodeIfPresent(Int.self, forKey: .priorityTokens)
             self.incompleteRequestCount = try container.decodeIfPresent(Int.self, forKey: .incompleteRequestCount)
+            self.sourceRecorded = try container.decodeIfPresent(Bool.self, forKey: .sourceRecorded)
         }
 
         public init(
@@ -517,7 +548,8 @@ public struct CostUsageDailyReport: Sendable, Codable {
             priorityCostUSD: Double? = nil,
             standardTokens: Int? = nil,
             priorityTokens: Int? = nil,
-            incompleteRequestCount: Int? = nil)
+            incompleteRequestCount: Int? = nil,
+            sourceRecorded: Bool? = nil)
         {
             self.modelName = modelName
             self.costUSD = costUSD
@@ -533,6 +565,7 @@ public struct CostUsageDailyReport: Sendable, Codable {
             self.standardTokens = standardTokens
             self.priorityTokens = priorityTokens
             self.incompleteRequestCount = incompleteRequestCount
+            self.sourceRecorded = sourceRecorded
         }
 
         public func encode(to encoder: Encoder) throws {
@@ -551,10 +584,20 @@ public struct CostUsageDailyReport: Sendable, Codable {
             try container.encodeIfPresent(self.standardTokens, forKey: .standardTokens)
             try container.encodeIfPresent(self.priorityTokens, forKey: .priorityTokens)
             try container.encodeIfPresent(self.incompleteRequestCount, forKey: .incompleteRequestCount)
+            try container.encodeIfPresent(self.sourceRecorded, forKey: .sourceRecorded)
+        }
+
+        /// Accumulation key keeping source-recorded and priced breakdowns of the SAME
+        /// model name apart (#4752 point 2): merging must never fold recorded $0
+        /// subscription usage into a same-named priced estimate, or vice versa.
+        var provenanceKey: String {
+            self.modelName + (self.sourceRecorded == true ? "␟source-recorded" : "")
         }
     }
 
     public struct Entry: Sendable, Codable, Equatable {
+        public var cacheSavings: CostUsageCacheSavings?
+        public var claudeAccountCosts: [String: Entry]?
         public let date: String
         public let inputTokens: Int?
         public let cacheReadTokens: Int?
@@ -627,6 +670,8 @@ public struct CostUsageDailyReport: Sendable, Codable {
         }
 
         private enum CodingKeys: String, CodingKey {
+            case cacheSavings
+            case claudeAccountCosts
             case date
             case inputTokens
             case cacheReadTokens
@@ -652,6 +697,8 @@ public struct CostUsageDailyReport: Sendable, Codable {
 
         public init(from decoder: Decoder) throws {
             let container = try decoder.container(keyedBy: CodingKeys.self)
+            self.cacheSavings = try container.decodeIfPresent(CostUsageCacheSavings.self, forKey: .cacheSavings)
+            self.claudeAccountCosts = try container.decodeIfPresent([String: Entry].self, forKey: .claudeAccountCosts)
             self.date = try container.decode(String.self, forKey: .date)
             self.inputTokens = try container.decodeIfPresent(Int.self, forKey: .inputTokens)
             self.cacheReadTokens =
@@ -715,6 +762,8 @@ public struct CostUsageDailyReport: Sendable, Codable {
 
         public func encode(to encoder: Encoder) throws {
             var container = encoder.container(keyedBy: CodingKeys.self)
+            try container.encodeIfPresent(self.cacheSavings, forKey: .cacheSavings)
+            try container.encodeIfPresent(self.claudeAccountCosts, forKey: .claudeAccountCosts)
             try container.encode(self.date, forKey: .date)
             try container.encodeIfPresent(self.inputTokens, forKey: .inputTokens)
             try container.encodeIfPresent(self.cacheReadTokens, forKey: .cacheReadTokens)
@@ -733,20 +782,16 @@ public struct CostUsageDailyReport: Sendable, Codable {
         }
 
         private static func decodeModelsUsed(from container: KeyedDecodingContainer<CodingKeys>) -> [String]? {
-            func decodeStringList(_ key: CodingKeys) -> [String]? {
-                (try? container.decodeIfPresent([String].self, forKey: key)).flatMap(\.self)
+            if let names = try? container.decode([String].self, forKey: .modelsUsed) {
+                return names
+            }
+            if let names = try? container.decode([String].self, forKey: .models) {
+                return names
             }
 
-            if let modelsUsed = decodeStringList(.modelsUsed) {
-                return modelsUsed
-            }
-            if let models = decodeStringList(.models) {
-                return models
-            }
-
-            guard container.contains(.models) else { return nil }
-
-            guard let modelMap = try? container.nestedContainer(keyedBy: CostUsageAnyCodingKey.self, forKey: .models)
+            guard container.contains(.models), let modelMap = try? container.nestedContainer(
+                keyedBy: CostUsageAnyCodingKey.self,
+                forKey: .models)
             else { return nil }
 
             let modelNames = modelMap.allKeys.map(\.stringValue).sorted()
@@ -795,6 +840,10 @@ public struct CostUsageDailyReport: Sendable, Codable {
         }
 
         public init(from decoder: Decoder) throws {
+            try self.init(from: decoder, legacy: false)
+        }
+
+        fileprivate init(from decoder: Decoder, legacy: Bool) throws {
             let container = try decoder.container(keyedBy: CodingKeys.self)
             self.totalInputTokens = try container.decodeIfPresent(Int.self, forKey: .totalInputTokens)
             self.totalOutputTokens = try container.decodeIfPresent(Int.self, forKey: .totalOutputTokens)
@@ -804,10 +853,10 @@ public struct CostUsageDailyReport: Sendable, Codable {
             self.cacheCreationTokens =
                 try container.decodeIfPresent(Int.self, forKey: .cacheCreationTokens)
                 ?? container.decodeIfPresent(Int.self, forKey: .totalCacheCreationTokens)
-            self.reasoningTokens = try container.decodeIfPresent(Int.self, forKey: .reasoningTokens)
+            self.reasoningTokens = legacy ? nil : try container.decodeIfPresent(Int.self, forKey: .reasoningTokens)
             self.totalTokens = try container.decodeIfPresent(Int.self, forKey: .totalTokens)
             self.totalCostUSD =
-                try container.decodeIfPresent(Double.self, forKey: .totalCostUSD)
+                try (legacy ? nil : container.decodeIfPresent(Double.self, forKey: .totalCostUSD))
                 ?? container.decodeIfPresent(Double.self, forKey: .totalCost)
         }
 
@@ -849,18 +898,8 @@ public struct CostUsageDailyReport: Sendable, Codable {
         }
 
         self.data = try container.decode([Entry].self, forKey: .daily)
-        if container.contains(.totals) {
-            let totals = try container.decode(CostUsageLegacyTotals.self, forKey: .totals)
-            self.summary = Summary(
-                totalInputTokens: totals.totalInputTokens,
-                totalOutputTokens: totals.totalOutputTokens,
-                cacheReadTokens: totals.cacheReadTokens,
-                cacheCreationTokens: totals.cacheCreationTokens,
-                totalTokens: totals.totalTokens,
-                totalCostUSD: totals.totalCost)
-        } else {
-            self.summary = nil
-        }
+        self.summary = container.contains(.totals)
+            ? try Summary(from: container.superDecoder(forKey: .totals), legacy: true) : nil
     }
 
     public init(
@@ -888,12 +927,11 @@ extension CostUsageDailyReport {
         var accumulators: [String: BreakdownAccumulator] = [:]
         for entry in entries {
             for breakdown in entry.modelBreakdowns ?? [] {
-                accumulators[breakdown.modelName, default: BreakdownAccumulator()].add(breakdown)
+                accumulators[breakdown.provenanceKey, default: BreakdownAccumulator()].add(breakdown)
             }
         }
-        return accumulators.map { name, accumulator in
-            accumulator.build(modelName: name, includeActivity: false)
-        }
+        return accumulators
+            .map { _, accumulator in accumulator.build(includeActivity: false) }
     }
 
     struct OptionalCountAccumulator {
@@ -922,22 +960,22 @@ extension CostUsageDailyReport {
     }
 
     private struct BreakdownAccumulator {
+        var modelName = ""
+        var sourceRecorded = false
         var tokenMix = CostUsageTokenMix()
         var requestCount = OptionalCountAccumulator()
         var totalTokens = OptionalCountAccumulator()
         var totalTokensAreComplete = true
-        var costUSD: Double = 0
-        var sawCost = false
-        var costIsValid = true
-        var standardCostUSD: Double = 0
-        var sawStandardCost = false
-        var priorityCostUSD: Double = 0
-        var sawPriorityCost = false
+        var cost = CostUsageTemporalTotals()
+        var standardCostUSD: Double?
+        var priorityCostUSD: Double?
         var standardTokens = OptionalCountAccumulator()
         var priorityTokens = OptionalCountAccumulator()
         var incompleteRequestCount = 0
 
         mutating func add(_ breakdown: ModelBreakdown) {
+            self.modelName = breakdown.modelName
+            self.sourceRecorded = breakdown.sourceRecorded == true
             self.tokenMix.merge(CostUsageTokenMix(
                 inputTokens: breakdown.inputTokens,
                 outputTokens: breakdown.outputTokens,
@@ -954,35 +992,21 @@ extension CostUsageDailyReport {
             } else if (breakdown.requestCount ?? 0) > 0 || (breakdown.costUSD ?? 0) > 0 {
                 self.totalTokensAreComplete = false
             }
-            if let costUSD = breakdown.costUSD {
-                if !costUSD.isFinite || costUSD < 0 {
-                    self.costIsValid = false
-                } else {
-                    let sum = self.costUSD + costUSD
-                    if sum.isFinite {
-                        self.costUSD = sum
-                        self.sawCost = true
-                    } else {
-                        self.costIsValid = false
-                    }
-                }
+            self.cost.addCost(breakdown.costUSD)
+            if let standard = breakdown.standardCostUSD {
+                self.standardCostUSD = (self.standardCostUSD ?? 0) + standard
             }
-            if let standardCostUSD = breakdown.standardCostUSD {
-                self.standardCostUSD += standardCostUSD
-                self.sawStandardCost = true
-            }
-            if let priorityCostUSD = breakdown.priorityCostUSD {
-                self.priorityCostUSD += priorityCostUSD
-                self.sawPriorityCost = true
+            if let priority = breakdown.priorityCostUSD {
+                self.priorityCostUSD = (self.priorityCostUSD ?? 0) + priority
             }
             self.standardTokens.add(breakdown.standardTokens)
             self.priorityTokens.add(breakdown.priorityTokens)
         }
 
-        func build(modelName: String, includeActivity: Bool = true) -> ModelBreakdown {
+        func build(includeActivity: Bool = true) -> ModelBreakdown {
             ModelBreakdown(
-                modelName: modelName,
-                costUSD: self.sawCost && self.costIsValid ? self.costUSD : nil,
+                modelName: self.modelName,
+                costUSD: self.cost.costUSD,
                 totalTokens: self.totalTokensAreComplete ? self.totalTokens.value : nil,
                 requestCount: includeActivity ? self.requestCount.value : nil,
                 inputTokens: includeActivity ? self.tokenMix.inputTokens : nil,
@@ -990,15 +1014,20 @@ extension CostUsageDailyReport {
                 cacheReadTokens: includeActivity ? self.tokenMix.cacheReadTokens : nil,
                 cacheCreationTokens: includeActivity ? self.tokenMix.cacheCreationTokens : nil,
                 reasoningTokens: includeActivity ? self.tokenMix.reasoningTokens : nil,
-                standardCostUSD: self.sawStandardCost ? self.standardCostUSD : nil,
-                priorityCostUSD: self.sawPriorityCost ? self.priorityCostUSD : nil,
+                standardCostUSD: self.standardCostUSD,
+                priorityCostUSD: self.priorityCostUSD,
                 standardTokens: self.standardTokens.value,
                 priorityTokens: self.priorityTokens.value,
-                incompleteRequestCount: self.incompleteRequestCount > 0 ? self.incompleteRequestCount : nil)
+                incompleteRequestCount: self.incompleteRequestCount > 0 ? self.incompleteRequestCount : nil,
+                sourceRecorded: self.sourceRecorded ? true : nil)
         }
     }
 
     private struct EntryAccumulator {
+        var cacheSavings = CostUsageCacheSavings()
+        var sawCacheSavings = false
+        var accountEntries: [String: [Entry]] = [:]
+        var unattributedEntries: [Entry] = []
         var tokenMix = CostUsageTokenMix()
         var requestCount = OptionalCountAccumulator()
         var coverage = CostUsageCoverageAccumulator()
@@ -1007,14 +1036,43 @@ extension CostUsageDailyReport {
         var totalTokens = OptionalCountAccumulator()
         var sawExplicitTotalTokens = false
         var totalTokensAreComplete = true
-        var costUSD: Double = 0
-        var sawCost = false
-        var costIsComplete = true
+        var cost = CostUsageTemporalTotals()
         var modelsUsed: Set<String> = []
         var breakdowns: [String: BreakdownAccumulator] = [:]
 
-        mutating func add(_ entry: Entry) {
+        /// Summaries need only the source totals. Avoid retaining rows and rebuilding every model and account.
+        mutating func addTotals(_ entry: Entry) {
+            #if DEBUG
+            CostUsageDailyReport.entryAccumulationObserverForTesting?()
+            #endif
             self.tokenMix.merge(.from(entry: entry))
+            self.cost.addCost(entry.costUSD)
+            if let total = entry.totalTokens {
+                self.totalTokens.add(total)
+                self.sawExplicitTotalTokens = true
+            } else {
+                self.totalTokens.add(entry.inputTokens)
+                self.totalTokens.add(entry.cacheReadTokens)
+                self.totalTokens.add(entry.cacheCreationTokens)
+                self.totalTokens.add(entry.outputTokens)
+            }
+        }
+
+        mutating func add(_ entry: Entry) {
+            self.addTotals(entry)
+            if let savings = entry.cacheSavings {
+                self.sawCacheSavings = true
+                self.cacheSavings.merge(savings)
+            } else if entry.coverageCounts != CostUsageCoverageCounts() || entry.incompleteRequestCount > 0 {
+                self.cacheSavings.isPartial = true
+            }
+            if let accounts = entry.claudeAccountCosts {
+                for (key, value) in accounts {
+                    self.accountEntries[key, default: []].append(value)
+                }
+            } else {
+                self.unattributedEntries.append(entry)
+            }
             self.requestCount.add(entry.requestCount)
             // Classify each source before combining costs: a priced source cannot price another source's missing rows.
             self.coverage.add(entry)
@@ -1023,91 +1081,63 @@ extension CostUsageDailyReport {
                 || entry.pricedRequestCount != nil || entry.unpricedRequestCount != nil
                 || entry.unmeteredRequestCount != nil || entry.estimatedRequestCount != nil
             let components = [entry.inputTokens, entry.cacheReadTokens, entry.cacheCreationTokens, entry.outputTokens]
-            let hasActiveBreakdown = entry.modelBreakdowns?.contains { breakdown in
-                (breakdown.totalTokens ?? 0) > 0
-                    || (breakdown.requestCount ?? 0) > 0
-                    || (breakdown.costUSD ?? 0) > 0
-            } == true
-            let hasActivity = (entry.totalTokens ?? 0) > 0
-                || components.contains { ($0 ?? 0) > 0 }
-                || (entry.requestCount ?? 0) > 0
-                || (entry.costUSD ?? 0) > 0
-                || hasActiveBreakdown
-                || entry.modelsUsed?.isEmpty == false
             if components.contains(where: { ($0 ?? 0) < 0 }) || (entry.totalTokens ?? 0) < 0 {
                 self.totalTokensAreComplete = false
-            } else if entry.totalTokens == nil, !components.contains(where: { $0 != nil }), hasActivity {
-                self.totalTokensAreComplete = false
-            }
-            if let totalTokens = entry.totalTokens {
-                self.totalTokens.add(totalTokens)
-                self.sawExplicitTotalTokens = true
-            } else {
-                for value in [entry.inputTokens, entry.cacheReadTokens, entry.cacheCreationTokens, entry.outputTokens] {
-                    self.totalTokens.add(value)
-                }
-            }
-            if let costUSD = entry.costUSD {
-                if !costUSD.isFinite || costUSD < 0 {
-                    self.costIsComplete = false
-                } else {
-                    let sum = self.costUSD + costUSD
-                    if sum.isFinite {
-                        self.costUSD = sum
-                        self.sawCost = true
-                    } else {
-                        self.costIsComplete = false
-                    }
-                }
+            } else if entry.totalTokens == nil, components.allSatisfy({ $0 == nil }) {
+                let hasActivity = (entry.requestCount ?? 0) > 0 || (entry.costUSD ?? 0) > 0
+                    || entry.modelsUsed?.isEmpty == false
+                    || entry.modelBreakdowns?.contains {
+                        ($0.totalTokens ?? 0) > 0 || ($0.requestCount ?? 0) > 0 || ($0.costUSD ?? 0) > 0
+                    } == true
+                if hasActivity { self.totalTokensAreComplete = false }
             }
             if let modelsUsed = entry.modelsUsed {
                 self.modelsUsed.formUnion(modelsUsed)
             }
-            if let modelBreakdowns = entry.modelBreakdowns {
-                for breakdown in modelBreakdowns {
-                    var accumulator = self.breakdowns[breakdown.modelName] ?? BreakdownAccumulator()
-                    accumulator.add(breakdown)
-                    self.breakdowns[breakdown.modelName] = accumulator
-                    self.modelsUsed.insert(breakdown.modelName)
-                }
+            for breakdown in entry.modelBreakdowns ?? [] {
+                self.breakdowns[breakdown.provenanceKey, default: BreakdownAccumulator()].add(breakdown)
+                self.modelsUsed.insert(breakdown.modelName)
             }
         }
 
-        var resolvedTotalTokens: OptionalCountAccumulator {
-            self.sawExplicitTotalTokens || self.totalTokens.value != 0 ? self.totalTokens : .init()
+        var resolvedTotalTokens: Int? {
+            self.sawExplicitTotalTokens || self.totalTokens.value != 0 ? self.totalTokens.value : nil
         }
 
         func build(date: String) -> Entry {
-            let modelBreakdowns: [ModelBreakdown]? = {
-                guard !self.breakdowns.isEmpty else { return nil }
-                return CostUsageDailyReport.sortedModelBreakdowns(
-                    self.breakdowns
-                        .map { modelName, accumulator in
-                            accumulator.build(modelName: modelName)
-                        })
-            }()
+            let modelBreakdowns = self.breakdowns.isEmpty ? nil
+                : CostUsageDailyReport.sortedModelBreakdowns(self.breakdowns.values.map { $0.build() })
             let modelsUsed = self.modelsUsed.isEmpty ? nil : self.modelsUsed.sorted()
             let includeCoverage = self.entryCount > 1 || self.hasExplicitCoverage
-            return Entry(
+            var entry = Entry(
                 date: date,
                 inputTokens: self.tokenMix.inputTokens,
                 outputTokens: self.tokenMix.outputTokens,
                 cacheReadTokens: self.tokenMix.cacheReadTokens,
                 cacheCreationTokens: self.tokenMix.cacheCreationTokens,
                 reasoningTokens: self.tokenMix.reasoningTokens,
-                totalTokens: self.totalTokensAreComplete ? self.resolvedTotalTokens.value : nil,
+                totalTokens: self.totalTokensAreComplete ? self.resolvedTotalTokens : nil,
                 requestCount: self.requestCount.value,
-                costUSD: self.resolvedCostUSD(),
+                costUSD: self.cost.costUSD,
                 modelsUsed: modelsUsed,
                 modelBreakdowns: modelBreakdowns,
                 unpricedRequestCount: includeCoverage ? self.coverage.exact?.unpriced : nil,
                 unmeteredRequestCount: includeCoverage ? self.coverage.exact?.unmetered : nil,
                 estimatedRequestCount: includeCoverage ? self.coverage.exact?.estimated : nil,
                 pricedRequestCount: includeCoverage ? self.coverage.exact?.priced : nil)
-        }
-
-        func resolvedCostUSD() -> Double? {
-            self.sawCost && self.costIsComplete ? self.costUSD : nil
+            entry.cacheSavings = self.sawCacheSavings ? self.cacheSavings : nil
+            if !self.accountEntries.isEmpty {
+                var accounts = self.accountEntries
+                accounts[ClaudeCostDeclaration.unassigned, default: []].append(contentsOf: self.unattributedEntries)
+                entry.claudeAccountCosts = accounts.mapValues { entries in
+                    var subtotal = EntryAccumulator()
+                    for entry in entries {
+                        subtotal.add(entry)
+                    }
+                    return subtotal.build(date: date)
+                }
+            }
+            return entry
         }
     }
 
@@ -1119,15 +1149,12 @@ extension CostUsageDailyReport {
         _ reports: [CostUsageDailyReport],
         calendar: Calendar = .current) -> CostUsageDailyReport
     {
-        let entries = self.mergedEntries(from: reports, calendar: calendar)
+        let entries = self.mergedEntries(from: reports.lazy.flatMap(\.data), calendar: calendar)
         let mergedHourly = self.mergedHourly(from: reports, calendar: calendar)
         let mergedQuotaSlices = self.mergedQuotaSlices(from: reports)
-        guard !entries.isEmpty || !mergedHourly.isEmpty || !mergedQuotaSlices.isEmpty else {
-            return CostUsageDailyReport(data: [], summary: nil)
-        }
         return CostUsageDailyReport(
             data: entries,
-            summary: entries.isEmpty ? nil : self.mergedSummary(from: reports),
+            summary: entries.isEmpty ? nil : self.summary(for: reports.lazy.flatMap(\.data)),
             hourly: mergedHourly,
             quotaSlices: mergedQuotaSlices)
     }
@@ -1144,13 +1171,11 @@ extension CostUsageDailyReport {
             for entry in report.hourly {
                 let hour = calendar.dateInterval(of: .hour, for: entry.hour)?.start ?? entry.hour
                 reportHours.insert(hour)
-                var accumulator = buckets[hour] ?? CostUsageTemporalTotals()
-                accumulator.add(
+                buckets[hour, default: CostUsageTemporalTotals()].add(
                     totalTokens: entry.totalTokens,
                     costUSD: entry.costUSD,
                     tokensAreComplete: entry.tokensAreComplete,
                     costIsComplete: entry.costIsComplete)
-                buckets[hour] = accumulator
             }
 
             // An exact-only source still contributes to the merged chart hour. This is a true
@@ -1161,23 +1186,19 @@ extension CostUsageDailyReport {
                 let hour = calendar.dateInterval(of: .hour, for: entry.timestamp)?.start
                     ?? entry.timestamp
                 guard !reportHours.contains(hour) else { continue }
-                var accumulator = exactByHour[hour] ?? CostUsageTemporalTotals()
-                accumulator.add(
+                exactByHour[hour, default: CostUsageTemporalTotals()].add(
                     totalTokens: entry.totalTokens,
                     costUSD: entry.costUSD,
                     tokensAreComplete: entry.tokensAreComplete,
                     costIsComplete: entry.costIsComplete)
-                exactByHour[hour] = accumulator
             }
             for (hour, exact) in exactByHour {
                 let entry = exact.timedEntry(timestamp: hour)
-                var accumulator = buckets[hour] ?? CostUsageTemporalTotals()
-                accumulator.add(
+                buckets[hour, default: CostUsageTemporalTotals()].add(
                     totalTokens: entry.totalTokens,
                     costUSD: entry.costUSD,
                     tokensAreComplete: entry.tokensAreComplete,
                     costIsComplete: entry.costIsComplete)
-                buckets[hour] = accumulator
             }
         }
         return buckets.keys.sorted().map { hour in
@@ -1188,18 +1209,28 @@ extension CostUsageDailyReport {
     private static func mergedQuotaSlices(
         from reports: [CostUsageDailyReport]) -> [CostUsageTimedEntry]
     {
-        let hasQuotaSlices = reports.contains { !$0.quotaSlices.isEmpty }
-        guard hasQuotaSlices else { return [] }
+        let contributors = reports.filter { !$0.quotaSlices.isEmpty }
+        guard let slices = contributors.first?.quotaSlices else { return [] }
+        if contributors.count == 1 {
+            var previousTimestamp = -Double.infinity
+            let isNormalized = slices.allSatisfy { entry in
+                let timestamp = entry.timestamp.timeIntervalSinceReferenceDate
+                defer { previousTimestamp = timestamp }
+                // Single-entry accumulation preserves nils and completeness, but changes invalid values and -0.
+                return timestamp.isFinite && timestamp > previousTimestamp
+                    && entry.totalTokens.map { $0 >= 0 } != false
+                    && entry.costUSD.map { $0.isFinite && $0.sign == .plus } != false
+            }
+            if isNormalized { return slices }
+        }
         var buckets: [Date: CostUsageTemporalTotals] = [:]
         for report in reports {
             for entry in report.quotaSlices {
-                var accumulator = buckets[entry.timestamp] ?? CostUsageTemporalTotals()
-                accumulator.add(
+                buckets[entry.timestamp, default: CostUsageTemporalTotals()].add(
                     totalTokens: entry.totalTokens,
                     costUSD: entry.costUSD,
                     tokensAreComplete: entry.tokensAreComplete,
                     costIsComplete: entry.costIsComplete)
-                buckets[entry.timestamp] = accumulator
             }
         }
         return buckets.keys.sorted().map { timestamp in
@@ -1207,20 +1238,16 @@ extension CostUsageDailyReport {
         }
     }
 
-    private static func mergedEntries(
-        from reports: [CostUsageDailyReport],
+    static func mergedEntries(
+        from entries: some Sequence<Entry>,
         calendar: Calendar) -> [Entry]
     {
         var dayAccumulators: [String: EntryAccumulator] = [:]
-        for report in reports {
-            for entry in report.data {
-                let rawDate = entry.date.trimmingCharacters(in: .whitespacesAndNewlines)
-                let dayKey = CostUsageTokenSnapshot.localDayKey(for: rawDate, calendar: calendar)
-                    ?? rawDate
-                var accumulator = dayAccumulators[dayKey] ?? EntryAccumulator()
-                accumulator.add(entry)
-                dayAccumulators[dayKey] = accumulator
-            }
+        for entry in entries {
+            let rawDate = entry.date.trimmingCharacters(in: .whitespacesAndNewlines)
+            let dayKey = CostUsageTokenSnapshot.localDayKey(for: rawDate, calendar: calendar)
+                ?? rawDate
+            dayAccumulators[dayKey, default: EntryAccumulator()].add(entry)
         }
 
         return dayAccumulators
@@ -1231,14 +1258,12 @@ extension CostUsageDailyReport {
             }
     }
 
-    private static func mergedSummary(from reports: [CostUsageDailyReport]) -> Summary {
+    static func summary(for entries: some Sequence<Entry>) -> Summary {
         // Reuse source accumulators so daily overflow cannot revive in a later day, while a
         // missing metric does not erase useful subtotals from the rest of the history.
         var totals = EntryAccumulator()
-        for report in reports {
-            for entry in report.data {
-                totals.add(entry)
-            }
+        for entry in entries {
+            totals.addTotals(entry)
         }
         return Summary(
             totalInputTokens: totals.tokenMix.inputTokens,
@@ -1246,206 +1271,17 @@ extension CostUsageDailyReport {
             cacheReadTokens: totals.tokenMix.cacheReadTokens,
             cacheCreationTokens: totals.tokenMix.cacheCreationTokens,
             reasoningTokens: totals.tokenMix.reasoningTokens,
-            totalTokens: totals.resolvedTotalTokens.value,
-            totalCostUSD: totals.resolvedCostUSD())
+            totalTokens: totals.resolvedTotalTokens,
+            totalCostUSD: totals.cost.costUSD)
     }
 
-    private static func sortedModelBreakdowns(_ breakdowns: [ModelBreakdown]) -> [ModelBreakdown] {
+    static func sortedModelBreakdowns(_ breakdowns: [ModelBreakdown]) -> [ModelBreakdown] {
         breakdowns.sorted { lhs, rhs in
-            let lhsCost = lhs.costUSD ?? -1
-            let rhsCost = rhs.costUSD ?? -1
-            if lhsCost != rhsCost {
-                return lhsCost > rhsCost
-            }
-
-            let lhsTokens = lhs.totalTokens ?? -1
-            let rhsTokens = rhs.totalTokens ?? -1
-            if lhsTokens != rhsTokens {
-                return lhsTokens > rhsTokens
-            }
-
+            let lhsRank = (lhs.costUSD ?? -1, lhs.totalTokens ?? -1)
+            let rhsRank = (rhs.costUSD ?? -1, rhs.totalTokens ?? -1)
+            if lhsRank != rhsRank { return lhsRank > rhsRank }
             return lhs.modelName > rhs.modelName
         }
-    }
-}
-
-public struct CostUsageSessionReport: Sendable, Decodable {
-    public struct Entry: Sendable, Decodable, Equatable {
-        public let session: String
-        public let inputTokens: Int?
-        public let outputTokens: Int?
-        public let totalTokens: Int?
-        public let costUSD: Double?
-        public let lastActivity: String?
-
-        private enum CodingKeys: String, CodingKey {
-            case session
-            case sessionId
-            case inputTokens
-            case outputTokens
-            case totalTokens
-            case costUSD
-            case totalCost
-            case lastActivity
-        }
-
-        public init(from decoder: Decoder) throws {
-            let container = try decoder.container(keyedBy: CodingKeys.self)
-            self.session =
-                try container.decodeIfPresent(String.self, forKey: .session)
-                ?? container.decode(String.self, forKey: .sessionId)
-            self.inputTokens = try container.decodeIfPresent(Int.self, forKey: .inputTokens)
-            self.outputTokens = try container.decodeIfPresent(Int.self, forKey: .outputTokens)
-            self.totalTokens = try container.decodeIfPresent(Int.self, forKey: .totalTokens)
-            self.costUSD =
-                try container.decodeIfPresent(Double.self, forKey: .costUSD)
-                ?? container.decodeIfPresent(Double.self, forKey: .totalCost)
-            self.lastActivity = try container.decodeIfPresent(String.self, forKey: .lastActivity)
-        }
-    }
-
-    public struct Summary: Sendable, Decodable, Equatable {
-        public let totalCostUSD: Double?
-
-        private enum CodingKeys: String, CodingKey {
-            case totalCostUSD
-            case totalCost
-        }
-
-        public init(from decoder: Decoder) throws {
-            let container = try decoder.container(keyedBy: CodingKeys.self)
-            self.totalCostUSD =
-                try container.decodeIfPresent(Double.self, forKey: .totalCostUSD)
-                ?? container.decodeIfPresent(Double.self, forKey: .totalCost)
-        }
-    }
-
-    public let data: [Entry]
-    public let summary: Summary?
-
-    private enum CodingKeys: String, CodingKey {
-        case type
-        case data
-        case summary
-        case sessions
-        case totals
-    }
-
-    public init(from decoder: Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        if container.contains(.type) {
-            _ = try container.decode(String.self, forKey: .type)
-            self.data = try container.decode([Entry].self, forKey: .data)
-            self.summary = try container.decodeIfPresent(Summary.self, forKey: .summary)
-            return
-        }
-
-        self.data = try container.decode([Entry].self, forKey: .sessions)
-        self.summary = try container.decodeIfPresent(Summary.self, forKey: .totals)
-    }
-}
-
-public struct CostUsageMonthlyReport: Sendable, Decodable {
-    public struct Entry: Sendable, Decodable, Equatable {
-        public let month: String
-        public let totalTokens: Int?
-        public let costUSD: Double?
-
-        private enum CodingKeys: String, CodingKey {
-            case month
-            case totalTokens
-            case costUSD
-            case totalCost
-        }
-
-        public init(from decoder: Decoder) throws {
-            let container = try decoder.container(keyedBy: CodingKeys.self)
-            self.month = try container.decode(String.self, forKey: .month)
-            self.totalTokens = try container.decodeIfPresent(Int.self, forKey: .totalTokens)
-            self.costUSD =
-                try container.decodeIfPresent(Double.self, forKey: .costUSD)
-                ?? container.decodeIfPresent(Double.self, forKey: .totalCost)
-        }
-    }
-
-    public struct Summary: Sendable, Decodable, Equatable {
-        public let totalTokens: Int?
-        public let totalCostUSD: Double?
-
-        private enum CodingKeys: String, CodingKey {
-            case totalTokens
-            case costUSD
-            case totalCostUSD
-            case totalCost
-        }
-
-        public init(from decoder: Decoder) throws {
-            let container = try decoder.container(keyedBy: CodingKeys.self)
-            self.totalTokens = try container.decodeIfPresent(Int.self, forKey: .totalTokens)
-            self.totalCostUSD =
-                try container.decodeIfPresent(Double.self, forKey: .totalCostUSD)
-                ?? container.decodeIfPresent(Double.self, forKey: .costUSD)
-                ?? container.decodeIfPresent(Double.self, forKey: .totalCost)
-        }
-    }
-
-    public let data: [Entry]
-    public let summary: Summary?
-
-    private enum CodingKeys: String, CodingKey {
-        case type
-        case data
-        case summary
-        case monthly
-        case totals
-    }
-
-    public init(from decoder: Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-
-        if container.contains(.type) {
-            _ = try container.decode(String.self, forKey: .type)
-            self.data = try container.decode([Entry].self, forKey: .data)
-            self.summary = try container.decodeIfPresent(Summary.self, forKey: .summary)
-            return
-        }
-
-        self.data = try container.decode([Entry].self, forKey: .monthly)
-        self.summary = try container.decodeIfPresent(Summary.self, forKey: .totals)
-    }
-}
-
-private struct CostUsageLegacyTotals: Decodable {
-    let totalInputTokens: Int?
-    let totalOutputTokens: Int?
-    let cacheReadTokens: Int?
-    let cacheCreationTokens: Int?
-    let totalTokens: Int?
-    let totalCost: Double?
-
-    private enum CodingKeys: String, CodingKey {
-        case totalInputTokens
-        case totalOutputTokens
-        case cacheReadTokens
-        case cacheCreationTokens
-        case totalCacheReadTokens
-        case totalCacheCreationTokens
-        case totalTokens
-        case totalCost
-    }
-
-    init(from decoder: Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        self.totalInputTokens = try container.decodeIfPresent(Int.self, forKey: .totalInputTokens)
-        self.totalOutputTokens = try container.decodeIfPresent(Int.self, forKey: .totalOutputTokens)
-        self.cacheReadTokens =
-            try container.decodeIfPresent(Int.self, forKey: .cacheReadTokens)
-            ?? container.decodeIfPresent(Int.self, forKey: .totalCacheReadTokens)
-        self.cacheCreationTokens =
-            try container.decodeIfPresent(Int.self, forKey: .cacheCreationTokens)
-            ?? container.decodeIfPresent(Int.self, forKey: .totalCacheCreationTokens)
-        self.totalTokens = try container.decodeIfPresent(Int.self, forKey: .totalTokens)
-        self.totalCost = try container.decodeIfPresent(Double.self, forKey: .totalCost)
     }
 }
 
@@ -1471,31 +1307,24 @@ enum CostUsageDateParser {
     private static let monthDayYearFormatterKey = "CostUsageDateParser.monthDayYearFormatter"
 
     static func parse(_ text: String?) -> Date? {
+        self.parse(text, parseISO: self.parseISO)
+    }
+
+    static func parse(_ text: String?, parseISO: (String) -> Date?) -> Date? {
         guard let text, !text.isEmpty else { return nil }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
 
-        if let d = self.isoFormatter(
-            key: self.isoWithFractionalSecondsKey,
-            options: [.withInternetDateTime, .withFractionalSeconds])
-            .date(from: trimmed)
-        {
-            return d
-        }
-        if let d = self.isoFormatter(key: self.isoInternetDateTimeKey, options: [.withInternetDateTime])
-            .date(from: trimmed)
-        {
-            return d
-        }
-        if let d = self.dateFormatter(key: self.dayFormatterKey, format: "yyyy-MM-dd").date(from: trimmed) {
-            return d
-        }
-        if let d = self.dateFormatter(key: self.monthDayYearFormatterKey, format: "MMM d, yyyy")
-            .date(from: trimmed)
-        {
-            return d
-        }
+        // A full internet timestamp cannot fit in a ten-byte daily cost key.
+        if trimmed.utf8.count > 10, let timestamp = parseISO(trimmed) { return timestamp }
+        return self.dateFormatter(key: self.dayFormatterKey, format: "yyyy-MM-dd").date(from: trimmed)
+            ?? self.dateFormatter(key: self.monthDayYearFormatterKey, format: "MMM d, yyyy").date(from: trimmed)
+    }
 
-        return nil
+    static func parseISO(_ text: String) -> Date? {
+        self.isoFormatter(
+            key: self.isoWithFractionalSecondsKey,
+            options: [.withInternetDateTime, .withFractionalSeconds]).date(from: text)
+            ?? self.isoFormatter(key: self.isoInternetDateTimeKey, options: [.withInternetDateTime]).date(from: text)
     }
 
     private static func isoFormatter(
@@ -1535,25 +1364,53 @@ enum CostUsageBucketInterval {
         startTime: Date,
         endTime: Date) -> Bool
     {
-        guard startTime < endTime else { return false }
-        return startTime <= date && date < endTime
+        startTime <= date && date < endTime
     }
 }
 
 enum CostUsageLocalDay {
+    private static let cache = Cache()
+
+    /// Only calendar arithmetic is shared: no account, provider, path, or usage data is retained.
+    final class Cache: @unchecked Sendable {
+        private let lock = NSLock()
+        private var memos: [TimeZone: CostUsageLocalDayKeyMemo] = [:]
+
+        func withMemo<T>(calendar: Calendar, body: (inout CostUsageLocalDayKeyMemo) -> T) -> T {
+            self.lock.withLock {
+                let zone = calendar.timeZone
+                if self.memos[zone] == nil {
+                    if self.memos.count == 8 { self.memos.removeAll(keepingCapacity: true) }
+                    self.memos[zone] = CostUsageLocalDayKeyMemo(calendar: calendar)
+                }
+                return body(&self.memos[zone]!)
+            }
+        }
+    }
+
     static func gregorianCalendar(matching calendar: Calendar = .current) -> Calendar {
-        var gregorian = Calendar(identifier: .gregorian)
-        gregorian.timeZone = calendar.timeZone
-        return gregorian
+        self.cache.withMemo(calendar: calendar) { $0.calendar }
     }
 
     static func key(from date: Date, calendar: Calendar = .current) -> String {
-        let calendar = Self.gregorianCalendar(matching: calendar)
+        self.cache.withMemo(calendar: calendar) { $0.key(for: date, calendar: calendar) }
+    }
+
+    static func uncachedKey(from date: Date, calendar: Calendar) -> String {
         let components = calendar.dateComponents([.year, .month, .day], from: date)
-        let year = components.year ?? 0
-        let month = components.month ?? 0
-        let day = components.day ?? 0
-        return String(format: "%04d-%02d-%02d", year, month, day)
+        return Self.key(year: components.year ?? 0, month: components.month ?? 0, day: components.day ?? 0)
+    }
+
+    static func key(year: Int, month: Int, day: Int) -> String {
+        func padded(_ value: Int, width: Int) -> String {
+            // Preserve printf's signed 32-bit %d conversion, including unusual component values.
+            let value = Int32(truncatingIfNeeded: value)
+            let digits = String(value.magnitude)
+            let sign = value < 0 ? "-" : ""
+            let zeros = String(repeating: "0", count: max(0, width - sign.utf8.count - digits.utf8.count))
+            return "\(sign)\(zeros)\(digits)"
+        }
+        return "\(padded(year, width: 4))-\(padded(month, width: 2))-\(padded(day, width: 2))"
     }
 
     static func date(fromKey key: String, calendar: Calendar = .current) -> Date? {
@@ -1567,5 +1424,55 @@ enum CostUsageLocalDay {
             year: year,
             month: month,
             day: day))
+    }
+}
+
+/// Reuses the calendar's `[start, next)` day interval while timestamps stay inside it.
+/// Day keys still come from `CostUsageLocalDay` so DST and non-Gregorian calendars stay aligned: the key derives
+/// y-m-d from the same Gregorian-in-timezone calendar whose `.day` interval is cached here, so the memo can never
+/// disagree with computing the key per entry (DST days are simply 23 h / 25 h intervals).
+struct CostUsageLocalDayKeyMemo {
+    private(set) var calendar: Calendar
+    var start = Date.distantPast
+    var end = Date.distantPast
+    var key = ""
+
+    init(calendar: Calendar = .current) {
+        self.calendar = Calendar(identifier: .gregorian)
+        self.calendar.timeZone = calendar.timeZone
+    }
+
+    mutating func key(
+        for timestamp: Date,
+        calendar: Calendar,
+        build: (Date, Calendar) -> String = CostUsageLocalDay.uncachedKey) -> String
+    {
+        if self.calendar.timeZone != calendar.timeZone { self = Self(calendar: calendar) }
+        if timestamp >= self.start, timestamp < self.end { return self.key }
+        let interval = self.calendar.dateInterval(of: .day, for: timestamp)
+        self.start = interval?.start ?? .distantPast
+        self.end = interval?.end ?? .distantPast
+        self.key = build(timestamp, self.calendar)
+        return self.key
+    }
+}
+
+/// Reuses the calendar's hour interval while timestamps stay inside `[start, end)`.
+struct CostUsageHourStartMemo {
+    var start = Date.distantPast
+    var end = Date.distantPast
+
+    mutating func start(for timestamp: Date, calendar: Calendar) -> Date {
+        if timestamp >= self.start, timestamp < self.end {
+            return self.start
+        }
+        guard let interval = calendar.dateInterval(of: .hour, for: timestamp) else {
+            self.start = Date.distantPast
+            self.end = Date.distantPast
+            return timestamp
+        }
+        self.start = interval.start
+        self.end = interval.end
+        return self.start
     }
 }

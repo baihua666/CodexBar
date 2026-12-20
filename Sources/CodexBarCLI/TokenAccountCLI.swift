@@ -51,8 +51,9 @@ struct TokenAccountCLIContext {
     let selection: TokenAccountCLISelection
     let config: CodexBarConfig
     let accountsByProvider: [UsageProvider: ProviderTokenAccountData]
-    private let baseEnvironment: [String: String]
+    @ProcessEnvironment private(set) var baseEnvironment: [String: String]
     private let managedCodexAccountStoreURL: URL?
+    private let tokenWriteback: TokenAccountCLIWriteback
 
     init(
         selection: TokenAccountCLISelection,
@@ -60,12 +61,14 @@ struct TokenAccountCLIContext {
         verbose _: Bool,
         resolutionScope: TokenAccountCLIResolutionScope = .configuredAccounts,
         baseEnvironment: [String: String] = ProcessInfo.processInfo.environment,
-        managedCodexAccountStoreURL: URL? = nil) throws
+        managedCodexAccountStoreURL: URL? = nil,
+        configStore: CodexBarConfigStore = CodexBarConfigStore()) throws
     {
         self.selection = selection
         self.config = config
         self.baseEnvironment = baseEnvironment
         self.managedCodexAccountStoreURL = managedCodexAccountStoreURL
+        self.tokenWriteback = TokenAccountCLIWriteback(store: configStore)
         self.accountsByProvider = switch resolutionScope {
         case .configuredAccounts:
             Dictionary(uniqueKeysWithValues: config.providers.compactMap { provider in
@@ -83,8 +86,9 @@ struct TokenAccountCLIContext {
         for provider: UsageProvider, sourceMode: ProviderSourceMode? = nil) throws -> [ProviderTokenAccount]
     {
         guard let support = TokenAccountSupportCatalog.support(for: provider) else { return [] }
+        let effectiveSourceMode = sourceMode ?? self.preferredSourceMode(for: provider)
         if !self.selection.usesOverride,
-           support.passiveSourceModes.contains(sourceMode ?? self.preferredSourceMode(for: provider))
+           support.passiveSourceModes.contains(effectiveSourceMode)
         {
             return []
         }
@@ -180,54 +184,70 @@ struct TokenAccountCLIContext {
 
     func tokenUpdater(for account: ProviderTokenAccount?) -> ProviderFetchContext.TokenAccountTokenUpdater? {
         guard let account else { return nil }
+        let writeback = self.tokenWriteback
         return { provider, accountID, token in
             guard accountID == account.id else { return }
-            try? Self.updateStoredTokenAccount(provider: provider, accountID: accountID, token: token)
+            await writeback.update(provider: provider, account: account, token: token)
         }
     }
 
     func manualTokenUpdater() -> ProviderFetchContext.ProviderManualTokenUpdater {
-        { provider, token in
-            try? ProviderDescriptorRegistry.descriptor(for: provider).credentials?.persistManualToken(token)
+        let writeback = self.tokenWriteback
+        return { provider, token in
+            await writeback.updateManual(provider: provider, token: token)
         }
     }
 
-    private static func updateStoredTokenAccount(
+    @discardableResult
+    static func updateStoredTokenAccount(
+        store: CodexBarConfigStore,
         provider: UsageProvider,
         accountID: UUID,
-        token: String) throws
+        expectedToken: String,
+        token: String) throws -> Bool
     {
         let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
+        guard !trimmed.isEmpty else { return false }
 
-        let store = CodexBarConfigStore()
-        guard var config = try store.load() else { return }
-        guard var providerConfig = config.providerConfig(for: provider.instanceID),
-              let data = providerConfig.tokenAccounts,
-              let index = data.accounts.firstIndex(where: { $0.id == accountID })
-        else {
-            return
+        var didUpdate = false
+        try store.updateIfAvailable { config in
+            guard var providerConfig = config.providerConfig(for: provider.instanceID),
+                  let data = providerConfig.tokenAccounts,
+                  let index = data.accounts.firstIndex(where: { $0.id == accountID })
+            else {
+                return false
+            }
+
+            let existing = data.accounts[index]
+            guard existing.token == expectedToken else {
+                CodexBarLog.logger(LogCategories.tokenAccounts).warning(
+                    "Skipped token account writeback: the stored credential changed during the fetch",
+                    metadata: ["provider": provider.rawValue])
+                return false
+            }
+            var accounts = data.accounts
+            accounts[index] = ProviderTokenAccount(
+                id: existing.id,
+                label: existing.label,
+                token: trimmed,
+                addedAt: existing.addedAt,
+                lastUsed: existing.lastUsed,
+                externalIdentifier: existing.externalIdentifier,
+                usageScope: existing.usageScope,
+                organizationID: existing.organizationID,
+                workspaceID: existing.workspaceID,
+                claudeConfigDirectory: existing.claudeConfigDirectory,
+                seatCreditEntitlement: existing.seatCreditEntitlement,
+                modelRateLimits: existing.modelRateLimits)
+            providerConfig.tokenAccounts = ProviderTokenAccountData(
+                version: data.version,
+                accounts: accounts,
+                activeIndex: data.clampedActiveIndex())
+            config.setProviderConfig(providerConfig)
+            didUpdate = true
+            return true
         }
-
-        let existing = data.accounts[index]
-        var accounts = data.accounts
-        accounts[index] = ProviderTokenAccount(
-            id: existing.id,
-            label: existing.label,
-            token: trimmed,
-            addedAt: existing.addedAt,
-            lastUsed: existing.lastUsed,
-            externalIdentifier: existing.externalIdentifier,
-            usageScope: existing.usageScope,
-            organizationID: existing.organizationID,
-            workspaceID: existing.workspaceID,
-            seatCreditEntitlement: existing.seatCreditEntitlement)
-        providerConfig.tokenAccounts = ProviderTokenAccountData(
-            version: data.version,
-            accounts: accounts,
-            activeIndex: data.clampedActiveIndex())
-        config.setProviderConfig(providerConfig)
-        try store.save(config)
+        return didUpdate
     }
 
     func fetcher(base: UsageFetcher, provider: UsageProvider, env: [String: String]) -> UsageFetcher {
@@ -317,6 +337,44 @@ struct TokenAccountCLIContext {
             return configuredPaths.contains {
                 CodexHomeScope.normalizedHomePath($0) == normalizedPath
             } ? normalizedPath : nil
+        }
+    }
+}
+
+/// One command shares a writer across providers, while external config edits still win.
+private actor TokenAccountCLIWriteback {
+    private let store: CodexBarConfigStore
+    private var expectedTokens: [UsageProvider: [UUID: String]] = [:]
+
+    init(store: CodexBarConfigStore) {
+        self.store = store
+    }
+
+    func updateManual(provider: UsageProvider, token: String) {
+        guard let field = ProviderDescriptorRegistry.descriptor(for: provider).credentials?.manualTokenField,
+              let token = SettingsValue.cleaned(token)
+        else { return }
+        do {
+            var config = try self.store.load() ?? .makeDefault()
+            var entry = config.providerConfig(for: provider.instanceID) ?? ProviderConfig(id: provider.instanceID)
+            entry[keyPath: field] = token
+            config.setProviderConfig(entry)
+            try self.store.save(config)
+        } catch {
+            return
+        }
+    }
+
+    func update(provider: UsageProvider, account: ProviderTokenAccount, token: String) {
+        if (try? TokenAccountCLIContext.updateStoredTokenAccount(
+            store: self.store,
+            provider: provider,
+            accountID: account.id,
+            expectedToken: self.expectedTokens[provider]?[account.id] ?? account.token,
+            token: token)) == true
+        {
+            self.expectedTokens[provider, default: [:]][account.id] = token
+                .trimmingCharacters(in: .whitespacesAndNewlines)
         }
     }
 }

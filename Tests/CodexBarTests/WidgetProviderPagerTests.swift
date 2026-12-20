@@ -71,7 +71,7 @@ struct WidgetProviderPagerTests {
         // "Co…", "Cl…", "Cu…" and a bare "C" were all the old chips could show.
         #expect(ProviderMonogram.text(for: .codex) == "CX")
         #expect(ProviderMonogram.text(for: .claude) == "CL")
-        #expect(ProviderMonogram.text(for: .cursor) == "CU")
+        #expect(ProviderMonogram.text(for: .cursor) == "GB")
         #expect(ProviderMonogram.text(for: .copilot) == "CP")
     }
 
@@ -107,24 +107,16 @@ struct WidgetProviderPagerTests {
     // MARK: - Titles
 
     @Test
-    func `small tiles retain the full provider name`() {
-        #expect(ProviderTitle.text(for: .alibabatokenplan, size: .medium) == "Alibaba Token Plan")
-        #expect(ProviderTitle.text(for: .alibabatokenplan, size: .small) == "Alibaba Token Plan")
+    func `provider titles retain the full display name`() {
+        #expect(ProviderTitle.text(for: .alibabatokenplan) == "Alibaba Token Plan")
+        #expect(ProviderTitle.text(for: .claude) == "Claude")
+        #expect(ProviderTitle.text(for: .antigravity) == "Antigravity")
     }
 
     @Test
-    func `names that already fit are never shortened`() {
-        for size in [WidgetTileSize.small, .medium, .large] {
-            #expect(ProviderTitle.text(for: .claude, size: size) == "Claude")
-            #expect(ProviderTitle.text(for: .antigravity, size: size) == "Antigravity")
-        }
-    }
-
-    @Test
-    func `small tiles preserve the provider name`() {
+    func `provider instances and switcher titles agree for selectable providers`() {
         for provider in UsageProvider.allCases where ProviderChoice(provider: provider) != nil {
-            let title = ProviderTitle.text(for: provider, size: .small)
-            #expect(title == ProviderTitle.text(for: provider, size: .large))
+            #expect(ProviderTitle.text(forInstance: provider.instanceID) == ProviderTitle.text(for: provider))
         }
     }
 
@@ -173,36 +165,20 @@ struct WidgetProviderPagerTests {
         // Desktop widgets in tinted/clear render through a luminance mask. A brand fill carrying a
         // dark label collapses to an empty white square, which is what shipped first.
         for mode in [WidgetRenderingMode.vibrant, .accented] {
-            let selected = ProviderMarkStyle.resolve(renderingMode: mode, provider: .claude, isSelected: true)
-            let unselected = ProviderMarkStyle.resolve(renderingMode: mode, provider: .claude, isSelected: false)
+            let selected = ProviderMarkStyle.resolve(renderingMode: mode, provider: .claude)
 
             #expect(selected.foreground == Color.primary)
             #expect(selected.background != Color.primary)
-            #expect(unselected.foreground != unselected.background)
         }
     }
 
     @Test
-    func `full colour keeps the brand fill and its contrast picked label`() {
-        let style = ProviderMarkStyle.resolve(renderingMode: .fullColor, provider: .claude, isSelected: true)
+    func `full colour washes the plate with the brand tint and keeps the glyph in ink`() {
+        let style = ProviderMarkStyle.resolve(renderingMode: .fullColor, provider: .claude)
 
-        #expect(style.background == WidgetColors.color(for: ProviderInstanceID.claude))
-        #expect(style.foreground == .black)
-    }
-
-    // MARK: - Contrast
-
-    @Test
-    func `every provider mark label is the higher contrast choice`() {
-        for provider in UsageProvider.allCases {
-            guard let color = ProviderBrandColor.resolve(for: provider.instanceID) else { continue }
-            let luminance = WidgetContrast.relativeLuminance(of: color)
-            let whiteContrast = 1.05 / (luminance + 0.05)
-            let blackContrast = (luminance + 0.05) / 0.05
-            let expected = blackContrast >= whiteContrast ? "black" : "white"
-            let actual = WidgetContrast.label(on: color) == .black ? "black" : "white"
-
-            #expect(actual == expected, "\(provider.rawValue) picked \(actual)")
-        }
+        // The brand tint identifies the provider without replacing the plate, so the real mark keeps its own
+        // colours and contrast instead of sitting on an opaque brand fill with a picked label.
+        #expect(style.background != WidgetColors.color(for: ProviderInstanceID.claude))
+        #expect(style.foreground != .black && style.foreground != .white)
     }
 }

@@ -3,6 +3,33 @@ import Testing
 @testable import CodexBarCore
 
 struct ClaudeSwapListParserTests {
+    @Test
+    func `read only adapter preserves usage without activation`() throws {
+        let list = try self.parse("""
+        {
+          "schemaVersion": 1, "activeAccountNumber": 1, "supportsAccountSwitching": false,
+          "accounts": [
+            {"number": 1, "active": true, "usageStatus": "foreign_credential"},
+            {"number": 2, "active": false, "usageStatus": "ok", "usage": {"fiveHour": {"pct": 25}}}
+          ]
+        }
+        """)
+        let accounts = ClaudeSwapAccountProjection.accountSnapshots(from: list)
+        #expect(accounts.count == 2)
+        #expect(accounts.allSatisfy { !$0.canActivate })
+        #expect(accounts.first?.isActive == true)
+        #expect(accounts.last?.snapshot?.primary?.usedPercent == 25)
+    }
+
+    @Test(arguments: ["null", "0", "1", "\"false\"", "[]", "{}"])
+    func `rejects nonboolean switching capability`(value: String) {
+        #expect(throws: ClaudeSwapListParserError.malformedShape("supportsAccountSwitching is not a boolean")) {
+            try self.parse("""
+            {"schemaVersion": 1, "activeAccountNumber": null, "supportsAccountSwitching": \(value), "accounts": []}
+            """)
+        }
+    }
+
     private func parse(_ json: String) throws -> ClaudeSwapAccountList {
         try ClaudeSwapListParser.parse(Data(json.utf8))
     }
@@ -46,6 +73,7 @@ struct ClaudeSwapListParserTests {
         let list = try self.parse(json)
         #expect(list.activeAccountNumber == 2)
         #expect(list.accounts.count == 2)
+        #expect(list.supportsAccountSwitching)
 
         let first = try #require(list.accounts.first)
         #expect(first.number == 1)
@@ -67,11 +95,20 @@ struct ClaudeSwapListParserTests {
         let second = try #require(list.accounts.last)
         #expect(second.isActive == true)
         #expect(second.organizationName.isEmpty)
+        #expect(second.organizationUuid.isEmpty)
         #expect(second.alias == nil)
         #expect(second.fiveHour?.usedPercent == 80)
         #expect(second.fiveHour?.resetsAt == nil)
         #expect(second.sevenDay == nil)
         #expect(second.scoped.isEmpty)
+    }
+
+    @Test(arguments: [true, false])
+    func `parses explicit switching capabilities`(supported: Bool) throws {
+        let list = try self.parse("""
+        {"schemaVersion": 1, "activeAccountNumber": null, "supportsAccountSwitching": \(supported), "accounts": []}
+        """)
+        #expect(list.supportsAccountSwitching == supported)
     }
 
     @Test
@@ -120,7 +157,7 @@ struct ClaudeSwapListParserTests {
               "email": "shared@example.com",
               "organizationName": "Sendbird",
               "alias": "Work",
-              "organizationUuid": "ignored-uuid",
+              "organizationUuid": "workspace-fixture",
               "isOrganization": true,
               "active": true,
               "usageStatus": "ok",
@@ -142,9 +179,11 @@ struct ClaudeSwapListParserTests {
         let accounts = try self.parse(json).accounts
         let first = try #require(accounts.first)
         #expect(first.organizationName == "Sendbird")
+        #expect(first.organizationUuid == "workspace-fixture")
         #expect(first.alias == "Work")
         let second = try #require(accounts.last)
         #expect(second.organizationName.isEmpty)
+        #expect(second.organizationUuid.isEmpty)
         #expect(second.alias == nil)
     }
 
@@ -284,54 +323,30 @@ struct ClaudeSwapListParserTests {
         }
     }
 
-    @Test
-    func `rejects rows with missing required fields`() throws {
+    @Test(arguments: [
+        #"{"email":"a@b.c","active":true,"usageStatus":"ok"}"#,
+        #"{"number":1,"email":"a@b.c","usageStatus":"ok"}"#,
+        #"{"number":1,"email":"a@b.c","active":true}"#,
+    ])
+    func `rejects rows with missing required fields`(row: String) {
         #expect(throws: (any Error).self) {
             try self.parse("""
-            {"schemaVersion": 1, "activeAccountNumber": 1, "accounts": [
-              {"email": "a@b.c", "active": true, "usageStatus": "ok"}
-            ]}
-            """)
-        }
-        #expect(throws: (any Error).self) {
-            try self.parse("""
-            {"schemaVersion": 1, "activeAccountNumber": 1, "accounts": [
-              {"number": 1, "email": "a@b.c", "usageStatus": "ok"}
-            ]}
-            """)
-        }
-        #expect(throws: (any Error).self) {
-            try self.parse("""
-            {"schemaVersion": 1, "activeAccountNumber": 1, "accounts": [
-              {"number": 1, "email": "a@b.c", "active": true}
-            ]}
+            {"schemaVersion": 1, "activeAccountNumber": 1, "accounts": [\(row)]}
             """)
         }
     }
 
-    @Test
-    func `rejects invalid percentages and timestamps`() throws {
+    @Test(arguments: [
+        #"{"pct":"not-a-number"}"#,
+        #"{"pct":true}"#,
+        #"{"pct":10,"resetsAt":"yesterday-ish"}"#,
+    ])
+    func `rejects invalid percentages and timestamps`(window: String) {
         #expect(throws: (any Error).self) {
             try self.parse("""
             {"schemaVersion": 1, "activeAccountNumber": 1, "accounts": [
               {"number": 1, "email": "a@b.c", "active": true, "usageStatus": "ok",
-               "usage": {"fiveHour": {"pct": "not-a-number"}}}
-            ]}
-            """)
-        }
-        #expect(throws: (any Error).self) {
-            try self.parse("""
-            {"schemaVersion": 1, "activeAccountNumber": 1, "accounts": [
-              {"number": 1, "email": "a@b.c", "active": true, "usageStatus": "ok",
-               "usage": {"fiveHour": {"pct": true}}}
-            ]}
-            """)
-        }
-        #expect(throws: (any Error).self) {
-            try self.parse("""
-            {"schemaVersion": 1, "activeAccountNumber": 1, "accounts": [
-              {"number": 1, "email": "a@b.c", "active": true, "usageStatus": "ok",
-               "usage": {"fiveHour": {"pct": 10, "resetsAt": "yesterday-ish"}}}
+               "usage": {"fiveHour": \(window)}}
             ]}
             """)
         }

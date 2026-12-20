@@ -9,6 +9,108 @@ import Testing
 @Suite(.serialized)
 struct ProviderSettingsDescriptorTests {
     @Test
+    func `xKiro keeps its API key in provider config`() throws {
+        let fixture = try self.makeSettingsFixture(suite: "ProviderSettingsDescriptorTests-xkiro")
+        let fields = try #require(ProviderCatalog.implementation(for: .xkiro))
+            .settingsFields(context: fixture.settingsContext(provider: .xkiro))
+        #expect(fields.map(\.id) == ["xkiro-api-key"])
+        #expect(fields.map(\.kind) == [.secure])
+        fields[0].binding.wrappedValue = "fixture-key"
+        #expect(fixture.settings.providerConfig(for: .xkiro)?.apiKey == "fixture-key")
+    }
+
+    @Test(arguments: [UsageProvider.atlascloud])
+    func `balance providers keep API keys in their own config`(provider: UsageProvider) throws {
+        let fixture = try self.makeSettingsFixture(suite: "ProviderSettingsDescriptorTests-\(provider.rawValue)")
+        let implementation = try #require(ProviderCatalog.implementation(for: provider))
+        let fields = implementation.settingsFields(context: fixture.settingsContext(provider: provider))
+        #expect(fields.map(\.id) == ["\(provider.rawValue)-api-key"])
+        #expect(fields.map(\.kind) == [.secure])
+        fields[0].binding.wrappedValue = "fixture-key"
+        #expect(fixture.settings.providerConfig(for: provider)?.apiKey == "fixture-key")
+    }
+
+    @Test
+    func `DevPass exposes a regular API key stored in provider config`() throws {
+        let fixture = try self.makeSettingsFixture(suite: "ProviderSettingsDescriptorTests-devpass")
+        let fields = try #require(ProviderCatalog.implementation(for: .devpass))
+            .settingsFields(context: fixture.settingsContext(provider: .devpass))
+        #expect(fields.map(\.id) == ["devpass-api-key"])
+        #expect(fields.map(\.kind) == [.secure])
+        fields[0].binding.wrappedValue = "fixture-key"
+        #expect(fixture.settings.providerConfig(for: .devpass)?.apiKey == "fixture-key")
+    }
+
+    @Test
+    func `Zed browser billing is opt in and manual cookies stay in Zed settings`() throws {
+        let fixture = try self.makeSettingsFixture(suite: "ProviderSettingsDescriptorTests-zed")
+        let implementation = ZedProviderImplementation()
+        let context = fixture.settingsContext(provider: .zed)
+        let picker = try #require(implementation.settingsPickers(context: context).first)
+        let field = try #require(implementation.settingsFields(context: context).first)
+        #expect(picker.binding.wrappedValue == "off")
+        #expect(field.isVisible?() == false)
+        let snapshotContext = ProviderSettingsSnapshotContext(settings: fixture.settings, tokenOverride: nil)
+        let defaultContribution = try #require(implementation.settingsSnapshot(context: snapshotContext))
+        let defaults = ProviderSettingsSnapshot(contributions: [defaultContribution])
+        #expect(defaults[ZedProviderSettingsKey.self]?.cookieSource == .off)
+        picker.binding.wrappedValue = "manual"
+        field.binding.wrappedValue = "zed.session=fixture-session"
+        #expect(field.isVisible?() == true)
+        let manualContribution = try #require(implementation.settingsSnapshot(context: snapshotContext))
+        let manual = ProviderSettingsSnapshot(contributions: [manualContribution])
+        #expect(manual[ZedProviderSettingsKey.self]?.cookieSource == .manual)
+        #expect(manual[ZedProviderSettingsKey.self]?.manualCookieHeader == "zed.session=fixture-session")
+    }
+
+    @Test
+    func `OpenCode Go can add API accounts while automatic cookies are selected`() throws {
+        let fixture = try self.makeSettingsFixture(suite: "ProviderSettingsDescriptorTests-opencodego-accounts")
+        fixture.settings.opencodegoCookieSource = .auto
+        let support = try #require(TokenAccountSupportCatalog.support(for: .opencodego))
+        #expect(OpenCodeGoProviderImplementation().tokenAccountsVisibility(
+            context: fixture.settingsContext(provider: .opencodego), support: support))
+        #expect(support.subtitle.contains("API keys"))
+    }
+
+    @Test
+    func `Hyper exposes session controls and an independent API key`() throws {
+        let fixture = try self.makeSettingsFixture(suite: "ProviderSettingsDescriptorTests-hyper")
+        let context = fixture.settingsContext(provider: .hyper)
+        let implementation = try #require(ProviderCatalog.implementation(for: .hyper))
+        let fields = implementation.settingsFields(context: context)
+        let picker = try #require(implementation.settingsPickers(context: context).first)
+        #expect(fields.map(\.id) == ["hyper-cookie", "hyper-api-key"])
+        #expect(fields.map(\.kind) == [.secure, .secure])
+        #expect(picker.options.map(\.id) == ["auto", "manual", "off"])
+        picker.binding.wrappedValue = "manual"
+        #expect(fields[0].isVisible?() == true)
+        fields[0].binding.wrappedValue = "session=fixture"
+        fields[1].binding.wrappedValue = "fixture-key"
+        #expect(fixture.settings.providerConfig(for: .hyper)?.cookieHeader == "session=fixture")
+        #expect(fixture.settings.providerConfig(for: .hyper)?.apiKey == "fixture-key")
+        picker.binding.wrappedValue = "off"
+        #expect(fields[0].isVisible?() == false)
+        let contribution = try #require(implementation.settingsSnapshot(context: .init(
+            settings: fixture.settings, tokenOverride: nil)))
+        let snapshot = ProviderSettingsSnapshot(contributions: [contribution])
+        #expect(snapshot[HyperProviderSettingsKey.self]?.cookieSource == .off)
+    }
+
+    @Test
+    func `bifrost exposes only a virtual key and a configured gateway URL`() throws {
+        let fixture = try self.makeSettingsFixture(suite: "ProviderSettingsDescriptorTests-bifrost")
+        let fields = try (#require(ProviderCatalog.implementation(for: .bifrost)))
+            .settingsFields(context: fixture.settingsContext(provider: .bifrost))
+        #expect(fields.map(\.id) == ["bifrost-api-key", "bifrost-base-url"])
+        #expect(fields.map(\.kind) == [.secure, .plain])
+        fields[0].binding.wrappedValue = "fixture-virtual-key"
+        fields[1].binding.wrappedValue = "https://bifrost.example.com"
+        #expect(fixture.settings.providerConfig(for: .bifrost)?.apiKey == "fixture-virtual-key")
+        #expect(fixture.settings.providerConfig(for: .bifrost)?.enterpriseHost == "https://bifrost.example.com")
+    }
+
+    @Test
     func `bedrock discloses monitoring charges before credentials in either authentication mode`() throws {
         let fixture = try self.makeSettingsFixture(suite: "ProviderSettingsDescriptorTests-bedrock-charges")
         let context = fixture.settingsContext(provider: .bedrock)
@@ -138,10 +240,17 @@ struct ProviderSettingsDescriptorTests {
         let context = fixture.settingsContext(provider: .openrouter)
 
         let fields = OpenRouterProviderImplementation().settingsFields(context: context)
+        let apiKey = try #require(fields.first(where: { $0.id == "openrouter-api-key" }))
         let managementKey = try #require(fields.first(where: { $0.id == "openrouter-management-api-key" }))
         managementKey.binding.wrappedValue = " fixture-management-key "
 
+        #expect(apiKey.title == "API key")
+        #expect(apiKey.subtitle == "Required. Enter a regular API key or a Management API key here. "
+            + "Management keys also enable account Activity on the official OpenRouter API.")
         #expect(managementKey.title == "Management API key")
+        #expect(managementKey.subtitle == "Optional additional key for account Activity. "
+            + "Only needed to use a separate Management API key "
+            + "from the one in the required API key field above.")
         #expect(managementKey.kind == .secure)
         #expect(managementKey.binding.wrappedValue == "fixture-management-key")
         #expect(fixture.settings.providerConfig(for: .openrouter)?.pluginSecrets?[
@@ -198,6 +307,8 @@ struct ProviderSettingsDescriptorTests {
         let fixture = try self.makeSettingsFixture(suite: "ProviderSettingsDescriptorTests-ollama-refresh")
         let context = fixture.settingsContext(provider: .ollama)
         let pickers = OllamaProviderImplementation().settingsPickers(context: context)
+        let usageSource = try #require(pickers.first { $0.id == "ollama-usage-source" })
+        #expect(usageSource.subtitle.isEmpty)
         let picker = try #require(pickers.first { $0.id == "ollama-cookie-source" })
         let action = try #require(picker.trailingActions.first)
 
@@ -207,12 +318,68 @@ struct ProviderSettingsDescriptorTests {
 
         fixture.settings.ollamaCookieSource = .manual
         #expect(action.isVisible?() == false)
-        #expect(picker.trailingText?() == nil)
+        #expect(picker.trailingText?() == "No cookie header pasted.")
 
         fixture.settings.ollamaCookieSource = .auto
         fixture.settings.ollamaUsageDataSource = .api
         #expect(action.isVisible?() == false)
         #expect(picker.trailingText?() == nil)
+    }
+
+    @Test
+    func `llmman exposes an optional key and a base URL stored in provider config`() throws {
+        let fixture = try self.makeSettingsFixture(suite: "ProviderSettingsDescriptorTests-llmman")
+        let fields = try (#require(ProviderCatalog.implementation(for: .llmman)))
+            .settingsFields(context: fixture.settingsContext(provider: .llmman))
+        #expect(fields.map(\.id) == ["llmman-api-key", "llmman-base-url"])
+        #expect(fields.map(\.kind) == [.secure, .plain])
+        #expect(fields[1].actions.map(\.id) == ["llmman-open-web-ui"])
+        fields[0].binding.wrappedValue = "fixture-key"
+        fields[1].binding.wrappedValue = "192.168.1.10:17434"
+        #expect(fixture.settings.providerConfig(for: .llmman)?.apiKey == "fixture-key")
+        #expect(fixture.settings.providerConfig(for: .llmman)?.enterpriseHost == "192.168.1.10:17434")
+    }
+
+    @Test
+    func `empty Ollama manual cookies offer an explicit automatic recovery action`() async throws {
+        let fixture = try self.makeSettingsFixture(suite: "ProviderSettingsDescriptorTests-ollama-manual-empty")
+        let picker = try #require(OllamaProviderImplementation()
+            .settingsPickers(context: fixture.settingsContext(provider: .ollama))
+            .first { $0.id == "ollama-cookie-source" })
+        let action = try #require(picker.trailingActions.first { $0.id == "ollama-use-auto-cookie" })
+        #expect(action.title == "Use automatic cookies")
+        #expect(action.isVisible?() == false)
+
+        fixture.settings.ollamaCookieSource = .manual
+        fixture.settings.ollamaCookieHeader = " \n\t"
+        #expect(picker.trailingText?() == "No cookie header pasted.")
+        #expect(action.isVisible?() == true)
+        #expect(fixture.settings.ollamaCookieSource == .manual)
+
+        fixture.settings.ollamaUsageDataSource = .api
+        #expect(action.isVisible?() == false)
+        #expect(picker.trailingText?() == nil)
+        fixture.settings.ollamaUsageDataSource = .web
+        fixture.settings.debugDisableKeychainAccess = true
+        #expect(action.isVisible?() == false)
+        fixture.settings.debugDisableKeychainAccess = false
+
+        fixture.settings.ollamaCookieHeader = "wos-session=fixture"
+        #expect(action.isVisible?() == false)
+        #expect(picker.trailingText?() == nil)
+        fixture.settings.ollamaCookieHeader = ""
+        fixture.settings.addTokenAccount(provider: .ollama, label: "Fixture", token: "wos-session=fixture")
+        #expect(action.isVisible?() == false)
+        #expect(picker.trailingText?() == nil)
+        let account = try #require(fixture.settings.tokenAccounts(for: .ollama).first)
+        fixture.settings.removeTokenAccount(provider: .ollama, accountID: account.id)
+        #expect(action.isVisible?() == true)
+
+        await action.perform()
+        #expect(fixture.settings.ollamaCookieSource == .auto)
+        #expect(fixture.settings.ollamaUsageDataSource == .web)
+        #expect(fixture.settings.ollamaCookieHeader.isEmpty)
+        #expect(action.isVisible?() == false)
     }
 
     @Test
@@ -287,13 +454,13 @@ struct ProviderSettingsDescriptorTests {
     }
 
     @Test
-    func `open code cookie refresh respects denial cooldown and preserves cookie`() async throws {
+    func `open code cookie refresh respects denial cooldown and preserves unvalidated cookie`() async throws {
         let fixture = try self.makeSettingsFixture(suite: "ProviderSettingsDescriptorTests-opencode-cooldown")
         let context = fixture.settingsContext(provider: .opencode)
         let picker = try #require(OpenCodeProviderImplementation().settingsPickers(context: context).first)
         let action = try #require(picker.trailingActions.first)
         let service = "com.steipete.codexbar.tests.settings-cookie-cooldown.\(UUID().uuidString)"
-        var cooldownRespected = false
+        var explicitRetryAllowed = false
 
         BrowserCookieAccessGate.resetForTesting()
         BrowserCookieAccessGate.recordDenied(for: .chrome)
@@ -306,13 +473,15 @@ struct ProviderSettingsDescriptorTests {
                     cookieHeader: "old-test-cookie",
                     sourceLabel: "Test old")
                 fixture.store._test_providerRefreshOverride = { _ in
-                    cooldownRespected = !BrowserCookieAccessGate.shouldAttempt(.chrome)
+                    explicitRetryAllowed = KeychainAccessGate.withTaskOverrideForTesting(false) {
+                        BrowserCookieAccessGate.shouldAttempt(.chrome)
+                    }
                 }
                 defer { fixture.store._test_providerRefreshOverride = nil }
 
                 await action.perform()
 
-                #expect(cooldownRespected)
+                #expect(!explicitRetryAllowed)
                 #expect(CookieHeaderCache.load(provider: .opencode)?.cookieHeader == "old-test-cookie")
                 #expect(picker.trailingText?() == L("Failed"))
             }
@@ -320,17 +489,26 @@ struct ProviderSettingsDescriptorTests {
     }
 
     @Test
-    func `antigravity usage source picker clarifies local ide and agy`() throws {
+    func `antigravity uses documented CLI sources without OAuth login`() throws {
         let fixture = try self.makeSettingsFixture(suite: "ProviderSettingsDescriptorTests-antigravity-source")
         let context = fixture.settingsContext(provider: .antigravity)
 
         let pickers = AntigravityProviderImplementation().settingsPickers(context: context)
         let usagePicker = try #require(pickers.first(where: { $0.id == "antigravity-usage-source" }))
 
-        #expect(usagePicker.options.map(\.title) == ["Auto", "Google OAuth", "Local API / agy CLI"])
+        #expect(usagePicker.options.map(\.title) == [
+            "Auto", "CLI statusLine (local snapshot)",
+        ])
         #expect(usagePicker.subtitle ==
-            "Auto skips agy reports without account identity for selected or injected Google accounts. " +
-            "Try Local API / agy CLI to use the local app or agy's signed-in account, which may differ.")
+            "Auto runs agy usage --json (v1.5.22 or later), then reads a configured statusLine snapshot, " +
+            "then counts offline conversations. Live quota follows agy’s own login; " +
+            "saved Google accounts are no longer used.")
+        #expect(!AntigravityProviderImplementation().supportsLoginFlow)
+        #expect(AntigravityProviderImplementation().settingsActions(context: context).isEmpty)
+        fixture.settings.antigravityUsageDataSource = .statusline
+        #expect(fixture.settings.antigravityUsageDataSource == .statusline)
+        #expect(AntigravityProviderImplementation().settingsActions(context: context).isEmpty)
+        fixture.settings.antigravityUsageDataSource = .auto
         if let directory = ProcessInfo.processInfo.environment["CODEXBAR_ANTIGRAVITY_GUIDANCE_PROOF_DIR"] {
             let previous = ProviderSettingsPickerDescriptor(
                 id: usagePicker.id,
@@ -338,7 +516,11 @@ struct ProviderSettingsDescriptorTests {
                 subtitle: "Auto tries Antigravity app, agy CLI, then IDE; " +
                     "OAuth follows for selected or signed-in accounts.",
                 binding: usagePicker.binding,
-                options: usagePicker.options,
+                options: [
+                    .init(id: "auto", title: "Auto"), .init(id: "oauth", title: "Google OAuth"),
+                    .init(id: "cli", title: "Local API / agy CLI"),
+                    .init(id: "statusline", title: "CLI statusLine (local snapshot)"),
+                ],
                 isVisible: nil,
                 onChange: nil)
             try self.captureAntigravitySourcePicker(previous, directory: directory + "/before")
@@ -394,19 +576,11 @@ struct ProviderSettingsDescriptorTests {
         #expect(fixture.settings.antigravityPrioritizeExhaustedQuotas)
         #expect(fixture.settings.providerConfig(for: .antigravity)?.antigravityPrioritizeExhaustedQuotas == true)
 
-        let reopened = try SettingsStore(
-            userDefaults: #require(UserDefaults(suiteName: suite)),
-            configStore: testConfigStore(suiteName: suite, reset: false),
-            zaiTokenStore: NoopZaiTokenStore(),
-            syntheticTokenStore: NoopSyntheticTokenStore())
+        let reopened = try self.makeSettingsFixture(suite: suite, resetConfig: false).settings
         #expect(reopened.antigravityPrioritizeExhaustedQuotas)
 
         reopened.antigravityPrioritizeExhaustedQuotas = false
-        let reopenedAfterDisabling = try SettingsStore(
-            userDefaults: #require(UserDefaults(suiteName: suite)),
-            configStore: testConfigStore(suiteName: suite, reset: false),
-            zaiTokenStore: NoopZaiTokenStore(),
-            syntheticTokenStore: NoopSyntheticTokenStore())
+        let reopenedAfterDisabling = try self.makeSettingsFixture(suite: suite, resetConfig: false).settings
         #expect(reopenedAfterDisabling.antigravityPrioritizeExhaustedQuotas == false)
     }
 
@@ -578,6 +752,39 @@ struct ProviderSettingsDescriptorTests {
     }
 
     @Test
+    func `raycast manual cookie uses a single header field`() throws {
+        let fixture = try self.makeSettingsFixture(suite: "ProviderSettingsDescriptorTests-raycast-cookie")
+        let context = fixture.settingsContext(provider: .raycast)
+        let implementation = try #require(ProviderCatalog.implementation(for: .raycast))
+        let pickers = implementation.settingsPickers(context: context)
+        #expect(pickers.contains(where: { $0.id == "raycast-cookie-source" }))
+        #expect(pickers.first?.options.contains(where: { $0.id == "off" }) == true)
+
+        fixture.settings.setCookieSource(.auto, provider: .raycast)
+        let automaticHeader = try #require(
+            implementation.settingsFields(context: context).first { $0.id == "raycast-cookie-header" })
+        #expect(automaticHeader.isVisible?() == false)
+
+        fixture.settings.setCookieSource(.manual, provider: .raycast)
+        let header = try #require(
+            implementation.settingsFields(context: context).first { $0.id == "raycast-cookie-header" })
+        #expect(header.isVisible?() ?? true)
+        #expect(header.title == "Cookie header")
+
+        let pane = ProvidersPane(settings: fixture.settings, store: fixture.store)
+        #expect(pane.tokenAccountDescriptor(for: .raycast) == nil)
+    }
+
+    @Test
+    func `aixy exposes key and optional gateway fields`() throws {
+        let fixture = try self.makeSettingsFixture(suite: "ProviderSettingsDescriptorTests-aixy")
+        let fields = try (#require(ProviderCatalog.implementation(for: .aixy)))
+            .settingsFields(context: fixture.settingsContext(provider: .aixy))
+        #expect(fields.map(\.id) == ["aixy-api-key", "aixy-base-url"])
+        #expect(fields.map(\.title) == ["API key", "Base URL"])
+    }
+
+    @Test
     func `venice exposes usage source picker routing to web`() throws {
         let fixture = try self.makeSettingsFixture(suite: "ProviderSettingsDescriptorTests-venice")
         let context = fixture.settingsContext(provider: .venice)
@@ -679,8 +886,9 @@ struct ProviderSettingsDescriptorTests {
         let usagePicker = try #require(pickers.first(where: { $0.id == "kimi-usage-source" }))
         #expect(usagePicker.options.map(\.id) == ["auto", "api", "web"])
         #expect(usagePicker.subtitle ==
-            "Kimi Code subscription usage from api.kimi.com. Auto tries your configured API key, then a signed-in " +
-            "Kimi Code CLI credential, then web cookies. China Open Platform balance is a separate provider.")
+            "Kimi Code subscription usage for the selected region. Auto tries your configured API key, " +
+            "then a signed-in Kimi Code CLI credential, then web cookies. " +
+            "China Open Platform balance is a separate provider.")
         #expect(usagePicker.placement == .connection)
         #expect(usagePicker.trailingText?() == nil)
         fixture.store.lastSourceLabels[.kimi] = "Kimi Code CLI"
@@ -709,7 +917,7 @@ struct ProviderSettingsDescriptorTests {
         let fixture = try self.makeSettingsFixture(suite: "ProviderSettingsDescriptorTests-deepgram")
         let context = fixture.settingsContext(provider: .deepgram)
 
-        let implementation = DeepgramProviderImplementation()
+        let implementation = try #require(ProviderCatalog.implementation(for: .deepgram))
         let fields = implementation.settingsFields(context: context)
 
         #expect(fields.contains(where: { $0.id == "deepgram-api-key" }))
@@ -750,17 +958,16 @@ extension ProviderSettingsDescriptorTests {
     }
 
     @Test
-    func `devin presentation follows store source label`() throws {
-        let fixture = try self.makeSettingsFixture(suite: "ProviderSettingsDescriptorTests-devin-presentation")
-        fixture.store.lastSourceLabels[.devin] = "web"
-        let metadata = try #require(ProviderDescriptorRegistry.metadata[.devin])
-        let context = fixture.presentationContext(provider: .devin, metadata: metadata)
+    func `jetbrains presentation surfaces local source and hides the undetected version row`() throws {
+        let fixture = try self.makeSettingsFixture(suite: "ProviderSettingsDescriptorTests-jetbrains-presentation")
+        let metadata = try #require(ProviderDescriptorRegistry.metadata[.jetbrains])
+        let context = fixture.presentationContext(provider: .jetbrains, metadata: metadata)
 
-        let detailLine = DevinProviderImplementation()
-            .presentation(context: context)
-            .detailLine(context)
+        let presentation = JetBrainsProviderImplementation().presentation(context: context)
 
-        #expect(detailLine == "web")
+        // Local quota-file provider with versionDetector: nil — must not fall back to "jetbrains not detected".
+        #expect(presentation.detailLine(context) == "local")
+        #expect(presentation.showsVersionInSettings == false)
     }
 }
 
@@ -967,7 +1174,7 @@ extension ProviderSettingsDescriptorTests {
         fixture.store.refreshingProviders.insert(.deepseek)
 
         let model = ProvidersPane(settings: fixture.settings, store: fixture.store)
-            ._test_menuCardModel(for: .deepseek)
+            .store.menuCardModel(for: .deepseek, context: .settings)
 
         let balance = try #require(model.metrics.first)
         #expect(balance.title == "Balance")
@@ -1011,12 +1218,12 @@ extension ProviderSettingsDescriptorTests {
         #expect(fixture.store.snapshots[.deepseek] == nil)
         #expect(fixture.store.lastKnownResetSnapshots[.deepseek] == nil)
         let model = ProvidersPane(settings: fixture.settings, store: fixture.store)
-            ._test_menuCardModel(for: .deepseek)
+            .store.menuCardModel(for: .deepseek, context: .settings)
         #expect(model.metrics.first?.statusText == "$8.06 (Paid: $8.06 / Granted: $0.00)")
         #expect(model.inlineUsageDashboard == nil)
         #expect(model.usageNotes.isEmpty)
         #expect(!ProvidersPane(settings: fixture.settings, store: fixture.store)
-            ._test_providerSubtitle(.deepseek).contains("usage not fetched yet"))
+            .providerSubtitle(.deepseek).contains("usage not fetched yet"))
         let transitionPicker = try #require(DeepSeekProviderImplementation().settingsPickers(context: context).first)
         #expect(transitionPicker.options.map(\.id) == ["chrome:Default", "chrome:Profile 2"])
         #expect(!(transitionPicker.isEnabled?() ?? true))
@@ -1360,17 +1567,73 @@ extension ProviderSettingsDescriptorTests {
 }
 
 extension ProviderSettingsDescriptorTests {
-    private func makeSettingsFixture(
+    @Test
+    func `render synthetic OpenRouter key guidance`() throws {
+        guard let directory = ProcessInfo.processInfo.environment["CODEXBAR_OPENROUTER_KEY_GUIDANCE_PROOF_DIR"] else {
+            return
+        }
+        let fixture = try self.makeSettingsFixture(suite: "ProviderSettingsDescriptorTests-openrouter-guidance")
+        let fields = OpenRouterProviderImplementation().settingsFields(
+            context: fixture.settingsContext(provider: .openrouter))
+        let previousSubtitles = [
+            "openrouter-api-key": "Stored in your CodexBar config. Shows spend for this key. "
+                + "Management keys also enable account Activity on the official OpenRouter API.",
+            "openrouter-management-api-key": "Optional account Activity key. "
+                + "Takes precedence over a management key in the API key field.",
+        ]
+        let output = URL(fileURLWithPath: directory, isDirectory: true)
+        try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
+        for stage in ["before", "after"] {
+            let displayedFields = fields.map { field in
+                ProviderSettingsFieldDescriptor(
+                    id: field.id,
+                    title: field.title,
+                    subtitle: stage == "before" ? previousSubtitles[field.id] ?? field.subtitle : field.subtitle,
+                    kind: field.kind,
+                    placeholder: field.placeholder,
+                    binding: .constant(""),
+                    actions: [],
+                    isVisible: nil)
+            }
+            let hosting = NSHostingView(rootView: Form {
+                ForEach(displayedFields) { field in
+                    ProviderSettingsFieldRowView(field: field)
+                }
+            }
+            .formStyle(.grouped)
+            .frame(width: 580, height: 420)
+            .environment(\.locale, Locale(identifier: "en"))
+            .preferredColorScheme(.light))
+            hosting.appearance = NSAppearance(named: .aqua)
+            let png = try #require(MenuLayoutScreenshotRenderTests.pngDataWithWindow(hosting: hosting))
+            try png.write(to: output.appendingPathComponent("openrouter-key-guidance-\(stage).png"))
+        }
+    }
+
+    func makeSettingsFixture(
         suite: String,
+        resetConfig: Bool = true,
         environmentBase: [String: String] = [:]) throws -> ProviderSettingsFixture
     {
-        let defaults = try #require(UserDefaults(suiteName: suite))
-        defaults.removePersistentDomain(forName: suite)
+        let defaults = InMemoryUserDefaults()
         let settings = SettingsStore(
             userDefaults: defaults,
-            configStore: testConfigStore(suiteName: suite),
+            configStore: testConfigStore(suiteName: suite, reset: resetConfig),
             zaiTokenStore: NoopZaiTokenStore(),
-            syntheticTokenStore: NoopSyntheticTokenStore())
+            syntheticTokenStore: NoopSyntheticTokenStore(),
+            codexCookieStore: InMemoryCookieHeaderStore(),
+            claudeCookieStore: InMemoryCookieHeaderStore(),
+            cursorCookieStore: InMemoryCookieHeaderStore(),
+            opencodeCookieStore: InMemoryCookieHeaderStore(),
+            factoryCookieStore: InMemoryCookieHeaderStore(),
+            minimaxCookieStore: InMemoryMiniMaxCookieStore(),
+            minimaxAPITokenStore: InMemoryMiniMaxAPITokenStore(),
+            kimiTokenStore: InMemoryKimiTokenStore(),
+            augmentCookieStore: InMemoryCookieHeaderStore(),
+            ampCookieStore: InMemoryCookieHeaderStore(),
+            copilotTokenStore: InMemoryCopilotTokenStore(),
+            tokenAccountStore: InMemoryTokenAccountStore(),
+            keychainAccessPolicy: .init(setDisabled: { _ in }, isExplicitlyDisabled: { false }))
         let store = UsageStore(
             fetcher: UsageFetcher(environment: [:]),
             browserDetection: BrowserDetection(cacheTTL: 0),
@@ -1379,7 +1642,7 @@ extension ProviderSettingsDescriptorTests {
         return ProviderSettingsFixture(settings: settings, store: store)
     }
 
-    private struct ProviderSettingsFixture {
+    struct ProviderSettingsFixture {
         let settings: SettingsStore
         let store: UsageStore
         private let state = ProviderSettingsContextState()

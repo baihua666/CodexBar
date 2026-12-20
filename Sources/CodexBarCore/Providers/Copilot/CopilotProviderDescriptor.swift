@@ -1,5 +1,4 @@
 import Foundation
-import SweetCookieKit
 
 public enum CopilotProviderDescriptor {
     public static let descriptor: ProviderDescriptor = Self.makeDescriptor()
@@ -15,15 +14,6 @@ public enum CopilotProviderDescriptor {
             cookieName: nil,
             clearsAPIKeyOnMutation: true,
             primaryAddActionTitle: "Add Account"))
-
-    /// Budget imports stay Chrome-only to avoid prompting unrelated browsers.
-    private static var browserCookieOrder: BrowserCookieImportOrder? {
-        #if os(macOS)
-        [.chrome]
-        #else
-        nil
-        #endif
-    }
 
     static func makeDescriptor() -> ProviderDescriptor {
         ProviderDescriptor(
@@ -47,8 +37,6 @@ public enum CopilotProviderDescriptor {
                 toggleTitle: "Show Copilot usage",
                 cliName: "copilot",
                 defaultEnabled: false,
-                isPrimaryProvider: false,
-                usesAccountFallback: false,
                 sharePlanLabels: [
                     "free": "Free",
                     "individual": "Individual",
@@ -57,13 +45,13 @@ public enum CopilotProviderDescriptor {
                     "enterprise": "Enterprise",
                 ],
                 debugLogUnavailableMessage: "Copilot debug log not yet implemented",
-                browserCookieOrder: self.browserCookieOrder,
+                browserCookieOrder: ProviderBrowserCookieDefaults.defaultImportOrder,
                 dashboardURL: "https://github.com/settings/copilot",
                 statusPageURL: "https://www.githubstatus.com/"),
             branding: ProviderBranding(
                 iconStyle: .init(provider: .copilot),
                 iconResourceName: "ProviderIcon-copilot",
-                color: ProviderColor(red: 168 / 255, green: 85 / 255, blue: 247 / 255),
+                color: ProviderColor(hex: 0xA855F7),
                 confettiPalette: [
                     ProviderColor(hex: 0x8534F3),
                     ProviderColor(hex: 0xF08A3A),
@@ -77,22 +65,18 @@ public enum CopilotProviderDescriptor {
                 inferredMonthlyDuration: .windowDurationMissing),
             presentation: ProviderUsagePresentation(
                 iconWindowResolver: { context in
-                    guard let id = context.secondaryOverrideWindowID,
-                          let extra = context.snapshot.extraRateWindows?.first(where: { $0.id == id })?.window
-                    else {
-                        return ProviderUsageWindowPair(
-                            primary: context.snapshot.primary,
-                            secondary: context.snapshot.secondary)
+                    let extra = context.secondaryOverrideWindowID.flatMap { id in
+                        context.snapshot.extraRateWindows?.first { $0.id == id }?.window
                     }
-                    return ProviderUsageWindowPair(primary: context.snapshot.primary, secondary: extra)
+                    return ProviderUsageWindowPair(
+                        primary: context.snapshot.primary, secondary: extra ?? context.snapshot.secondary)
                 },
                 automaticSelectionPrioritizesExhaustedWindow: false,
                 menuBarWindowResolver: { context in
-                    guard context.metric == .automatic,
-                          let primary = context.snapshot.primary,
-                          let secondary = context.snapshot.secondary
-                    else { return .unhandled }
-                    return .resolved(primary.usedPercent >= secondary.usedPercent ? primary : secondary)
+                    guard context.metric == .automatic else { return .unhandled }
+                    return .automaticCandidates([
+                        context.snapshot.primary, context.snapshot.secondary,
+                    ].compactMap(\.self))
                 },
                 switcherUsedPercentFallback: { snapshot in
                     snapshot.detailRow(id: CopilotCreditDetailRows.seatRowID)?.progress?.usedPercent
@@ -103,7 +87,46 @@ public enum CopilotProviderDescriptor {
                 pipeline: ProviderFetchPipeline(resolveStrategies: { _ in [CopilotAPIFetchStrategy()] })),
             cli: ProviderCLIConfig(
                 name: "copilot",
-                versionDetector: nil))
+                loginCommand: "codexbar config login --provider copilot",
+                versionDetector: nil),
+            setup: ProviderSetup(
+                routes: [
+                    .init(
+                        id: "device-login",
+                        method: .deviceCode,
+                        platforms: [.macOS, .linux],
+                        command: "codexbar config login --provider copilot",
+                        hint: "Authorize GitHub's device code to save a Copilot token account."),
+                    .init(
+                        id: "github-token",
+                        method: .token,
+                        platforms: [.macOS, .linux],
+                        requiredInputs: [.init(
+                            id: "github-token",
+                            configFields: ["apiKey", "tokenAccounts.accounts[].token"],
+                            environmentVariables: ["COPILOT_API_TOKEN"])],
+                        hint: "Supply a GitHub token accepted by the Copilot usage API."),
+                ],
+                optionalCapabilities: [.init(
+                    id: "budget-extras",
+                    hint: "Optional, best-effort budgets for public github.com only. " +
+                        "Enable Budget extras in the macOS app; the browser session must match the token account. " +
+                        "Quota usage does not need cookies.",
+                    routes: [
+                        .init(
+                            id: "manual-cookie",
+                            method: .cookieHeader,
+                            platforms: [.macOS],
+                            requiredInputs: [.init(id: "github-cookie", configFields: ["cookieHeader"])],
+                            hint: "In the macOS app, select manual cookie source and supply the matching " +
+                                "GitHub Cookie header."),
+                        .init(
+                            id: "browser-session",
+                            method: .browserSession,
+                            platforms: [.macOS],
+                            hint: "Sign in to GitHub in a supported browser and select automatic cookie import " +
+                                "in the macOS app."),
+                    ])]))
     }
 }
 
@@ -116,7 +139,7 @@ struct CopilotAPIFetchStrategy: ProviderFetchStrategy {
     }
 
     func fetch(_ context: ProviderFetchContext) async throws -> ProviderFetchResult {
-        guard let token = Self.resolveToken(context: context), !token.isEmpty else {
+        guard let token = Self.resolveToken(context: context) else {
             throw URLError(.userAuthenticationRequired)
         }
         let fetcher = CopilotUsageFetcher(
@@ -128,10 +151,6 @@ struct CopilotAPIFetchStrategy: ProviderFetchStrategy {
         return self.makeResult(
             usage: snap,
             sourceLabel: "api")
-    }
-
-    func shouldFallback(on _: Error, context _: ProviderFetchContext) -> Bool {
-        false
     }
 
     private static func resolveToken(context: ProviderFetchContext) -> String? {
@@ -187,19 +206,15 @@ struct CopilotAPIFetchStrategy: ProviderFetchStrategy {
         settings: ProviderSettingsSnapshot.CopilotProviderSettings) async throws -> String
     {
         let identity = try await CopilotUsageFetcher.fetchGitHubIdentity(token: token)
-        let tokenIdentifier = CopilotBudgetWebFetcher.normalizedGitHubAccountIdentifier(for: identity)
-        if let selectedIdentifier = Self.normalizedBudgetAccountIdentifier(settings.selectedAccountExternalIdentifier),
-           selectedIdentifier != tokenIdentifier.lowercased(),
-           selectedIdentifier != identity.login.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let tokenIdentifier = CopilotAccountIdentity.externalIdentifier(for: identity)
+        if let selectedIdentifier = CopilotAccountIdentity
+            .normalizedExternalIdentifier(settings.selectedAccountExternalIdentifier),
+            selectedIdentifier != tokenIdentifier.lowercased(),
+            selectedIdentifier != identity.login.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         {
             CodexBarLog.logger(LogCategories.providers).warning(
                 "Ignoring stale Copilot account identifier")
         }
         return tokenIdentifier
-    }
-
-    private static func normalizedBudgetAccountIdentifier(_ identifier: String?) -> String? {
-        let trimmed = identifier?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        return trimmed.isEmpty ? nil : trimmed.lowercased()
     }
 }

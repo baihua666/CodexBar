@@ -11,7 +11,7 @@ struct ProviderPresentationPolicyCharacterizationTests {
     @Test
     func `automatic exhaustion priority is pinned for every provider`() {
         let optOut: Set<UsageProvider> = [
-            .antigravity, .perplexity, .zai, .copilot, .cursor, .minimax, .claude, .codex, .warp,
+            .antigravity, .perplexity, .zai, .copilot, .cursor, .minimax, .claude, .codex, .warp, .qoder,
         ]
 
         for provider in UsageProvider.allCases {
@@ -20,7 +20,7 @@ struct ProviderPresentationPolicyCharacterizationTests {
                     == !optOut.contains(provider),
                 "Unexpected exhaustion priority for \(provider.rawValue)")
             #expect(ProviderDescriptorRegistry.descriptor(for: provider).presentation.switcherUsesAutomaticMenuBarWindow
-                == (provider == .warp))
+                == [.warp, .opencodego, .qoder].contains(provider))
         }
     }
 
@@ -106,7 +106,7 @@ struct ProviderPresentationPolicyCharacterizationTests {
             (.claude, nil, true),
             (.ollama, nil, false),
             (.ollama, 300, true),
-            (.antigravity, nil, true),
+            (.antigravity, nil, false),
             (.antigravity, 300, true),
             (.antigravity, 301, false),
             (.kimi, 180, false),
@@ -134,9 +134,9 @@ struct ProviderPresentationPolicyCharacterizationTests {
     func `binding quota lanes are pinned for every provider`() {
         let weekly: Set<UsageProvider> = [
             .alibaba, .alibabatokenplan, .chutes, .claude, .clinepass, .commandcode,
-            .doubao, .qwencloud, .stepfun, .zai, .zenmux,
+            .doubao, .nous, .qwencloud, .stepfun, .zai, .zenmux,
         ]
-        let monthly: Set<UsageProvider> = [.alibaba, .clinepass, .doubao]
+        let monthly: Set<UsageProvider> = [.alibaba, .clinepass, .doubao, .nous]
 
         for provider in UsageProvider.allCases {
             var expected: Set<ProviderUsageLane> = []
@@ -268,7 +268,9 @@ struct ProviderPresentationPolicyCharacterizationTests {
             #expect(WidgetUsageRow.mediumWidgetRowLimit(for: entry) == medium)
         }
 
-        for provider in UsageProvider.allCases {
+        for provider in UsageProvider.allCases
+            where ProviderDescriptorRegistry.descriptor(for: provider).metadata.burnDownWidgetSelectable
+        {
             let entry = self.widgetEntry(
                 provider: provider,
                 primary: RateWindow(usedPercent: 10, windowMinutes: 300, resetsAt: nil, resetDescription: nil),

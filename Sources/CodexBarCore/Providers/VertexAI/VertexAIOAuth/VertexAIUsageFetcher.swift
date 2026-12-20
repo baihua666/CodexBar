@@ -60,88 +60,41 @@ public enum VertexAIUsageFetcher {
 
     public static func fetchUsage(
         accessToken: String,
-        projectId: String?) async throws -> VertexAIUsageResponse
+        projectId: String?,
+        transport: any ProviderHTTPTransport = ProviderHTTPClient.shared) async throws -> VertexAIUsageResponse
     {
         guard let projectId, !projectId.isEmpty else {
             throw VertexAIFetchError.noProject
         }
 
-        return try await Self.fetchQuotaUsage(
-            accessToken: accessToken,
-            projectId: projectId)
-    }
-
-    private static func fetchQuotaUsage(
-        accessToken: String,
-        projectId: String) async throws -> VertexAIUsageResponse
-    {
-        let usageFilter = """
-        metric.type="serviceruntime.googleapis.com/quota/allocation/usage" \
-        AND resource.type="consumer_quota" \
-        AND resource.label.service="aiplatform.googleapis.com"
-        """
-        let limitFilter = """
-        metric.type="serviceruntime.googleapis.com/quota/limit" \
-        AND resource.type="consumer_quota" \
-        AND resource.label.service="aiplatform.googleapis.com"
-        """
-
-        let usageSeries = try await Self.fetchTimeSeries(
-            accessToken: accessToken,
-            projectId: projectId,
-            filter: usageFilter)
-        let limitSeries = try await Self.fetchTimeSeries(
-            accessToken: accessToken,
-            projectId: projectId,
-            filter: limitFilter)
-
-        return try Self.makeQuotaUsageResponse(
-            usageSeries: usageSeries,
-            limitSeries: limitSeries)
-    }
-
-    static func parseQuotaUsage(usageData: Data, limitData: Data) throws -> VertexAIUsageResponse {
-        let decoder = JSONDecoder()
-        let usageResponse = try decoder.decode(MonitoringTimeSeriesResponse.self, from: usageData)
-        let limitResponse = try decoder.decode(MonitoringTimeSeriesResponse.self, from: limitData)
-        return try Self.makeQuotaUsageResponse(
-            usageSeries: usageResponse.timeSeries ?? [],
-            limitSeries: limitResponse.timeSeries ?? [])
-    }
-
-    private static func makeQuotaUsageResponse(
-        usageSeries: [MonitoringTimeSeries],
-        limitSeries: [MonitoringTimeSeries]) throws -> VertexAIUsageResponse
-    {
-        let usageByKey = Self.aggregate(series: usageSeries)
-        let limitByKey = Self.aggregate(series: limitSeries)
-
-        guard !usageByKey.isEmpty, !limitByKey.isEmpty else {
-            throw VertexAIFetchError.noData
+        func quotas(_ metric: String) async throws -> [QuotaKey: Double] {
+            let filter = """
+            metric.type="serviceruntime.googleapis.com/quota/\(metric)" \
+            AND resource.type="consumer_quota" \
+            AND resource.label.service="aiplatform.googleapis.com"
+            """
+            return try await Self.fetchTimeSeries(
+                accessToken: accessToken,
+                projectId: projectId,
+                filter: filter,
+                transport: transport)
         }
 
+        let usageByKey = try await quotas("allocation/usage")
+        let limitByKey = try await quotas("limit")
         var maxPercent: Double?
         var matchedCount = 0
-        var matchedUsageKeys: Set<QuotaKey> = []
         var matchedLimitKeys: Set<QuotaKey> = []
         for (usageKey, usage) in usageByKey {
-            guard let (limitKey, limit) = Self.matchingLimit(
-                for: usageKey,
-                in: limitByKey)
-            else { continue }
-            matchedUsageKeys.insert(usageKey)
+            guard let (limitKey, limit) = Self.matchingLimit(for: usageKey, in: limitByKey) else { continue }
             matchedLimitKeys.insert(limitKey)
             matchedCount += 1
             let percent = (usage / limit) * 100.0
             maxPercent = max(maxPercent ?? percent, percent)
         }
 
-        guard let usedPercent = maxPercent, matchedCount > 0 else {
-            throw VertexAIFetchError.noData
-        }
+        guard let usedPercent = maxPercent else { throw VertexAIFetchError.noData }
 
-        let unmatchedUsage = Set(usageByKey.keys).subtracting(matchedUsageKeys).count
-        let unmatchedLimit = Set(limitByKey.keys).subtracting(matchedLimitKeys).count
         Self.log.debug("Quota series preview", metadata: [
             "usageKeys": Self.previewKeys(usageByKey),
             "limitKeys": Self.previewKeys(limitByKey),
@@ -151,8 +104,8 @@ public enum VertexAIUsageFetcher {
             "usageSeries": "\(usageByKey.count)",
             "limitSeries": "\(limitByKey.count)",
             "matchedSeries": "\(matchedCount)",
-            "unmatchedUsage": "\(unmatchedUsage)",
-            "unmatchedLimit": "\(unmatchedLimit)",
+            "unmatchedUsage": "\(usageByKey.count - matchedCount)",
+            "unmatchedLimit": "\(limitByKey.count - matchedLimitKeys.count)",
         ])
 
         return VertexAIUsageResponse(
@@ -172,12 +125,13 @@ public enum VertexAIUsageFetcher {
         }
 
         guard usageKey.limitName.isEmpty else { return nil }
-        let candidates = limitByKey.filter { limitKey, limit in
-            limit > 0
-                && limitKey.quotaMetric == usageKey.quotaMetric
-                && limitKey.location == usageKey.location
+        var candidate: (key: QuotaKey, value: Double)?
+        for entry in limitByKey where entry.value > 0
+            && entry.key.quotaMetric == usageKey.quotaMetric && entry.key.location == usageKey.location
+        {
+            guard candidate == nil else { return nil }
+            candidate = entry
         }
-        guard candidates.count == 1, let candidate = candidates.first else { return nil }
         return candidate
     }
 
@@ -187,17 +141,12 @@ public enum VertexAIUsageFetcher {
     }
 
     private struct MonitoringTimeSeries: Decodable {
-        let metric: MonitoringMetric
-        let resource: MonitoringResource
+        let metric: MonitoringLabels
+        let resource: MonitoringLabels
         let points: [MonitoringPoint]
     }
 
-    private struct MonitoringMetric: Decodable {
-        let type: String?
-        let labels: [String: String]?
-    }
-
-    private struct MonitoringResource: Decodable {
+    private struct MonitoringLabels: Decodable {
         let type: String?
         let labels: [String: String]?
     }
@@ -209,6 +158,10 @@ public enum VertexAIUsageFetcher {
     private struct MonitoringValue: Decodable {
         let doubleValue: Double?
         let int64Value: String?
+
+        var number: Double? {
+            self.doubleValue ?? self.int64Value.flatMap(Double.init)
+        }
     }
 
     private struct QuotaKey: Hashable {
@@ -220,29 +173,32 @@ public enum VertexAIUsageFetcher {
     private static func fetchTimeSeries(
         accessToken: String,
         projectId: String,
-        filter: String) async throws -> [MonitoringTimeSeries]
+        filter: String,
+        transport: any ProviderHTTPTransport) async throws -> [QuotaKey: Double]
     {
         let now = Date()
         let start = now.addingTimeInterval(-Self.usageWindowSeconds)
         let formatter = ISO8601DateFormatter()
         var pageToken: String?
-        var allSeries: [MonitoringTimeSeries] = []
+        var seenPageTokens: Set<String> = []
+        var buckets: [QuotaKey: Double] = [:]
+        let decoder = JSONDecoder()
+        guard var components = URLComponents(
+            string: "\(Self.monitoringEndpoint)/\(projectId)/timeSeries")
+        else {
+            throw VertexAIFetchError.invalidResponse("Invalid Monitoring URL")
+        }
 
+        let query = [
+            URLQueryItem(name: "filter", value: filter),
+            URLQueryItem(name: "interval.startTime", value: formatter.string(from: start)),
+            URLQueryItem(name: "interval.endTime", value: formatter.string(from: now)),
+            URLQueryItem(name: "aggregation.alignmentPeriod", value: "3600s"),
+            URLQueryItem(name: "aggregation.perSeriesAligner", value: "ALIGN_MAX"),
+            URLQueryItem(name: "view", value: "FULL"),
+        ]
         repeat {
-            guard var components = URLComponents(
-                string: "\(Self.monitoringEndpoint)/\(projectId)/timeSeries")
-            else {
-                throw VertexAIFetchError.invalidResponse("Invalid Monitoring URL")
-            }
-
-            var queryItems = [
-                URLQueryItem(name: "filter", value: filter),
-                URLQueryItem(name: "interval.startTime", value: formatter.string(from: start)),
-                URLQueryItem(name: "interval.endTime", value: formatter.string(from: now)),
-                URLQueryItem(name: "aggregation.alignmentPeriod", value: "3600s"),
-                URLQueryItem(name: "aggregation.perSeriesAligner", value: "ALIGN_MAX"),
-                URLQueryItem(name: "view", value: "FULL"),
-            ]
+            var queryItems = query
             if let pageToken {
                 queryItems.append(URLQueryItem(name: "pageToken", value: pageToken))
             }
@@ -259,7 +215,7 @@ public enum VertexAIUsageFetcher {
             let response: ProviderHTTPResponse
 
             do {
-                response = try await ProviderHTTPClient.shared.response(for: request)
+                response = try await transport.response(for: request)
             } catch {
                 throw VertexAIFetchError.networkError(error)
             }
@@ -276,27 +232,21 @@ public enum VertexAIUsageFetcher {
                 throw VertexAIFetchError.invalidResponse("HTTP \(response.statusCode): \(body)")
             }
 
-            let decoded = try JSONDecoder().decode(MonitoringTimeSeriesResponse.self, from: response.data)
-            if let series = decoded.timeSeries {
-                allSeries.append(contentsOf: series)
+            let decoded = try decoder.decode(MonitoringTimeSeriesResponse.self, from: response.data)
+            for entry in decoded.timeSeries ?? [] {
+                guard let key = Self.quotaKey(from: entry),
+                      let value = entry.points.lazy.compactMap(\.value.number).max()
+                else { continue }
+                buckets[key] = max(buckets[key] ?? 0, value)
             }
-            pageToken = decoded.nextPageToken?.isEmpty == false ? decoded.nextPageToken : nil
-        } while pageToken != nil
-
-        return allSeries
-    }
-
-    private static func aggregate(series: [MonitoringTimeSeries]) -> [QuotaKey: Double] {
-        var buckets: [QuotaKey: Double] = [:]
-
-        for entry in series {
-            guard let key = Self.quotaKey(from: entry),
-                  let value = Self.maxPointValue(from: entry.points)
-            else {
-                continue
+            // Retain this distinct page before stopping a repeated cursor.
+            guard let nextToken = decoded.nextPageToken, !nextToken.isEmpty,
+                  seenPageTokens.insert(nextToken).inserted else { break }
+            guard seenPageTokens.count < 100 else {
+                throw VertexAIFetchError.invalidResponse("Monitoring page limit exceeded")
             }
-            buckets[key] = max(buckets[key] ?? 0, value)
-        }
+            pageToken = nextToken
+        } while true
 
         return buckets
     }
@@ -312,22 +262,8 @@ public enum VertexAIUsageFetcher {
         return QuotaKey(quotaMetric: quotaMetric, limitName: limitName, location: location)
     }
 
-    private static func maxPointValue(from points: [MonitoringPoint]) -> Double? {
-        points.compactMap(self.pointValue).max()
-    }
-
-    private static func pointValue(from point: MonitoringPoint) -> Double? {
-        if let doubleValue = point.value.doubleValue {
-            return doubleValue
-        }
-        if let int64Value = point.value.int64Value {
-            return Double(int64Value)
-        }
-        return nil
-    }
-
-    private static func previewKeys(_ map: [QuotaKey: Double], maxCount: Int = 3) -> String {
-        guard !map.isEmpty else { return "none" }
+    private static func previewKeys(_ map: [QuotaKey: Double]) -> String {
+        let maxCount = 3
         let keys = map.keys.prefix(maxCount).map { key in
             "\(key.quotaMetric)|\(key.limitName)|\(key.location)"
         }

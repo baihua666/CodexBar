@@ -6,44 +6,14 @@ struct DeepSeekUsageFetcherTests {
     private struct TimeoutError: Error {}
 
     private actor SummaryCancellationProbe {
-        private var started = false
-        private var cancelled = false
-        private var startedWaiters: [CheckedContinuation<Void, Never>] = []
-        private var cancelledWaiters: [CheckedContinuation<Void, Never>] = []
+        private let started = HeldRequestGate()
+        private let cancelled = HeldRequestGate()
 
-        func markStarted() {
-            self.started = true
-            for waiter in self.startedWaiters {
-                waiter.resume()
-            }
-            self.startedWaiters.removeAll()
-        }
-
-        func waitUntilStarted() async {
-            if self.started { return }
-            await withCheckedContinuation { continuation in
-                self.startedWaiters.append(continuation)
-            }
-        }
-
-        func markCancelled() {
-            self.cancelled = true
-            for waiter in self.cancelledWaiters {
-                waiter.resume()
-            }
-            self.cancelledWaiters.removeAll()
-        }
-
-        func waitUntilCancelled() async {
-            if self.cancelled { return }
-            await withCheckedContinuation { continuation in
-                self.cancelledWaiters.append(continuation)
-            }
-        }
-
-        func wasCancelled() -> Bool {
-            self.cancelled
-        }
+        func markStarted() async { await self.started.open() }
+        func waitUntilStarted() async { await self.started.wait() }
+        func markCancelled() async { await self.cancelled.open() }
+        func waitUntilCancelled() async { await self.cancelled.wait() }
+        func wasCancelled() async -> Bool { await self.cancelled.isOpen }
     }
 
     private actor ConcurrentFetchGate {
@@ -95,10 +65,7 @@ struct DeepSeekUsageFetcherTests {
     }
 
     private static func waitForCancellation(_ probe: SummaryCancellationProbe) async -> Bool {
-        for _ in 0..<100 {
-            if await probe.wasCancelled() { return true }
-            try? await Task.sleep(for: .milliseconds(20))
-        }
+        await probe.waitUntilCancelled()
         return await probe.wasCancelled()
     }
 
@@ -148,7 +115,7 @@ struct DeepSeekUsageFetcherTests {
           ]
         }
         """
-        let snapshot = try DeepSeekUsageFetcher._parseSnapshotForTesting(Data(json.utf8))
+        let snapshot = try DeepSeekUsageFetcher.parseSnapshot(data: Data(json.utf8))
         #expect(snapshot.isAvailable == true)
         #expect(snapshot.currency == "USD")
         #expect(snapshot.totalBalance == 50.0)
@@ -175,7 +142,7 @@ struct DeepSeekUsageFetcherTests {
         }
         """
 
-        let snapshot = try DeepSeekUsageFetcher._parsePlatformBalanceForTesting(Data(json.utf8))
+        let snapshot = try DeepSeekUsageFetcher.parsePlatformBalance(data: Data(json.utf8))
 
         #expect(snapshot.hasBalance)
         #expect(snapshot.isAvailable)
@@ -201,7 +168,7 @@ struct DeepSeekUsageFetcherTests {
         """
 
         #expect(throws: DeepSeekUsageError.self) {
-            try DeepSeekUsageFetcher._parsePlatformBalanceForTesting(Data(json.utf8))
+            try DeepSeekUsageFetcher.parsePlatformBalance(data: Data(json.utf8))
         }
     }
 
@@ -215,7 +182,7 @@ struct DeepSeekUsageFetcherTests {
         """
 
         #expect {
-            try DeepSeekUsageFetcher._parsePlatformBalanceForTesting(Data(json.utf8))
+            try DeepSeekUsageFetcher.parsePlatformBalance(data: Data(json.utf8))
         } throws: { error in
             error as? DeepSeekUsageError == .invalidPlatformToken
         }
@@ -234,7 +201,7 @@ struct DeepSeekUsageFetcherTests {
         """
 
         #expect {
-            try DeepSeekUsageFetcher._parsePlatformBalanceForTesting(Data(json.utf8))
+            try DeepSeekUsageFetcher.parsePlatformBalance(data: Data(json.utf8))
         } throws: { error in
             error as? DeepSeekUsageError == .invalidPlatformToken
         }
@@ -255,7 +222,7 @@ struct DeepSeekUsageFetcherTests {
           ]
         }
         """
-        let snapshot = try DeepSeekUsageFetcher._parseSnapshotForTesting(Data(json.utf8))
+        let snapshot = try DeepSeekUsageFetcher.parseSnapshot(data: Data(json.utf8))
         #expect(snapshot.currency == "CNY")
         #expect(snapshot.totalBalance == 110.0)
         #expect(snapshot.toppedUpBalance == 100.0)
@@ -282,7 +249,7 @@ struct DeepSeekUsageFetcherTests {
           ]
         }
         """
-        let snapshot = try DeepSeekUsageFetcher._parseSnapshotForTesting(Data(json.utf8))
+        let snapshot = try DeepSeekUsageFetcher.parseSnapshot(data: Data(json.utf8))
         #expect(snapshot.currency == "USD")
         #expect(snapshot.totalBalance == 20.0)
     }
@@ -308,7 +275,7 @@ struct DeepSeekUsageFetcherTests {
           ]
         }
         """
-        let snapshot = try DeepSeekUsageFetcher._parseSnapshotForTesting(Data(json.utf8))
+        let snapshot = try DeepSeekUsageFetcher.parseSnapshot(data: Data(json.utf8))
         let usage = snapshot.toUsageSnapshot()
 
         #expect(snapshot.currency == "CNY")
@@ -331,7 +298,7 @@ struct DeepSeekUsageFetcherTests {
           ]
         }
         """
-        let snapshot = try DeepSeekUsageFetcher._parseSnapshotForTesting(Data(json.utf8))
+        let snapshot = try DeepSeekUsageFetcher.parseSnapshot(data: Data(json.utf8))
         #expect(snapshot.isAvailable == false)
         let usage = snapshot.toUsageSnapshot()
         #expect(usage.primary?.usedPercent == 100)
@@ -340,7 +307,7 @@ struct DeepSeekUsageFetcherTests {
     }
 
     @Test
-    func `full bar when balance available`() throws {
+    func `funded balance retains binary JSON availability flag`() throws {
         let json = """
         {
           "is_available": true,
@@ -354,7 +321,7 @@ struct DeepSeekUsageFetcherTests {
           ]
         }
         """
-        let snapshot = try DeepSeekUsageFetcher._parseSnapshotForTesting(Data(json.utf8))
+        let snapshot = try DeepSeekUsageFetcher.parseSnapshot(data: Data(json.utf8))
         let usage = snapshot.toUsageSnapshot()
         #expect(usage.primary?.usedPercent == 0)
         #expect(usage.primary?.resetDescription?.contains("$5.00") == true)
@@ -377,7 +344,7 @@ struct DeepSeekUsageFetcherTests {
         }
         """
         #expect {
-            _ = try DeepSeekUsageFetcher._parseSnapshotForTesting(Data(json.utf8))
+            _ = try DeepSeekUsageFetcher.parseSnapshot(data: Data(json.utf8))
         } throws: { error in
             guard case DeepSeekUsageError.parseFailed = error else { return false }
             return true
@@ -392,7 +359,7 @@ struct DeepSeekUsageFetcherTests {
           "balance_infos": []
         }
         """
-        let snapshot = try DeepSeekUsageFetcher._parseSnapshotForTesting(Data(json.utf8))
+        let snapshot = try DeepSeekUsageFetcher.parseSnapshot(data: Data(json.utf8))
         #expect(snapshot.isAvailable == false)
         #expect(snapshot.totalBalance == 0.0)
     }
@@ -401,7 +368,7 @@ struct DeepSeekUsageFetcherTests {
     func `throws on invalid JSON root`() {
         let json = "[{ \"is_available\": true }]"
         #expect {
-            _ = try DeepSeekUsageFetcher._parseSnapshotForTesting(Data(json.utf8))
+            _ = try DeepSeekUsageFetcher.parseSnapshot(data: Data(json.utf8))
         } throws: { error in
             guard case DeepSeekUsageError.parseFailed = error else { return false }
             return true
@@ -423,7 +390,7 @@ struct DeepSeekUsageFetcherTests {
           ]
         }
         """
-        let snapshot = try DeepSeekUsageFetcher._parseSnapshotForTesting(Data(json.utf8))
+        let snapshot = try DeepSeekUsageFetcher.parseSnapshot(data: Data(json.utf8))
         let usage = snapshot.toUsageSnapshot()
         let detail = usage.primary?.resetDescription ?? ""
         #expect(detail.contains("$50.00"))
@@ -446,7 +413,7 @@ struct DeepSeekUsageFetcherTests {
           ]
         }
         """
-        let snapshot = try DeepSeekUsageFetcher._parseSnapshotForTesting(Data(json.utf8))
+        let snapshot = try DeepSeekUsageFetcher.parseSnapshot(data: Data(json.utf8))
         let usage = snapshot.toUsageSnapshot()
         let detail = usage.primary?.resetDescription ?? ""
         #expect(detail.contains("¥"))
@@ -467,7 +434,7 @@ struct DeepSeekUsageFetcherTests {
           ]
         }
         """
-        let snapshot = try DeepSeekUsageFetcher._parseSnapshotForTesting(Data(json.utf8))
+        let snapshot = try DeepSeekUsageFetcher.parseSnapshot(data: Data(json.utf8))
         let usage = snapshot.toUsageSnapshot()
         #expect(usage.details.isEmpty)
     }
@@ -475,8 +442,8 @@ struct DeepSeekUsageFetcherTests {
     @Test
     func `usage amount and cost fetch concurrently`() async throws {
         let gate = ConcurrentFetchGate()
-        let payloads = try await Self.withTimeout(.seconds(1)) {
-            try await DeepSeekUsageFetcher._fetchUsagePayloadsForTesting(
+        let payloads = try await Self.withTimeout(.seconds(60)) {
+            try await DeepSeekUsageFetcher.fetchUsagePayloads(
                 fetchAmount: {
                     await gate.arriveAndWait()
                     return Data("amount".utf8)
@@ -494,8 +461,8 @@ struct DeepSeekUsageFetcherTests {
     @Test
     func `balance returns promptly when optional usage summary is slow`() async throws {
         let probe = SummaryCancellationProbe()
-        let snapshot = try await Self.withTimeout(.seconds(10)) {
-            try await DeepSeekUsageFetcher._fetchUsageForTesting(
+        let snapshot = try await Self.withTimeout(.seconds(60)) {
+            try await DeepSeekUsageFetcher.fetchUsage(
                 apiKey: "test-key",
                 platformToken: "platform-token",
                 includeOptionalUsage: true,
@@ -522,35 +489,36 @@ struct DeepSeekUsageFetcherTests {
 
     @Test
     func `balance grace does not wait for optional summary that ignores cancellation`() async throws {
-        let startedAt = ContinuousClock.now
-        let snapshot = try await DeepSeekUsageFetcher._fetchUsageForTesting(
+        let summaryStarted = HeldRequestGate()
+        let releaseSummary = HeldRequestGate()
+        let summaryFinished = HeldRequestGate()
+        defer { Task { await releaseSummary.open() } }
+        let snapshot = try await DeepSeekUsageFetcher.fetchUsage(
             apiKey: "test-key",
             platformToken: "platform-token",
             includeOptionalUsage: true,
             optionalSummaryJoinGrace: .milliseconds(20),
             fetchBalanceData: { _ in
-                Data(Self.sampleBalanceJSON.utf8)
+                await summaryStarted.wait()
+                return Data(Self.sampleBalanceJSON.utf8)
             },
             fetchSummary: { _ in
-                await withCheckedContinuation { continuation in
-                    DispatchQueue.global().asyncAfter(deadline: .now() + 0.5) {
-                        continuation.resume(returning: Self.sampleSummary())
-                    }
-                }
+                await summaryStarted.open()
+                await releaseSummary.wait()
+                await summaryFinished.open()
+                return Self.sampleSummary()
             })
-        let elapsed = startedAt.duration(to: .now)
 
         #expect(snapshot.totalBalance == 50.0)
         #expect(snapshot.usageSummary == nil)
-        #expect(elapsed < .milliseconds(300), "Optional summary delayed balance: \(elapsed)")
-
-        // Let the deliberately cancellation-ignoring test task drain before the test exits.
-        try await Task.sleep(for: .milliseconds(550))
+        #expect(await releaseSummary.isOpen == false)
+        await releaseSummary.open()
+        await summaryFinished.wait()
     }
 
     @Test
     func `balance returns when optional usage summary fails closed`() async throws {
-        let snapshot = try await DeepSeekUsageFetcher._fetchUsageForTesting(
+        let snapshot = try await DeepSeekUsageFetcher.fetchUsage(
             apiKey: "test-key",
             platformToken: "platform-token",
             includeOptionalUsage: true,
@@ -568,7 +536,7 @@ struct DeepSeekUsageFetcherTests {
 
     @Test
     func `Platform balance returns when optional usage summary fails`() async throws {
-        let snapshot = try await DeepSeekUsageFetcher._fetchPlatformUsageForTesting(
+        let snapshot = try await DeepSeekUsageFetcher.fetchWithSummary(
             includeOptionalUsage: true,
             optionalSummaryJoinGrace: .seconds(2),
             fetchBalance: {
@@ -592,7 +560,7 @@ struct DeepSeekUsageFetcherTests {
     @Test
     func `Platform balance skips detailed endpoints when optional usage is disabled`() async throws {
         let counter = SummaryCallCounter()
-        let snapshot = try await DeepSeekUsageFetcher._fetchPlatformUsageForTesting(
+        let snapshot = try await DeepSeekUsageFetcher.fetchWithSummary(
             includeOptionalUsage: false,
             fetchBalance: {
                 DeepSeekUsageSnapshot(
@@ -619,7 +587,7 @@ struct DeepSeekUsageFetcherTests {
         let probe = SummaryCancellationProbe()
 
         do {
-            _ = try await DeepSeekUsageFetcher._fetchUsageForTesting(
+            _ = try await DeepSeekUsageFetcher.fetchUsage(
                 apiKey: "test-key",
                 platformToken: "platform-token",
                 includeOptionalUsage: true,
@@ -649,7 +617,7 @@ struct DeepSeekUsageFetcherTests {
         let probe = SummaryCancellationProbe()
 
         do {
-            _ = try await DeepSeekUsageFetcher._fetchUsageForTesting(
+            _ = try await DeepSeekUsageFetcher.fetchUsage(
                 apiKey: "test-key",
                 platformToken: "platform-token",
                 includeOptionalUsage: true,
@@ -678,7 +646,7 @@ struct DeepSeekUsageFetcherTests {
     func `parent cancellation propagates while waiting for optional usage summary`() async throws {
         let probe = SummaryCancellationProbe()
         let task = Task {
-            try await DeepSeekUsageFetcher._fetchUsageForTesting(
+            try await DeepSeekUsageFetcher.fetchUsage(
                 apiKey: "test-key",
                 platformToken: "platform-token",
                 includeOptionalUsage: true,
@@ -702,7 +670,7 @@ struct DeepSeekUsageFetcherTests {
         task.cancel()
 
         do {
-            _ = try await Self.withTimeout(.seconds(10)) {
+            _ = try await Self.withTimeout(.seconds(60)) {
                 try await task.value
             }
             Issue.record("Expected cancellation")
@@ -712,22 +680,21 @@ struct DeepSeekUsageFetcherTests {
     }
 
     @Test
-    func `parent cancellation stops summary while balance transport ignores cancellation`() async throws {
-        let balanceStarted = AsyncStream<Void>.makeStream(of: Void.self)
+    func `parent cancellation stops summary while balance transport ignores cancellation`() async {
+        let balanceStarted = HeldRequestGate()
+        let releaseBalance = HeldRequestGate()
+        defer { Task { await releaseBalance.open() } }
         let probe = SummaryCancellationProbe()
         let task = Task {
-            try await DeepSeekUsageFetcher._fetchUsageForTesting(
+            try await DeepSeekUsageFetcher.fetchUsage(
                 apiKey: "test-key",
                 platformToken: "platform-token",
                 includeOptionalUsage: true,
                 optionalSummaryJoinGrace: .seconds(30),
                 fetchBalanceData: { _ in
-                    balanceStarted.continuation.yield(())
-                    return await withCheckedContinuation { continuation in
-                        DispatchQueue.global().asyncAfter(deadline: .now() + 0.5) {
-                            continuation.resume(returning: Data(Self.sampleBalanceJSON.utf8))
-                        }
-                    }
+                    await balanceStarted.open()
+                    await releaseBalance.wait()
+                    return Data(Self.sampleBalanceJSON.utf8)
                 },
                 fetchSummary: { _ in
                     await probe.markStarted()
@@ -741,14 +708,13 @@ struct DeepSeekUsageFetcherTests {
                 })
         }
 
-        var balanceIterator = balanceStarted.stream.makeAsyncIterator()
-        _ = await balanceIterator.next()
+        await balanceStarted.wait()
         await probe.waitUntilStarted()
-        let cancellationStartedAt = ContinuousClock.now
         task.cancel()
 
         await probe.waitUntilCancelled()
-        #expect(cancellationStartedAt.duration(to: .now) < .milliseconds(300))
+        #expect(await releaseBalance.isOpen == false)
+        await releaseBalance.open()
         await #expect(throws: CancellationError.self) {
             try await task.value
         }
@@ -757,7 +723,7 @@ struct DeepSeekUsageFetcherTests {
     @Test
     func `usage period defaults to Gregorian API calendar`() throws {
         let date = try #require(Self.utcDate(year: 2026, month: 5, day: 26))
-        let period = try DeepSeekUsageFetcher._apiUsagePeriodForTesting(now: date)
+        let period = try DeepSeekUsageFetcher.usagePeriod(now: date)
 
         #expect(period.month == 5)
         #expect(period.year == 2026)
@@ -768,7 +734,7 @@ struct DeepSeekUsageFetcherTests {
         var calendar = Calendar(identifier: .buddhist)
         calendar.timeZone = TimeZone(secondsFromGMT: 0) ?? .gmt
         let date = try #require(Self.utcDate(year: 2026, month: 5, day: 26))
-        let period = try DeepSeekUsageFetcher._apiUsagePeriodForTesting(now: date, calendar: calendar)
+        let period = try DeepSeekUsageFetcher.usagePeriod(now: date, calendar: calendar)
 
         #expect(period.month == 5)
         #expect(period.year == 2569)
@@ -777,7 +743,7 @@ struct DeepSeekUsageFetcherTests {
     @Test
     func `production path can populate usage summary when optional fetch succeeds`() async throws {
         let expected = Self.sampleSummary()
-        let snapshot = try await DeepSeekUsageFetcher._fetchUsageForTesting(
+        let snapshot = try await DeepSeekUsageFetcher.fetchUsage(
             apiKey: "test-key",
             platformToken: "platform-token",
             includeOptionalUsage: true,
@@ -797,7 +763,7 @@ struct DeepSeekUsageFetcherTests {
     @Test
     func `API key alone reports that a web session is required`() async throws {
         let summaryCalls = SummaryCallCounter()
-        let snapshot = try await DeepSeekUsageFetcher._fetchUsageForTesting(
+        let snapshot = try await DeepSeekUsageFetcher.fetchUsage(
             apiKey: "test-key",
             platformToken: nil,
             includeOptionalUsage: true,
@@ -818,7 +784,7 @@ struct DeepSeekUsageFetcherTests {
 
     @Test
     func `platform token is separate from the balance API key`() async throws {
-        let snapshot = try await DeepSeekUsageFetcher._fetchUsageForTesting(
+        let snapshot = try await DeepSeekUsageFetcher.fetchUsage(
             apiKey: "balance-api-key",
             platformToken: "browser-user-token",
             includeOptionalUsage: true,
@@ -838,7 +804,7 @@ struct DeepSeekUsageFetcherTests {
 
     @Test
     func `invalid platform token preserves balance and requests sign in`() async throws {
-        let snapshot = try await DeepSeekUsageFetcher._fetchUsageForTesting(
+        let snapshot = try await DeepSeekUsageFetcher.fetchUsage(
             apiKey: "balance-api-key",
             platformToken: "expired-browser-token",
             includeOptionalUsage: true,

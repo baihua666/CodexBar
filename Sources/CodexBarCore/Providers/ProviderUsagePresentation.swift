@@ -201,6 +201,7 @@ public struct ProviderMenuBarWindowContext: Sendable {
 public enum ProviderMenuBarWindowResolution: Sendable {
     case unhandled
     case resolved(RateWindow?)
+    case automaticCandidates([RateWindow])
 }
 
 public enum ProviderPlanUtilizationSeries: Sendable, Hashable {
@@ -262,7 +263,6 @@ public enum ProviderPrimaryDescriptionPlacement: Sendable {
     case reset
     case detail
     case detailLeft
-    case detailBySecondaryPresence
 }
 
 public enum ProviderPrimaryDetailKind: Sendable {
@@ -289,21 +289,32 @@ public struct ProviderMenuCardPresentation: Sendable {
     public let creditsVisibility: ProviderCreditsVisibility
     public let showsCreditsSection: Bool
     public let providerCostIsRequiredUsage: Bool
+    /// Usage items hidden initially and when restoring provider defaults.
+    public let defaultHiddenUsageItemIDs: [String]
     public let usesProviderCostHistoryAsPrimaryDashboard: Bool
     public let supportsInlineTokenCostDashboard: Bool
     /// Codex and Claude local cost dashboards split spend by live Weekly quota windows.
     public let showsQuotaWeekCost: Bool
+    /// Appended under the quota-window rows when the window shown does not span the same scope as
+    /// the spend bucketed into it — e.g. a per-model-family quota beside all-model spend.
+    public let quotaWindowNote: String?
+    /// Derives past quota-window boundaries from the live reset alone, ignoring previously observed
+    /// resets. Antigravity reports a weekly bucket per model family and surfaces whichever family is
+    /// most constrained, so stored observations name *different* quotas. Feeding them to the boundary
+    /// builder manufactures windows minutes apart that no daily spend can be attributed to. Nominal
+    /// 7-day strides from the live reset stay correct and are still used.
+    public let ignoresObservedQuotaResetBoundaries: Bool
     public let primaryDescriptionPlacement: ProviderPrimaryDescriptionPlacement
     public let showsPrimaryBalanceDescription: Bool
     public let showsSecondaryBalanceDescription: Bool
     public let hidesPrimaryResetWithoutDate: Bool
-    public let hidesPrimaryResetWithoutSecondary: Bool
     public let clearsPrimaryReset: Bool
     public let primaryDetailKind: ProviderPrimaryDetailKind
     public let usesAbacusPace: Bool
     public let usesSyntheticRollingRegen: Bool
     public let usesRawPrimaryResetDescription: Bool
     public let resetWindowUsesWeeklyPace: Bool
+    public let blockingQuota: (windowID: String, message: String)?
 
     public init(
         usageNotesResolver: @escaping UsageNotesResolver = { _ in .unhandled },
@@ -311,15 +322,17 @@ public struct ProviderMenuCardPresentation: Sendable {
         showsCreditsSection: Bool = true,
         costVisibilityResolver: @escaping CostVisibilityResolver = { _ in true },
         providerCostIsRequiredUsage: Bool = false,
+        defaultHiddenUsageItemIDs: [String] = [],
         usesProviderCostHistoryAsPrimaryDashboard: Bool = false,
         primaryCostHistoryResolver: @escaping PrimaryCostHistoryResolver = { _, tokenSnapshot in tokenSnapshot },
         supportsInlineTokenCostDashboard: Bool = false,
         showsQuotaWeekCost: Bool = false,
+        quotaWindowNote: String? = nil,
+        ignoresObservedQuotaResetBoundaries: Bool = false,
         primaryDescriptionPlacement: ProviderPrimaryDescriptionPlacement = .standard,
         showsPrimaryBalanceDescription: Bool = false,
         showsSecondaryBalanceDescription: Bool = false,
         hidesPrimaryResetWithoutDate: Bool = false,
-        hidesPrimaryResetWithoutSecondary: Bool = false,
         clearsPrimaryReset: Bool = false,
         movePrimaryDetailToStatus: @escaping SnapshotPredicate = { _ in false },
         extraRateWindowUsesResetDescriptionAsDetail: @escaping ExtraRateWindowPredicate = { _ in false },
@@ -327,22 +340,25 @@ public struct ProviderMenuCardPresentation: Sendable {
         usesAbacusPace: Bool = false,
         usesSyntheticRollingRegen: Bool = false,
         usesRawPrimaryResetDescription: Bool = false,
-        resetWindowUsesWeeklyPace: Bool = false)
+        resetWindowUsesWeeklyPace: Bool = false,
+        blockingQuota: (windowID: String, message: String)? = nil)
     {
         self.usageNotesResolver = usageNotesResolver
         self.creditsVisibility = creditsVisibility
         self.showsCreditsSection = showsCreditsSection
         self.costVisibilityResolver = costVisibilityResolver
         self.providerCostIsRequiredUsage = providerCostIsRequiredUsage
+        self.defaultHiddenUsageItemIDs = defaultHiddenUsageItemIDs
         self.usesProviderCostHistoryAsPrimaryDashboard = usesProviderCostHistoryAsPrimaryDashboard
         self.primaryCostHistoryResolver = primaryCostHistoryResolver
         self.supportsInlineTokenCostDashboard = supportsInlineTokenCostDashboard
         self.showsQuotaWeekCost = showsQuotaWeekCost
+        self.quotaWindowNote = quotaWindowNote
+        self.ignoresObservedQuotaResetBoundaries = ignoresObservedQuotaResetBoundaries
         self.primaryDescriptionPlacement = primaryDescriptionPlacement
         self.showsPrimaryBalanceDescription = showsPrimaryBalanceDescription
         self.showsSecondaryBalanceDescription = showsSecondaryBalanceDescription
         self.hidesPrimaryResetWithoutDate = hidesPrimaryResetWithoutDate
-        self.hidesPrimaryResetWithoutSecondary = hidesPrimaryResetWithoutSecondary
         self.clearsPrimaryReset = clearsPrimaryReset
         self.movePrimaryDetailToStatus = movePrimaryDetailToStatus
         self.extraRateWindowUsesResetDescriptionAsDetail = extraRateWindowUsesResetDescriptionAsDetail
@@ -351,6 +367,7 @@ public struct ProviderMenuCardPresentation: Sendable {
         self.usesSyntheticRollingRegen = usesSyntheticRollingRegen
         self.usesRawPrimaryResetDescription = usesRawPrimaryResetDescription
         self.resetWindowUsesWeeklyPace = resetWindowUsesWeeklyPace
+        self.blockingQuota = blockingQuota
     }
 
     public func usageNotes(context: ProviderUsageNotesContext) -> ProviderUsageNotesResolution {
@@ -388,20 +405,17 @@ public struct ProviderMenuDescriptorPresentation: Sendable {
     public typealias SnapshotPredicate = @Sendable (_ snapshot: UsageSnapshot) -> Bool
 
     private let primaryDescriptionIsDetail: SnapshotPredicate
-    public let duplicatesPrimaryDetailWhenResetDatePresent: Bool
     public let showsPrimaryWeeklyPace: Bool
     public let secondaryDescriptionMode: ProviderSecondaryDescriptionMode
     public let tertiaryDescriptionOverridesReset: Bool
 
     public init(
         primaryDescriptionIsDetail: @escaping SnapshotPredicate = { _ in false },
-        duplicatesPrimaryDetailWhenResetDatePresent: Bool = false,
         showsPrimaryWeeklyPace: Bool = false,
         secondaryDescriptionMode: ProviderSecondaryDescriptionMode = .standard,
         tertiaryDescriptionOverridesReset: Bool = false)
     {
         self.primaryDescriptionIsDetail = primaryDescriptionIsDetail
-        self.duplicatesPrimaryDetailWhenResetDatePresent = duplicatesPrimaryDetailWhenResetDatePresent
         self.showsPrimaryWeeklyPace = showsPrimaryWeeklyPace
         self.secondaryDescriptionMode = secondaryDescriptionMode
         self.tertiaryDescriptionOverridesReset = tertiaryDescriptionOverridesReset
@@ -433,6 +447,10 @@ public struct ProviderUsagePresentation: Sendable {
     public typealias PlanUtilizationSeriesNormalizer = @Sendable (
         _ series: ProviderPlanUtilizationSeries,
         _ windowMinutes: Int) -> ProviderPlanUtilizationSeries
+    public typealias WidgetRowResolver = @Sendable (
+        _ rows: [WidgetSnapshot.WidgetUsageRowSnapshot],
+        _ snapshot: UsageSnapshot,
+        _ metric: ProviderMenuBarMetric) -> [WidgetSnapshot.WidgetUsageRowSnapshot]
     public typealias WidgetRowLimitResolver = @Sendable (
         _ rows: [WidgetSnapshot.WidgetUsageRowSnapshot]?,
         _ family: ProviderWidgetFamily) -> Int?
@@ -449,6 +467,7 @@ public struct ProviderUsagePresentation: Sendable {
     private let planUtilizationSeriesResolver: PlanUtilizationSeriesResolver
     private let planUtilizationSeriesNormalizer: PlanUtilizationSeriesNormalizer
     private let widgetRowLimitResolver: WidgetRowLimitResolver
+    private let widgetRowResolver: WidgetRowResolver?
     public let iconDecorations: ProviderIconDecorations
     public let treatsExhaustedSecondaryIconWindowAsMissing: Bool
     public let reservesMissingSecondaryIconLane: Bool
@@ -456,6 +475,11 @@ public struct ProviderUsagePresentation: Sendable {
     public let secondarySemanticWindow: ProviderSemanticWindow
     public let menuBarLayoutPrimaryLabel: String?
     public let menuBarLayoutSecondaryLabel: String?
+    public let menuBarBalanceDetailLabels: [String]?
+    /// Menu bar Balance elements read `ProviderCostSnapshot.balance` as the remaining prepaid amount.
+    public let menuBarBalanceUsesPrepaidCost: Bool
+    /// Whether legacy display modes may replace their allowance metric with a balance.
+    public let legacyMenuBarShowsBalance: Bool
     public let requestedMenuBarLaneOrders: [ProviderMenuBarMetric: [ProviderUsageLane]]
     public let automaticSelectionPrioritizesExhaustedWindow: Bool
     public let switcherUsesAutomaticMenuBarWindow: Bool
@@ -485,6 +509,9 @@ public struct ProviderUsagePresentation: Sendable {
         secondarySemanticWindow: ProviderSemanticWindow = .weekly,
         menuBarLayoutPrimaryLabel: String? = nil,
         menuBarLayoutSecondaryLabel: String? = nil,
+        menuBarBalanceDetailLabels: [String]? = nil,
+        menuBarBalanceUsesPrepaidCost: Bool = false,
+        legacyMenuBarShowsBalance: Bool = true,
         requestedMenuBarLaneOrders: [ProviderMenuBarMetric: [ProviderUsageLane]] = [:],
         automaticSelectionPrioritizesExhaustedWindow: Bool = true,
         switcherUsesAutomaticMenuBarWindow: Bool = false,
@@ -493,6 +520,7 @@ public struct ProviderUsagePresentation: Sendable {
         planUtilizationSeriesResolver: @escaping PlanUtilizationSeriesResolver = Self.standardPlanUtilizationSeries,
         planUtilizationSeriesNormalizer: @escaping PlanUtilizationSeriesNormalizer = { series, _ in series },
         widgetRowLimitResolver: @escaping WidgetRowLimitResolver = { _, _ in nil },
+        widgetRowResolver: WidgetRowResolver? = nil,
         secondaryGloballyCapsPrimary: Bool = false,
         primaryBindingQuotaLanes: Set<ProviderUsageLane> = [],
         menuCard: ProviderMenuCardPresentation = ProviderMenuCardPresentation(),
@@ -514,6 +542,9 @@ public struct ProviderUsagePresentation: Sendable {
         self.secondarySemanticWindow = secondarySemanticWindow
         self.menuBarLayoutPrimaryLabel = menuBarLayoutPrimaryLabel
         self.menuBarLayoutSecondaryLabel = menuBarLayoutSecondaryLabel
+        self.menuBarBalanceDetailLabels = menuBarBalanceDetailLabels
+        self.menuBarBalanceUsesPrepaidCost = menuBarBalanceUsesPrepaidCost
+        self.legacyMenuBarShowsBalance = legacyMenuBarShowsBalance
         self.requestedMenuBarLaneOrders = requestedMenuBarLaneOrders
         self.automaticSelectionPrioritizesExhaustedWindow = automaticSelectionPrioritizesExhaustedWindow
         self.switcherUsesAutomaticMenuBarWindow = switcherUsesAutomaticMenuBarWindow
@@ -522,6 +553,7 @@ public struct ProviderUsagePresentation: Sendable {
         self.planUtilizationSeriesResolver = planUtilizationSeriesResolver
         self.planUtilizationSeriesNormalizer = planUtilizationSeriesNormalizer
         self.widgetRowLimitResolver = widgetRowLimitResolver
+        self.widgetRowResolver = widgetRowResolver
         self.secondaryGloballyCapsPrimary = secondaryGloballyCapsPrimary
         self.primaryBindingQuotaLanes = primaryBindingQuotaLanes
         self.menuCard = menuCard
@@ -578,9 +610,8 @@ public struct ProviderUsagePresentation: Sendable {
             return order
         }
         return switch metric {
-        case .primary: [.primary, .secondary]
-        case .secondary: [.secondary, .primary]
-        case .tertiary: [.primary, .secondary]
+        case .primary, .tertiary: [.primary, .secondary, .tertiary]
+        case .secondary: [.secondary, .primary, .tertiary]
         default: []
         }
     }
@@ -603,6 +634,18 @@ public struct ProviderUsagePresentation: Sendable {
         windowMinutes: Int) -> ProviderPlanUtilizationSeries
     {
         self.planUtilizationSeriesNormalizer(series, windowMinutes)
+    }
+
+    public var widgetRowsFollowMenuBarMetric: Bool {
+        self.widgetRowResolver != nil
+    }
+
+    public func widgetRows(
+        _ rows: [WidgetSnapshot.WidgetUsageRowSnapshot],
+        snapshot: UsageSnapshot,
+        metric: ProviderMenuBarMetric) -> [WidgetSnapshot.WidgetUsageRowSnapshot]
+    {
+        self.widgetRowResolver?(rows, snapshot, metric) ?? rows
     }
 
     public func widgetRowLimit(
@@ -635,12 +678,7 @@ public struct ProviderUsagePresentation: Sendable {
     }
 
     public static func standardSemanticWindows(snapshot: UsageSnapshot) -> ProviderSemanticWindows {
-        let candidates = [snapshot.primary, snapshot.secondary, snapshot.tertiary]
-            + (snapshot.extraRateWindows ?? []).filter(\.usageKnown).map(\.window)
-        let usable = candidates.compactMap { window -> RateWindow? in
-            guard let window, !window.isSyntheticPlaceholder else { return nil }
-            return window
-        }
+        let usable = snapshot.measuredRateWindows
         return ProviderSemanticWindows(
             session: usable.first { window in
                 guard let minutes = window.windowMinutes else { return false }

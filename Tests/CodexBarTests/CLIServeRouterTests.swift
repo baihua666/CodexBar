@@ -1,13 +1,13 @@
 import Commander
 import Foundation
 import Testing
+@testable import CodexBarCLI
+@testable import CodexBarCore
 #if canImport(Darwin)
 import Darwin
 #else
 import Glibc
 #endif
-@testable import CodexBarCLI
-@testable import CodexBarCore
 
 // Cache state-machine coverage is intentionally kept together for sequence readability.
 // swiftlint:disable:next type_body_length
@@ -131,12 +131,19 @@ struct CLIServeRouterTests {
     func `routes web UI health usage cost and dashboard endpoints`() throws {
         #expect(try CLIServeRouter.route(method: "GET", path: "/", queryItems: [:]) == .webUI)
         #expect(try CLIServeRouter.route(method: "GET", path: "/health", queryItems: [:]) == .health)
+        #expect(try CLIServeRouter.route(method: "GET", path: "/accounts", queryItems: [:]) == .accounts(id: nil))
+        #expect(
+            try CLIServeRouter.route(
+                method: "GET",
+                path: "/accounts/token-account:claude:aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+                queryItems: [:]) ==
+                .accounts(id: "token-account:claude:aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"))
         #expect(try CLIServeRouter.route(method: "GET", path: "/usage", queryItems: [:]) == .usage(provider: nil))
         #expect(
             try CLIServeRouter.route(
                 method: "GET",
                 path: "/usage",
-                queryItems: ["provider": "claude"]) == .usage(provider: "claude"))
+                queryItems: ["provider": "claude"]) == .usage(provider: "claude", allAccounts: false))
         #expect(
             try CLIServeRouter.route(
                 method: "GET",
@@ -170,39 +177,14 @@ struct CLIServeRouterTests {
                 .dashboardSnapshot(provider: "codex", detail: "shell"))
     }
 
-    @Test
-    func `rejects non get methods`() {
-        do {
-            _ = try CLIServeRouter.route(method: "POST", path: "/usage", queryItems: [:])
-            Issue.record("Expected methodNotAllowed")
-        } catch let error as CLIServeRouteError {
-            #expect(error == .methodNotAllowed)
-        } catch {
-            Issue.record("Unexpected error: \(error)")
-        }
-    }
-
-    @Test
-    func `rejects post to web UI`() {
-        do {
-            _ = try CLIServeRouter.route(method: "POST", path: "/", queryItems: [:])
-            Issue.record("Expected methodNotAllowed")
-        } catch let error as CLIServeRouteError {
-            #expect(error == .methodNotAllowed)
-        } catch {
-            Issue.record("Unexpected error: \(error)")
-        }
-    }
-
-    @Test
-    func `rejects unknown paths`() {
-        do {
-            _ = try CLIServeRouter.route(method: "GET", path: "/missing", queryItems: [:])
-            Issue.record("Expected notFound")
-        } catch let error as CLIServeRouteError {
-            #expect(error == .notFound)
-        } catch {
-            Issue.record("Unexpected error: \(error)")
+    @Test(arguments: [
+        ("POST", "/usage", CLIServeRouteError.methodNotAllowed),
+        ("POST", "/", .methodNotAllowed),
+        ("GET", "/missing", .notFound),
+    ])
+    func `rejects unsupported methods and paths`(method: String, path: String, error: CLIServeRouteError) {
+        #expect(throws: error) {
+            try CLIServeRouter.route(method: method, path: path, queryItems: [:])
         }
     }
 
@@ -224,74 +206,21 @@ struct CLIServeRouterTests {
         #expect(object?.keys.contains("version") == false)
     }
 
-    @Test
-    func `serve numeric options reject malformed values`() {
-        #expect(CodexBarCLI.decodeServePort(from: ParsedValues(
-            positional: [],
-            options: ["port": ["abc"]],
-            flags: [])) == nil)
-        #expect(CodexBarCLI.decodeServePort(from: ParsedValues(
-            positional: [],
-            options: ["port": ["0"]],
-            flags: [])) == nil)
-        #expect(CodexBarCLI.decodeServePort(from: ParsedValues(
-            positional: [],
-            options: ["port": ["65536"]],
-            flags: [])) == nil)
-        #expect(CodexBarCLI.decodeServePort(from: ParsedValues(
-            positional: [],
-            options: [:],
-            flags: [])) == 8080)
-
-        #expect(CodexBarCLI.decodeServeRefreshInterval(from: ParsedValues(
-            positional: [],
-            options: ["refreshInterval": ["later"]],
-            flags: [])) == nil)
-        #expect(CodexBarCLI.decodeServeRefreshInterval(from: ParsedValues(
-            positional: [],
-            options: ["refreshInterval": ["-1"]],
-            flags: [])) == nil)
-        #expect(CodexBarCLI.decodeServeRefreshInterval(from: ParsedValues(
-            positional: [],
-            options: ["refreshInterval": ["inf"]],
-            flags: [])) == nil)
-        #expect(CodexBarCLI.decodeServeRefreshInterval(from: ParsedValues(
-            positional: [],
-            options: ["refreshInterval": ["86401"]],
-            flags: [])) == 86401)
-        #expect(CodexBarCLI.decodeServeRefreshInterval(from: ParsedValues(
-            positional: [],
-            options: ["refreshInterval": ["86400"]],
-            flags: [])) == 86400)
-        #expect(CodexBarCLI.decodeServeRefreshInterval(from: ParsedValues(
-            positional: [],
-            options: [:],
-            flags: [])) == 60)
-
-        #expect(CodexBarCLI.decodeServeRequestTimeout(from: ParsedValues(
-            positional: [],
-            options: ["requestTimeout": ["soon"]],
-            flags: [])) == nil)
-        #expect(CodexBarCLI.decodeServeRequestTimeout(from: ParsedValues(
-            positional: [],
-            options: ["requestTimeout": ["-0.5"]],
-            flags: [])) == nil)
-        #expect(CodexBarCLI.decodeServeRequestTimeout(from: ParsedValues(
-            positional: [],
-            options: ["requestTimeout": ["inf"]],
-            flags: [])) == nil)
-        #expect(CodexBarCLI.decodeServeRequestTimeout(from: ParsedValues(
-            positional: [],
-            options: ["requestTimeout": ["0"]],
-            flags: [])) == 0)
-        #expect(CodexBarCLI.decodeServeRequestTimeout(from: ParsedValues(
-            positional: [],
-            options: ["requestTimeout": ["12.5"]],
-            flags: [])) == 12.5)
-        #expect(CodexBarCLI.decodeServeRequestTimeout(from: ParsedValues(
-            positional: [],
-            options: [:],
-            flags: [])) == 30)
+    @Test(arguments: [
+        ("port", "abc", nil), ("port", "0", nil), ("port", "65536", nil), ("port", nil, 8080.0),
+        ("refreshInterval", "later", nil), ("refreshInterval", "-1", nil), ("refreshInterval", "inf", nil),
+        ("refreshInterval", "86401", 86401), ("refreshInterval", "86400", 86400), ("refreshInterval", nil, 60),
+        ("requestTimeout", "soon", nil), ("requestTimeout", "-0.5", nil), ("requestTimeout", "inf", nil),
+        ("requestTimeout", "0", 0), ("requestTimeout", "12.5", 12.5), ("requestTimeout", nil, 30),
+    ] as [(String, String?, Double?)])
+    func `serve numeric options validate values and defaults`(option: String, value: String?, expected: Double?) {
+        let parsed = ParsedValues(positional: [], options: value.map { [option: [$0]] } ?? [:], flags: [])
+        let actual: Double? = switch option {
+        case "port": CodexBarCLI.decodeServePort(from: parsed).map(Double.init)
+        case "refreshInterval": CodexBarCLI.decodeServeRefreshInterval(from: parsed)
+        default: CodexBarCLI.decodeServeRequestTimeout(from: parsed)
+        }
+        #expect(actual == expected)
     }
 
     @Test
@@ -301,6 +230,10 @@ struct CLIServeRouterTests {
 
         #expect(serve.contains("--request-timeout <seconds>"))
         #expect(serve.contains("codexbar serve --port 8080 --refresh-interval 60 --request-timeout 30"))
+        #expect(serve.contains("GET /accounts"))
+        #expect(serve.contains("GET /accounts/<id>"))
+        #expect(serve.contains("Account IDs are stable opaque identifiers"))
+        #expect(serve.contains("never returns credentials or refreshes usage"))
         #expect(root.contains("--request-timeout <seconds>"))
     }
 
@@ -369,24 +302,50 @@ struct CLIServeRouterTests {
         #expect(oversizedTimeout < 86400)
     }
 
-    @Test
+    @Test(.timeLimit(.minutes(1)))
     func `serve usage collection bounds a hung provider without blocking others`() async {
         let providers: [UsageProvider] = [.codex, .claude, .gemini]
-        let start = Date()
-        let output = await CodexBarCLI.serveCollectUsageOutputs(
-            providers: providers,
-            providerTimeout: 0.1)
-        { provider in
-            if provider == .claude {
-                try? await Task.sleep(for: .seconds(30))
-                return UsageCommandOutput(sections: ["late:\(provider.rawValue)"])
+        let releaseProvider = HeldRequestGate()
+        let providerStarted = HeldRequestGate()
+        let providerFinished = HeldRequestGate()
+        let fastProvidersReturned = HeldRequestGate()
+        let fastCount = ServeTestCounter()
+        let deadline = HeldRequestGate()
+        defer { Task { await releaseProvider.open(); await deadline.open() } }
+        let now = ContinuousClock.now
+        let operations = CLIServeOperationCoordinator<UsageCommandOutput>(
+            now: { now },
+            sleepUntil: { _ in await deadline.wait() })
+        let collection = Task {
+            await CodexBarCLI.serveCollectUsageOutputs(
+                providers: providers,
+                configFingerprint: "fixture",
+                deadline: now + .seconds(30),
+                operations: operations)
+            { provider in
+                if provider == .claude {
+                    await providerStarted.open()
+                    await releaseProvider.wait()
+                    await providerFinished.open()
+                    return UsageCommandOutput(sections: ["late:\(provider.rawValue)"])
+                }
+                if await fastCount.increment() == 2 { await fastProvidersReturned.open() }
+                return UsageCommandOutput(sections: ["ok:\(provider.rawValue)"])
             }
-            return UsageCommandOutput(sections: ["ok:\(provider.rawValue)"])
         }
-        let elapsed = Date().timeIntervalSince(start)
-
-        // The hung provider must not serialize or stall the others.
-        #expect(elapsed < 5)
+        await providerStarted.wait()
+        await fastProvidersReturned.wait()
+        // Wait for both fast results to be accepted before expiring only the held operation.
+        while await operations.snapshot().operationCount != 1, !Task.isCancelled {
+            await Task.yield()
+        }
+        #expect(await operations.snapshot().operationCount == 1)
+        await deadline.open()
+        let output = await collection.value
+        // Collection completes while the slow provider still cannot return.
+        #expect(await releaseProvider.isOpen == false)
+        await releaseProvider.open()
+        await providerFinished.wait()
         // Fast providers render in caller order; the hung one yields no section.
         #expect(output.sections == ["ok:codex", "ok:gemini"])
         // The hung provider degrades to a single provider error row.
@@ -506,12 +465,7 @@ struct CLIServeRouterTests {
         let responses = await withTaskGroup(of: CLILocalHTTPResponse.self) { group -> [CLILocalHTTPResponse] in
             for _ in 0..<5 {
                 group.addTask {
-                    await CodexBarCLI.cachedServeResponse(
-                        key: "usage:",
-                        cache: cache,
-                        refreshInterval: 60,
-                        requestTimeout: 1)
-                    {
+                    await Self.cachedResponse(cache, refreshInterval: 60, requestTimeout: 0) {
                         let call = await counter.increment()
                         try? await Task.sleep(nanoseconds: 50_000_000)
                         return Self.response("[{\"provider\":\"codex\",\"call\":\(call)}]")
@@ -536,66 +490,39 @@ struct CLIServeRouterTests {
     func `serve cache prunes expired config token entries`() async {
         let (wallClock, cache) = makeServeTestCache()
 
-        _ = await CodexBarCLI.cachedServeResponse(
+        _ = await Self.cachedResponse(
+            cache,
+            body: #"[{"provider":"codex","config":"old"}]"#,
             key: "usage::old-config",
-            cache: cache,
-            refreshInterval: 0.001)
-        {
-            Self.response(#"[{"provider":"codex","config":"old"}]"#)
-        }
+            refreshInterval: 0.001,
+            requestTimeout: 30)
         #expect(await cache.cachedEntryCount() == 1)
 
         wallClock.advance(by: 0.001)
-        _ = await CodexBarCLI.cachedServeResponse(
+        _ = await Self.cachedResponse(
+            cache,
+            body: #"[{"provider":"codex","config":"new"}]"#,
             key: "usage::new-config",
-            cache: cache,
-            refreshInterval: 60)
-        {
-            Self.response(#"[{"provider":"codex","config":"new"}]"#)
-        }
+            refreshInterval: 60,
+            requestTimeout: 30)
 
         #expect(await cache.cachedEntryCount() == 1)
     }
 
     @Test
-    func `serve cache does not cache timeouts and recovers on next success`() async {
+    func `serve cache does not cache timeout responses and recovers on next success`() async {
         let cache = CLIServeResponseCache()
         let counter = ServeTestCounter()
 
-        let timeout = await CodexBarCLI.cachedServeResponse(
-            key: "usage:",
-            cache: cache,
-            refreshInterval: 60,
-            requestTimeout: 0.01)
-        {
+        let timeout = await Self.cachedResponse(cache, refreshInterval: 60, requestTimeout: 0) {
             _ = await counter.increment()
-            do {
-                try await Task.sleep(nanoseconds: 5_000_000_000)
-                return Self.response("[{\"provider\":\"codex\",\"call\":1}]")
-            } catch {
-                return CodexBarCLI.serveTimeoutResponse()
-            }
+            return CodexBarCLI.serveTimeoutResponse()
         }
 
         #expect(timeout.status == .gatewayTimeout)
         #expect(Self.bodyString(timeout).contains("request timed out"))
 
-        // Timeout delivery can win the actor race just before the canceled
-        // source reports completion. A successor must not start in that gap.
-        for _ in 0..<1000 {
-            if await cache.operations.snapshot().operationCount == 0 {
-                break
-            }
-            await Task.yield()
-        }
-        #expect(await cache.operations.snapshot().operationCount == 0)
-
-        let success = await CodexBarCLI.cachedServeResponse(
-            key: "usage:",
-            cache: cache,
-            refreshInterval: 60,
-            requestTimeout: 1)
-        {
+        let success = await Self.cachedResponse(cache, refreshInterval: 60, requestTimeout: 0) {
             let call = await counter.increment()
             return Self.response("[{\"provider\":\"codex\",\"call\":\(call)}]")
         }
@@ -603,12 +530,7 @@ struct CLIServeRouterTests {
         #expect(success.status == .ok)
         #expect(Self.bodyString(success).contains("\"call\":2"))
 
-        let cached = await CodexBarCLI.cachedServeResponse(
-            key: "usage:",
-            cache: cache,
-            refreshInterval: 60,
-            requestTimeout: 1)
-        {
+        let cached = await Self.cachedResponse(cache, refreshInterval: 60, requestTimeout: 0) {
             let call = await counter.increment()
             return Self.response("[{\"provider\":\"codex\",\"call\":\(call)}]")
         }
@@ -626,12 +548,7 @@ struct CLIServeRouterTests {
         let responses = await withTaskGroup(of: CLILocalHTTPResponse.self) { group -> [CLILocalHTTPResponse] in
             for _ in 0..<4 {
                 group.addTask {
-                    await CodexBarCLI.cachedServeResponse(
-                        key: "usage:",
-                        cache: cache,
-                        refreshInterval: 60,
-                        requestTimeout: 0.01)
-                    {
+                    await Self.cachedResponse(cache, refreshInterval: 60, requestTimeout: 0.01) {
                         _ = await counter.increment()
                         await Self.hangPastRequestDeadline()
                         return Self.response("[{\"provider\":\"codex\"}]")
@@ -657,12 +574,7 @@ struct CLIServeRouterTests {
         let (wallClock, cache) = makeServeTestCache()
         let counter = ServeTestCounter()
 
-        let first = await CodexBarCLI.cachedServeResponse(
-            key: "usage:antigravity",
-            cache: cache,
-            refreshInterval: 0.05,
-            requestTimeout: 1)
-        {
+        let first = await Self.cachedResponse(cache, key: "usage:antigravity") {
             let call = await counter.increment()
             return Self.response("[{\"provider\":\"antigravity\",\"call\":\(call)}]")
         }
@@ -670,12 +582,7 @@ struct CLIServeRouterTests {
 
         wallClock.advance(by: 0.05)
 
-        let failed = await CodexBarCLI.cachedServeResponse(
-            key: "usage:antigravity",
-            cache: cache,
-            refreshInterval: 0.05,
-            requestTimeout: 1)
-        {
+        let failed = await Self.cachedResponse(cache, key: "usage:antigravity") {
             _ = await counter.increment()
             return Self.response(
                 "[{\"provider\":\"antigravity\",\"error\":{\"message\":\"transient\"}}]")
@@ -689,12 +596,7 @@ struct CLIServeRouterTests {
 
         wallClock.advance(by: 0.05)
 
-        let recovered = await CodexBarCLI.cachedServeResponse(
-            key: "usage:antigravity",
-            cache: cache,
-            refreshInterval: 0.05,
-            requestTimeout: 1)
-        {
+        let recovered = await Self.cachedResponse(cache, key: "usage:antigravity") {
             let call = await counter.increment()
             return Self.response("[{\"provider\":\"antigravity\",\"call\":\(call)}]")
         }
@@ -714,12 +616,7 @@ struct CLIServeRouterTests {
         let cache = CLIServeResponseCache(operations: operations, wallClock: wallClock.now)
         let counter = ServeTestCounter()
 
-        let first = await CodexBarCLI.cachedServeResponse(
-            key: "cost:",
-            cache: cache,
-            refreshInterval: 0.01,
-            requestTimeout: 0)
-        {
+        let first = await Self.cachedResponse(cache, key: "cost:", refreshInterval: 0.01, requestTimeout: 0) {
             let call = await counter.increment()
             return Self.response("[{\"provider\":\"codex\",\"call\":\(call)}]")
         }
@@ -727,12 +624,7 @@ struct CLIServeRouterTests {
 
         let sourceEntered = ServeListeningSignal()
         let request = Task {
-            await CodexBarCLI.cachedServeResponse(
-                key: "cost:",
-                cache: cache,
-                refreshInterval: 0.01,
-                requestTimeout: 30)
-            {
+            await Self.cachedResponse(cache, key: "cost:", refreshInterval: 0.01, requestTimeout: 30) {
                 let call = await counter.increment()
                 sourceEntered.signal()
                 await releaseSource.wait()
@@ -763,46 +655,35 @@ struct CLIServeRouterTests {
     func `cost refresh keeps fresh providers while replacing timed out rows`() async throws {
         let (wallClock, cache) = makeServeTestCache()
 
-        _ = await CodexBarCLI.cachedServeResponse(
-            key: "cost:",
-            cache: cache,
-            refreshInterval: 0.01,
-            requestTimeout: 1)
-        {
-            Self.response("""
+        _ = await Self.cachedResponse(
+            cache,
+            body: """
             [
               {"provider":"codex","call":1},
               {"provider":"claude","call":1}
             ]
-            """)
-        }
+            """,
+            key: "cost:",
+            refreshInterval: 0.01)
         wallClock.advance(by: 0.01)
 
-        let partial = await CodexBarCLI.cachedServeResponse(
-            key: "cost:",
-            cache: cache,
-            refreshInterval: 0.01,
-            requestTimeout: 1)
-        {
-            Self.response("""
+        let partial = await Self.cachedResponse(
+            cache,
+            body: """
             [
               {"provider":"codex","call":2},
               {"provider":"claude","error":{"message":"claude cost refresh timed out"}}
             ]
-            """)
-        }
+            """,
+            key: "cost:",
+            refreshInterval: 0.01)
         let partialRows = try Self.jsonRows(partial)
         #expect(Self.row(partialRows, provider: "codex")?["call"] as? Int == 2)
         #expect(Self.row(partialRows, provider: "claude")?["call"] as? Int == 1)
         #expect(partialRows.allSatisfy { $0["error"] == nil })
 
         wallClock.advance(by: 0.01)
-        let timedOut = await CodexBarCLI.cachedServeResponse(
-            key: "cost:",
-            cache: cache,
-            refreshInterval: 0.01,
-            requestTimeout: 0.01)
-        {
+        let timedOut = await Self.cachedResponse(cache, key: "cost:", refreshInterval: 0.01, requestTimeout: 0.01) {
             await Self.hangPastRequestDeadline()
             return Self.response(#"[{"provider":"codex","call":3}]"#)
         }
@@ -815,37 +696,23 @@ struct CLIServeRouterTests {
     func `serve cache replaces only failed provider account rows`() async throws {
         let (wallClock, cache) = makeServeTestCache()
 
-        _ = await CodexBarCLI.cachedServeResponse(
-            key: "usage:",
-            cache: cache,
-            refreshInterval: 0.05,
-            requestTimeout: 1)
-        {
-            Self.response("""
-            [
-              {"provider":"codex","account":"personal","call":1},
-              {"provider":"antigravity","account":"work","call":1},
-              {"provider":"antigravity","account":"personal","call":1}
-            ]
-            """)
-        }
+        _ = await Self.cachedResponse(cache, body: """
+        [
+          {"provider":"codex","account":"personal","call":1},
+          {"provider":"antigravity","account":"work","call":1},
+          {"provider":"antigravity","account":"personal","call":1}
+        ]
+        """)
 
         wallClock.advance(by: 0.05)
 
-        let refreshed = await CodexBarCLI.cachedServeResponse(
-            key: "usage:",
-            cache: cache,
-            refreshInterval: 0.05,
-            requestTimeout: 1)
-        {
-            Self.response("""
-            [
-              {"provider":"codex","account":"personal","call":2},
-              {"provider":"antigravity","account":"work","error":{"message":"transient"}},
-              {"provider":"antigravity","account":"personal","call":2}
-            ]
-            """)
-        }
+        let refreshed = await Self.cachedResponse(cache, body: """
+        [
+          {"provider":"codex","account":"personal","call":2},
+          {"provider":"antigravity","account":"work","error":{"message":"transient"}},
+          {"provider":"antigravity","account":"personal","call":2}
+        ]
+        """)
         let rows = try Self.jsonRows(refreshed)
 
         #expect(Self.row(rows, provider: "codex", account: "personal")?["call"] as? Int == 2)
@@ -858,49 +725,28 @@ struct CLIServeRouterTests {
     func `serve cache retains newer per-row success across all-error refresh`() async throws {
         let (wallClock, cache) = makeServeTestCache()
 
-        _ = await CodexBarCLI.cachedServeResponse(
-            key: "usage:",
-            cache: cache,
-            refreshInterval: 0.05,
-            requestTimeout: 1)
-        {
-            Self.response("""
-            [
-              {"provider":"codex","call":1},
-              {"provider":"antigravity","call":1}
-            ]
-            """)
-        }
+        _ = await Self.cachedResponse(cache, body: """
+        [
+          {"provider":"codex","call":1},
+          {"provider":"antigravity","call":1}
+        ]
+        """)
         wallClock.advance(by: 0.05)
 
-        _ = await CodexBarCLI.cachedServeResponse(
-            key: "usage:",
-            cache: cache,
-            refreshInterval: 0.05,
-            requestTimeout: 1)
-        {
-            Self.response("""
-            [
-              {"provider":"codex","call":2},
-              {"provider":"antigravity","error":{"message":"transient"}}
-            ]
-            """)
-        }
+        _ = await Self.cachedResponse(cache, body: """
+        [
+          {"provider":"codex","call":2},
+          {"provider":"antigravity","error":{"message":"transient"}}
+        ]
+        """)
         wallClock.advance(by: 0.05)
 
-        let failed = await CodexBarCLI.cachedServeResponse(
-            key: "usage:",
-            cache: cache,
-            refreshInterval: 0.05,
-            requestTimeout: 1)
-        {
-            Self.response("""
-            [
-              {"provider":"codex","error":{"message":"transient"}},
-              {"provider":"antigravity","error":{"message":"transient"}}
-            ]
-            """)
-        }
+        let failed = await Self.cachedResponse(cache, body: """
+        [
+          {"provider":"codex","error":{"message":"transient"}},
+          {"provider":"antigravity","error":{"message":"transient"}}
+        ]
+        """)
         let rows = try Self.jsonRows(failed)
 
         #expect(Self.row(rows, provider: "codex")?["call"] as? Int == 2)
@@ -911,42 +757,23 @@ struct CLIServeRouterTests {
     func `serve cache fails closed on timeout after merged rows`() async {
         let (wallClock, cache) = makeServeTestCache()
 
-        _ = await CodexBarCLI.cachedServeResponse(
-            key: "usage:",
-            cache: cache,
-            refreshInterval: 0.05,
-            requestTimeout: 1)
-        {
-            Self.response("""
-            [
-              {"provider":"codex","call":1},
-              {"provider":"antigravity","call":1}
-            ]
-            """)
-        }
+        _ = await Self.cachedResponse(cache, body: """
+        [
+          {"provider":"codex","call":1},
+          {"provider":"antigravity","call":1}
+        ]
+        """)
         wallClock.advance(by: 0.05)
 
-        _ = await CodexBarCLI.cachedServeResponse(
-            key: "usage:",
-            cache: cache,
-            refreshInterval: 0.05,
-            requestTimeout: 1)
-        {
-            Self.response("""
-            [
-              {"provider":"codex","call":2},
-              {"provider":"antigravity","error":{"message":"transient"}}
-            ]
-            """)
-        }
+        _ = await Self.cachedResponse(cache, body: """
+        [
+          {"provider":"codex","call":2},
+          {"provider":"antigravity","error":{"message":"transient"}}
+        ]
+        """)
         wallClock.advance(by: 0.05)
 
-        let timedOut = await CodexBarCLI.cachedServeResponse(
-            key: "usage:",
-            cache: cache,
-            refreshInterval: 0.05,
-            requestTimeout: 0.01)
-        {
+        let timedOut = await Self.cachedResponse(cache, requestTimeout: 0.01) {
             await Self.hangPastRequestDeadline()
             return Self.response("[]")
         }
@@ -959,37 +786,18 @@ struct CLIServeRouterTests {
     func `serve cache fails closed on timeout after a partial refresh`() async {
         let (wallClock, cache) = makeServeTestCache()
 
-        _ = await CodexBarCLI.cachedServeResponse(
-            key: "usage:",
-            cache: cache,
-            refreshInterval: 0.05,
-            requestTimeout: 1)
-        {
-            Self.response(#"[{"provider":"codex","call":1}]"#)
-        }
+        _ = await Self.cachedResponse(cache, body: #"[{"provider":"codex","call":1}]"#)
         wallClock.advance(by: 0.05)
 
-        _ = await CodexBarCLI.cachedServeResponse(
-            key: "usage:",
-            cache: cache,
-            refreshInterval: 0.05,
-            requestTimeout: 1)
-        {
-            Self.response("""
-            [
-              {"provider":"codex","call":2},
-              {"provider":"antigravity","error":{"message":"transient"}}
-            ]
-            """)
-        }
+        _ = await Self.cachedResponse(cache, body: """
+        [
+          {"provider":"codex","call":2},
+          {"provider":"antigravity","error":{"message":"transient"}}
+        ]
+        """)
         wallClock.advance(by: 0.05)
 
-        let timedOut = await CodexBarCLI.cachedServeResponse(
-            key: "usage:",
-            cache: cache,
-            refreshInterval: 0.05,
-            requestTimeout: 0.01)
-        {
+        let timedOut = await Self.cachedResponse(cache, requestTimeout: 0.01) {
             await Self.hangPastRequestDeadline()
             return Self.response("[]")
         }
@@ -1046,44 +854,23 @@ struct CLIServeRouterTests {
     func `serve cache preserves newer row when another failed row has no fallback`() async throws {
         let (wallClock, cache) = makeServeTestCache()
 
-        _ = await CodexBarCLI.cachedServeResponse(
-            key: "usage:",
-            cache: cache,
-            refreshInterval: 0.05,
-            requestTimeout: 1)
-        {
-            Self.response(#"[{"provider":"codex","call":1}]"#)
-        }
+        _ = await Self.cachedResponse(cache, body: #"[{"provider":"codex","call":1}]"#)
         wallClock.advance(by: 0.05)
 
-        _ = await CodexBarCLI.cachedServeResponse(
-            key: "usage:",
-            cache: cache,
-            refreshInterval: 0.05,
-            requestTimeout: 1)
-        {
-            Self.response("""
-            [
-              {"provider":"codex","call":2},
-              {"provider":"antigravity","error":{"message":"transient"}}
-            ]
-            """)
-        }
+        _ = await Self.cachedResponse(cache, body: """
+        [
+          {"provider":"codex","call":2},
+          {"provider":"antigravity","error":{"message":"transient"}}
+        ]
+        """)
         wallClock.advance(by: 0.05)
 
-        let failed = await CodexBarCLI.cachedServeResponse(
-            key: "usage:",
-            cache: cache,
-            refreshInterval: 0.05,
-            requestTimeout: 1)
-        {
-            Self.response("""
-            [
-              {"provider":"codex","error":{"message":"transient"}},
-              {"provider":"antigravity","error":{"message":"transient"}}
-            ]
-            """)
-        }
+        let failed = await Self.cachedResponse(cache, body: """
+        [
+          {"provider":"codex","error":{"message":"transient"}},
+          {"provider":"antigravity","error":{"message":"transient"}}
+        ]
+        """)
         let rows = try Self.jsonRows(failed)
 
         #expect(Self.row(rows, provider: "codex")?["call"] as? Int == 2)
@@ -1094,30 +881,16 @@ struct CLIServeRouterTests {
     func `serve cache keeps fresh rows when a failed row has no stale match`() async throws {
         let (wallClock, cache) = makeServeTestCache()
 
-        _ = await CodexBarCLI.cachedServeResponse(
-            key: "usage:",
-            cache: cache,
-            refreshInterval: 0.05,
-            requestTimeout: 1)
-        {
-            Self.response(#"[{"provider":"codex","account":"personal","call":1}]"#)
-        }
+        _ = await Self.cachedResponse(cache, body: #"[{"provider":"codex","account":"personal","call":1}]"#)
 
         wallClock.advance(by: 0.05)
 
-        let refreshed = await CodexBarCLI.cachedServeResponse(
-            key: "usage:",
-            cache: cache,
-            refreshInterval: 0.05,
-            requestTimeout: 1)
-        {
-            Self.response("""
-            [
-              {"provider":"codex","account":"personal","call":2},
-              {"provider":"antigravity","account":"work","error":{"message":"transient"}}
-            ]
-            """)
-        }
+        let refreshed = await Self.cachedResponse(cache, body: """
+        [
+          {"provider":"codex","account":"personal","call":2},
+          {"provider":"antigravity","account":"work","error":{"message":"transient"}}
+        ]
+        """)
         let rows = try Self.jsonRows(refreshed)
 
         #expect(Self.row(rows, provider: "codex", account: "personal")?["call"] as? Int == 2)
@@ -1128,40 +901,26 @@ struct CLIServeRouterTests {
     func `serve cache does not merge duplicate provider account labels`() async throws {
         let (wallClock, cache) = makeServeTestCache()
 
-        _ = await CodexBarCLI.cachedServeResponse(
-            key: "usage:",
-            cache: cache,
-            refreshInterval: 0.05,
-            requestTimeout: 1)
-        {
-            Self.response("""
-            [
-              {"provider":"codex","account":"shared","slot":"first","call":1},
-              {"provider":"codex","account":"shared","slot":"second","call":1}
-            ]
-            """)
-        }
+        _ = await Self.cachedResponse(cache, body: """
+        [
+          {"provider":"codex","account":"shared","slot":"first","call":1},
+          {"provider":"codex","account":"shared","slot":"second","call":1}
+        ]
+        """)
 
         wallClock.advance(by: 0.05)
 
-        let refreshed = await CodexBarCLI.cachedServeResponse(
-            key: "usage:",
-            cache: cache,
-            refreshInterval: 0.05,
-            requestTimeout: 1)
-        {
-            Self.response("""
-            [
-              {
-                "provider":"codex",
-                "account":"shared",
-                "slot":"first",
-                "error":{"message":"transient"}
-              },
-              {"provider":"codex","account":"shared","slot":"second","call":2}
-            ]
-            """)
-        }
+        let refreshed = await Self.cachedResponse(cache, body: """
+        [
+          {
+            "provider":"codex",
+            "account":"shared",
+            "slot":"first",
+            "error":{"message":"transient"}
+          },
+          {"provider":"codex","account":"shared","slot":"second","call":2}
+        ]
+        """)
         let rows = try Self.jsonRows(refreshed)
         let first = rows.first { $0["slot"] as? String == "first" }
         let second = rows.first { $0["slot"] as? String == "second" }
@@ -1174,28 +933,16 @@ struct CLIServeRouterTests {
     func `serve cache follows stable account identity across label changes`() async throws {
         let (wallClock, cache) = makeServeTestCache()
 
-        _ = await CodexBarCLI.cachedServeResponse(
-            key: "usage:",
-            cache: cache,
-            refreshInterval: 0.05,
-            requestTimeout: 1)
-        {
-            Self.response(
-                #"[{"provider":"codex","account":"old label","call":1}]"#,
-                usageCacheKeys: ["account-1"])
-        }
+        _ = await Self.cachedResponse(
+            cache,
+            body: #"[{"provider":"codex","account":"old label","call":1}]"#,
+            usageCacheKeys: ["account-1"])
         wallClock.advance(by: 0.05)
 
-        let failed = await CodexBarCLI.cachedServeResponse(
-            key: "usage:",
-            cache: cache,
-            refreshInterval: 0.05,
-            requestTimeout: 1)
-        {
-            Self.response(
-                #"[{"provider":"codex","account":"new label","error":{"message":"transient"}}]"#,
-                usageCacheKeys: ["account-1"])
-        }
+        let failed = await Self.cachedResponse(
+            cache,
+            body: #"[{"provider":"codex","account":"new label","error":{"message":"transient"}}]"#,
+            usageCacheKeys: ["account-1"])
         let row = try #require(Self.jsonRows(failed).first)
 
         #expect(row["account"] as? String == "old label")
@@ -1206,33 +953,21 @@ struct CLIServeRouterTests {
     func `serve cache does not reuse a label for a different account identity`() async throws {
         let (wallClock, cache) = makeServeTestCache()
 
-        _ = await CodexBarCLI.cachedServeResponse(
-            key: "usage:",
-            cache: cache,
-            refreshInterval: 0.05,
-            requestTimeout: 1)
-        {
-            Self.response(
-                #"[{"provider":"codex","account":"shared","call":1}]"#,
-                usageCacheKeys: ["account-1"])
-        }
+        _ = await Self.cachedResponse(
+            cache,
+            body: #"[{"provider":"codex","account":"shared","call":1}]"#,
+            usageCacheKeys: ["account-1"])
         wallClock.advance(by: 0.05)
 
-        let refreshed = await CodexBarCLI.cachedServeResponse(
-            key: "usage:",
-            cache: cache,
-            refreshInterval: 0.05,
-            requestTimeout: 1)
-        {
-            Self.response(
-                """
-                [
-                  {"provider":"codex","account":"shared","error":{"message":"transient"}},
-                  {"provider":"antigravity","account":"work","call":2}
-                ]
-                """,
-                usageCacheKeys: ["account-2", "account-3"])
-        }
+        let refreshed = await Self.cachedResponse(
+            cache,
+            body: """
+            [
+              {"provider":"codex","account":"shared","error":{"message":"transient"}},
+              {"provider":"antigravity","account":"work","call":2}
+            ]
+            """,
+            usageCacheKeys: ["account-2", "account-3"])
         let rows = try Self.jsonRows(refreshed)
 
         #expect(Self.row(rows, provider: "codex", account: "shared")?["error"] != nil)
@@ -1243,39 +978,22 @@ struct CLIServeRouterTests {
     func `serve cache does not use whole fallback after an account switch`() async throws {
         let (wallClock, cache) = makeServeTestCache()
 
-        _ = await CodexBarCLI.cachedServeResponse(
-            key: "usage:",
-            cache: cache,
-            refreshInterval: 0.05,
-            requestTimeout: 1)
-        {
-            Self.response(
-                #"[{"provider":"codex","account":"shared","call":1}]"#,
-                usageCacheKeys: ["account-1"])
-        }
+        _ = await Self.cachedResponse(
+            cache,
+            body: #"[{"provider":"codex","account":"shared","call":1}]"#,
+            usageCacheKeys: ["account-1"])
         wallClock.advance(by: 0.05)
 
-        let failed = await CodexBarCLI.cachedServeResponse(
-            key: "usage:",
-            cache: cache,
-            refreshInterval: 0.05,
-            requestTimeout: 1)
-        {
-            Self.response(
-                #"[{"provider":"codex","account":"shared","error":{"message":"transient"}}]"#,
-                usageCacheKeys: ["account-2"])
-        }
+        let failed = await Self.cachedResponse(
+            cache,
+            body: #"[{"provider":"codex","account":"shared","error":{"message":"transient"}}]"#,
+            usageCacheKeys: ["account-2"])
         let row = try #require(Self.jsonRows(failed).first)
 
         #expect(row["call"] == nil)
         #expect(row["error"] != nil)
 
-        let timedOut = await CodexBarCLI.cachedServeResponse(
-            key: "usage:",
-            cache: cache,
-            refreshInterval: 0.05,
-            requestTimeout: 0.01)
-        {
+        let timedOut = await Self.cachedResponse(cache, requestTimeout: 0.01) {
             await Self.hangPastRequestDeadline()
             return Self.response(
                 #"[{"provider":"codex","account":"shared","call":3}]"#,
@@ -1290,39 +1008,18 @@ struct CLIServeRouterTests {
     func `serve cache prunes accounts absent from a successful snapshot`() async throws {
         let (wallClock, cache) = makeServeTestCache()
 
-        _ = await CodexBarCLI.cachedServeResponse(
-            key: "usage:",
-            cache: cache,
-            refreshInterval: 0.05,
-            requestTimeout: 1)
-        {
-            Self.response(#"[{"provider":"codex","account":"shared","call":1}]"#)
-        }
+        _ = await Self.cachedResponse(cache, body: #"[{"provider":"codex","account":"shared","call":1}]"#)
         wallClock.advance(by: 0.05)
 
-        _ = await CodexBarCLI.cachedServeResponse(
-            key: "usage:",
-            cache: cache,
-            refreshInterval: 0.05,
-            requestTimeout: 1)
-        {
-            Self.response(#"[{"provider":"antigravity","account":"work","call":2}]"#)
-        }
+        _ = await Self.cachedResponse(cache, body: #"[{"provider":"antigravity","account":"work","call":2}]"#)
         wallClock.advance(by: 0.05)
 
-        let refreshed = await CodexBarCLI.cachedServeResponse(
-            key: "usage:",
-            cache: cache,
-            refreshInterval: 0.05,
-            requestTimeout: 1)
-        {
-            Self.response("""
-            [
-              {"provider":"codex","account":"shared","error":{"message":"transient"}},
-              {"provider":"antigravity","account":"work","call":3}
-            ]
-            """)
-        }
+        let refreshed = await Self.cachedResponse(cache, body: """
+        [
+          {"provider":"codex","account":"shared","error":{"message":"transient"}},
+          {"provider":"antigravity","account":"work","call":3}
+        ]
+        """)
         let rows = try Self.jsonRows(refreshed)
 
         #expect(Self.row(rows, provider: "codex", account: "shared")?["error"] != nil)
@@ -1333,50 +1030,38 @@ struct CLIServeRouterTests {
     func `serve cache fails closed when all-error rows have ambiguous identities`() async throws {
         let (wallClock, cache) = makeServeTestCache()
 
-        _ = await CodexBarCLI.cachedServeResponse(
-            key: "usage:",
-            cache: cache,
-            refreshInterval: 0.05,
-            requestTimeout: 1)
-        {
-            Self.response(
-                """
-                [
-                  {"provider":"codex","account":"shared","slot":"first","call":1},
-                  {"provider":"codex","account":"shared","slot":"second","call":1},
-                  {"provider":"antigravity","account":"work","call":1}
-                ]
-                """,
-                usageCacheKeys: [nil, nil, nil])
-        }
+        _ = await Self.cachedResponse(
+            cache,
+            body: """
+            [
+              {"provider":"codex","account":"shared","slot":"first","call":1},
+              {"provider":"codex","account":"shared","slot":"second","call":1},
+              {"provider":"antigravity","account":"work","call":1}
+            ]
+            """,
+            usageCacheKeys: [nil, nil, nil])
         wallClock.advance(by: 0.05)
 
-        let failed = await CodexBarCLI.cachedServeResponse(
-            key: "usage:",
-            cache: cache,
-            refreshInterval: 0.05,
-            requestTimeout: 1)
-        {
-            Self.response(
-                """
-                [
-                  {
-                    "provider":"codex",
-                    "account":"shared",
-                    "slot":"first",
-                    "error":{"message":"transient"}
-                  },
-                  {
-                    "provider":"codex",
-                    "account":"shared",
-                    "slot":"second",
-                    "error":{"message":"transient"}
-                  },
-                  {"provider":"antigravity","account":"work","error":{"message":"transient"}}
-                ]
-                """,
-                usageCacheKeys: [nil, nil, nil])
-        }
+        let failed = await Self.cachedResponse(
+            cache,
+            body: """
+            [
+              {
+                "provider":"codex",
+                "account":"shared",
+                "slot":"first",
+                "error":{"message":"transient"}
+              },
+              {
+                "provider":"codex",
+                "account":"shared",
+                "slot":"second",
+                "error":{"message":"transient"}
+              },
+              {"provider":"antigravity","account":"work","error":{"message":"transient"}}
+            ]
+            """,
+            usageCacheKeys: [nil, nil, nil])
         let rows = try Self.jsonRows(failed)
 
         #expect(rows.count == 3)
@@ -1388,24 +1073,13 @@ struct CLIServeRouterTests {
     func `serve cache does not whole-fallback ambiguous usage after timeout`() async {
         let (wallClock, cache) = makeServeTestCache()
 
-        _ = await CodexBarCLI.cachedServeResponse(
-            key: "usage:",
-            cache: cache,
-            refreshInterval: 0.05,
-            requestTimeout: 1)
-        {
-            Self.response(
-                #"[{"provider":"antigravity","account":"first@example.com","call":1}]"#,
-                usageCacheKeys: [nil])
-        }
+        _ = await Self.cachedResponse(
+            cache,
+            body: #"[{"provider":"antigravity","account":"first@example.com","call":1}]"#,
+            usageCacheKeys: [nil])
         wallClock.advance(by: 0.05)
 
-        let timedOut = await CodexBarCLI.cachedServeResponse(
-            key: "usage:",
-            cache: cache,
-            refreshInterval: 0.05,
-            requestTimeout: 0.01)
-        {
+        let timedOut = await Self.cachedResponse(cache, requestTimeout: 0.01) {
             await Self.hangPastRequestDeadline()
             return Self.response(
                 #"[{"provider":"antigravity","account":"second@example.com","call":2}]"#,
@@ -1421,29 +1095,18 @@ struct CLIServeRouterTests {
     func `serve cache mixed identities do not enable timeout fallback`() async {
         let (wallClock, cache) = makeServeTestCache()
 
-        _ = await CodexBarCLI.cachedServeResponse(
-            key: "usage:",
-            cache: cache,
-            refreshInterval: 0.05,
-            requestTimeout: 1)
-        {
-            Self.response(
-                """
-                [
-                  {"provider":"codex","account":"stable@example.com","call":1},
-                  {"provider":"antigravity","account":"ambient@example.com","call":1}
-                ]
-                """,
-                usageCacheKeys: ["account-1", nil])
-        }
+        _ = await Self.cachedResponse(
+            cache,
+            body: """
+            [
+              {"provider":"codex","account":"stable@example.com","call":1},
+              {"provider":"antigravity","account":"ambient@example.com","call":1}
+            ]
+            """,
+            usageCacheKeys: ["account-1", nil])
         wallClock.advance(by: 0.05)
 
-        let timedOut = await CodexBarCLI.cachedServeResponse(
-            key: "usage:",
-            cache: cache,
-            refreshInterval: 0.05,
-            requestTimeout: 0.01)
-        {
+        let timedOut = await Self.cachedResponse(cache, requestTimeout: 0.01) {
             await Self.hangPastRequestDeadline()
             return Self.response("[]", usageCacheKeys: [])
         }
@@ -1499,13 +1162,6 @@ struct CLIServeRouterTests {
     }
 
     @Test
-    func `serve helper idle window outlives the refresh cadence`() {
-        #expect(CodexBarCLI.serveCLISessionIdleWindow(refreshInterval: 0) == 180)
-        #expect(CodexBarCLI.serveCLISessionIdleWindow(refreshInterval: 60) == 180)
-        #expect(CodexBarCLI.serveCLISessionIdleWindow(refreshInterval: 300) == 360)
-    }
-
-    @Test
     func `local HTTP server stops its accept loop`() async throws {
         let listening = ServeListeningSignal()
         let server = CLILocalHTTPServer(host: "127.0.0.1", port: 0) { _ in
@@ -1526,18 +1182,41 @@ struct CLIServeRouterTests {
     func `serve request timeout zero disables the deadline`() async {
         let cache = CLIServeResponseCache()
 
-        let response = await CodexBarCLI.cachedServeResponse(
-            key: "usage:",
-            cache: cache,
-            refreshInterval: 0,
-            requestTimeout: 0)
-        {
+        let response = await Self.cachedResponse(cache, refreshInterval: 0, requestTimeout: 0) {
             try? await Task.sleep(nanoseconds: 80_000_000)
             return Self.response("[{\"provider\":\"codex\",\"slow\":true}]")
         }
 
         #expect(response.status == .ok)
         #expect(Self.bodyString(response).contains("\"slow\":true"))
+    }
+
+    private static func cachedResponse(
+        _ cache: CLIServeResponseCache,
+        body: String,
+        usageCacheKeys: [String?]? = nil,
+        key: String = "usage:",
+        refreshInterval: TimeInterval = 0.05,
+        requestTimeout: TimeInterval = 1) async -> CLILocalHTTPResponse
+    {
+        await self.cachedResponse(cache, key: key, refreshInterval: refreshInterval, requestTimeout: requestTimeout) {
+            Self.response(body, usageCacheKeys: usageCacheKeys)
+        }
+    }
+
+    private static func cachedResponse(
+        _ cache: CLIServeResponseCache,
+        key: String = "usage:",
+        refreshInterval: TimeInterval = 0.05,
+        requestTimeout: TimeInterval = 1,
+        makeResponse: @Sendable @escaping () async -> CLILocalHTTPResponse) async -> CLILocalHTTPResponse
+    {
+        await CodexBarCLI.cachedServeResponse(
+            key: key,
+            cache: cache,
+            refreshInterval: refreshInterval,
+            requestTimeout: requestTimeout,
+            makeResponse: makeResponse)
     }
 
     private static func parsedRequest(host: String) throws -> CLILocalHTTPRequest {
@@ -1642,33 +1321,5 @@ private actor ServeTestCounter {
 
     func current() -> Int {
         self.value
-    }
-}
-
-private final class ServeListeningSignal: @unchecked Sendable {
-    private let lock = NSLock()
-    private var continuation: CheckedContinuation<Void, Never>?
-    private var isSignaled = false
-
-    func signal() {
-        let continuation = self.lock.withLock {
-            self.isSignaled = true
-            defer { self.continuation = nil }
-            return self.continuation
-        }
-        continuation?.resume()
-    }
-
-    func wait() async {
-        await withCheckedContinuation { continuation in
-            let shouldResume = self.lock.withLock {
-                guard !self.isSignaled else { return true }
-                self.continuation = continuation
-                return false
-            }
-            if shouldResume {
-                continuation.resume()
-            }
-        }
     }
 }

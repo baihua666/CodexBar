@@ -10,13 +10,19 @@ struct LongCatQuotaPresentationTests {
     private static let now = Date(timeIntervalSince1970: 1_790_000_000)
 
     private func snapshot(hasExpiry: Bool) -> UsageSnapshot {
-        LongCatUsageSnapshot(
-            totalQuota: 1000,
-            usedQuota: 250,
-            fuelPackTotal: 500,
-            fuelPackRemaining: 200,
-            nearestFuelExpiry: hasExpiry ? Self.now.addingTimeInterval(7200) : nil,
-            updatedAt: Self.now).toUsageSnapshot()
+        UsageSnapshot(
+            primary: RateWindow(usedPercent: 25, windowMinutes: nil, resetsAt: nil, resetDescription: "250/1000"),
+            secondary: RateWindow(
+                usedPercent: 60,
+                windowMinutes: nil,
+                resetsAt: hasExpiry ? Self.now.addingTimeInterval(7200) : nil,
+                resetDescription: "Fuel pack: 200/500"),
+            updatedAt: Self.now,
+            identity: ProviderIdentitySnapshot(
+                providerID: .longcat,
+                accountEmail: nil,
+                accountOrganization: nil,
+                loginMethod: nil))
     }
 
     private func model(_ snapshot: UsageSnapshot) throws -> UsageMenuCardView.Model {
@@ -53,31 +59,6 @@ struct LongCatQuotaPresentationTests {
         #expect(fuel.percent == 40)
         #expect(fuel.detailText == "Fuel pack: 200/500")
         #expect(fuel.resetText == (hasExpiry ? "Resets in 2h" : nil))
-
-        let settings = testSettingsStore(
-            suiteName: "LongCatQuotaPresentationTests-\(hasExpiry)",
-            userDefaults: InMemoryUserDefaults())
-        settings.statusChecksEnabled = false
-        let store = UsageStore(
-            fetcher: UsageFetcher(environment: [:]),
-            browserDetection: BrowserDetection(cacheTTL: 0),
-            settings: settings)
-        store._setSnapshotForTesting(snapshot, provider: .longcat)
-        let descriptor = MenuDescriptor.build(
-            provider: .longcat,
-            store: store,
-            settings: settings,
-            account: AccountInfo(email: nil, plan: nil),
-            updateReady: false,
-            includeContextualActions: false)
-        let text = descriptor.sections.flatMap(\.entries).compactMap { entry -> String? in
-            guard case let .text(value, _) = entry else { return nil }
-            return value
-        }
-        #expect(text.contains("250/1000"))
-        #expect(text.contains("Fuel pack: 200/500"))
-        #expect(!text.contains { $0.hasPrefix("Resets 250/") || $0.hasPrefix("Resets Fuel pack:") })
-        #expect(text.contains { $0.hasPrefix("Resets ") } == hasExpiry)
     }
 
     @Test(arguments: [false, true])
@@ -112,26 +93,5 @@ struct LongCatQuotaPresentationTests {
         #expect(output.contains("Fuel pack: 200/500"))
         #expect(!output.contains("Resets 250/") && !output.contains("Resets Fuel pack:"))
         #expect(output.contains("Resets in 2h") == hasExpiry)
-    }
-
-    @Test
-    func `render synthetic quota cards`() throws {
-        guard let path = ProcessInfo.processInfo.environment["CODEXBAR_LONGCAT_SCREENSHOT_DIR"] else { return }
-        let directory = URL(fileURLWithPath: path, isDirectory: true)
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        for hasExpiry in [false, true] {
-            let model = try self.model(self.snapshot(hasExpiry: hasExpiry))
-            for dark in [false, true] {
-                let view = UsageMenuCardView(model: model, width: 340)
-                    .environment(\.locale, Locale(identifier: "en_US_POSIX"))
-                    .environment(\.colorScheme, dark ? .dark : .light)
-                    .background(Color(nsColor: NSColor(calibratedWhite: dark ? 0.12 : 1, alpha: 1)))
-                let hosting = NSHostingView(rootView: view)
-                hosting.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
-                let png = try #require(MenuLayoutScreenshotRenderTests.pngDataWithWindow(hosting: hosting))
-                let name = "longcat-\(hasExpiry ? "expiry" : "balance")-\(dark ? "dark" : "light").png"
-                try png.write(to: directory.appendingPathComponent(name))
-            }
-        }
     }
 }

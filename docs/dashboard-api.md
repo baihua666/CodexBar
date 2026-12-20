@@ -40,6 +40,14 @@ so changes apply without restarting `serve`. The default is remaining when no pr
 older browser-cached snapshots without this field also use remaining. Earlier web dashboards always showed used
 percentages. The numeric `usedPercent` and `remainingPercent` fields retain their existing meanings.
 
+The **Usage display** control defaults to **Follow server**. **Used** and **Remaining** override labels and bar widths
+only in this browser, persisted under `codexbar.dashboard.usageDisplay` in localStorage. Choosing **Follow server**
+removes the override. Unknown values or unavailable storage fall back to the server preference on load; if saving
+fails, selections still work for the current page. Warning and critical levels always use consumption, regardless
+of display mode. This preference does not change the API payload, identity policy, or provider data.
+The same control works for Linux servers and older cached snapshots without a host fill hint or remaining percentage;
+**Follow server** still defaults to remaining, deriving it from consumption when needed. The control adds no external assets.
+
 The UI does not change the transport threat model: `codexbar serve` is plain HTTP. Off-loopback, a token typed into the page transits the network in cleartext like every other request unless a TLS-terminating reverse proxy protects the connection.
 
 ## One-shot command semantics
@@ -58,6 +66,42 @@ The UI does not change the transport threat model: `codexbar serve` is plain HTT
 - The one-shot payload reports `host.refreshIntervalSeconds` as `0` because it has no response cache.
   `staleAfterSeconds` keeps the schema's 180-second minimum.
 - Both transports include the fill preference in host metadata; one-shot snapshots resolve it when collected.
+
+## Optional live multi-account snapshots
+
+`codexbar serve --all-accounts` fetches visible Codex accounts/profile homes and configured token accounts into
+`providers[].accounts[]`. Without this flag, managed Codex entries still come from saved metadata and usage as
+specified below. One-shot `codexbar dashboard` keeps that saved-account behavior. Claude-swap remains authoritative
+when enabled, including empty results and whole-adapter failures; unused Claude token accounts are not fetched.
+
+Expanded snapshots default to no identity, neutral numbered account labels, and generic account/provider/adapter
+errors, independently of the app privacy setting. This includes the selected provider row. `--identity full`
+explicitly includes emails, aliases and error details. `--identity redacted` retains masked email domains and plan
+labels, but keeps labels neutral and errors generic. Numbering follows discovery order; correlate accounts by ID.
+
+Managed Codex IDs remain `codex-managed:<uuid>` in both modes and survive promotion to the live source. Token
+accounts use persisted UUIDs. Other Codex IDs hash durable source metadata (normalized profile-home path or live
+workspace ID); they never expose raw paths, emails, cache keys or credential fingerprints. Moving a profile home
+changes its ID. An unmanaged live source without a workspace ID has a system-scope ID, not a person-specific ID.
+These IDs are correlation handles, not an anonymity guarantee.
+
+Each provider appears once; its top-level usage, identity, credits and error describe the selected account, with
+first-discovered fallback only when no active account is identified. Account rows retain independent usage/errors;
+a failed selected account is never replaced by a healthy sibling. Completed results survive a sibling reaching the
+existing provider deadline. Unfinished accounts receive timeout errors without borrowing cached usage. More
+accounts can take longer. Provider cost collection is unchanged and is not apportioned across accounts.
+
+Unreadable inventory or missing configured token accounts produces the generic `Account list incomplete` warning
+while retaining available rows. A represented failure or timeout is not missing inventory. Whole-adapter failure
+omits `accounts`; a successful empty adapter response keeps `accounts: []`, with no token-account fallback.
+
+The flag is startup-only, with separate response-cache keys and provider-operation fingerprints. Ordinary snapshots
+keep their existing identity policy. `/usage` retains its existing Codex enumeration; `/cost`, authentication and
+transport behavior are unchanged. No account creation, selection or credential-storage policy is added.
+
+For the raw `/usage` endpoint, `allAccounts=true` requests all configured token accounts without changing the active account. `1` and `yes` are also accepted, case-insensitively. Its single-account and all-account responses have separate cache keys. This query is independent of the dashboard startup flag above; requests without it keep their existing selection.
+
+An explicit raw all-account request uses configured Claude token accounts even when Claude-swap supplies the dashboard's account rows. The two collection modes do not share in-flight provider results; dashboard snapshots retain their existing Claude-swap behavior.
 
 ## Configuring the token
 
@@ -83,7 +127,7 @@ Transport is **plain HTTP**. There is no TLS in `codexbar serve`, which means:
 
 - The bearer token crosses the network **in cleartext on every request**. Anyone who can observe the path (same Wi-Fi, ARP spoofing, a compromised switch, your ISP on a routed path) can capture the token and replay it until the server restarts with a new one.
 - The response bodies — plan labels, usage percentages, cost figures, and account emails — cross the network in cleartext too. On non-loopback binds, pass `--identity redacted` to hide email local parts unless clients need full identity. Pin the flag rather than relying on the app's privacy setting, which a later GUI change can flip back.
-- Because non-loopback binds gate `/usage`, `/cost`, and `/dashboard/v1/snapshot` behind the same token, a passive observer sees your account data but an active client without the token gets `401` on every data route. Only the account-free static UI at `/` and `/health` are unauthenticated off-loopback.
+- Because non-loopback binds gate `/accounts`, `/accounts/<id>`, `/usage`, `/cost`, and `/dashboard/v1/snapshot` behind the same token, a passive observer sees your account data but an active client without the token gets `401` on every data route. Only the account-free static UI at `/` and `/health` are unauthenticated off-loopback.
 
 Deployments, from safest to least safe:
 
@@ -125,6 +169,49 @@ Content-Type: application/json; charset=utf-8
 {"error":"unauthorized"}
 ```
 
+## Account discovery
+
+`GET /accounts` returns a separate, metadata-only inventory. It includes configured provider token
+accounts and saved managed Codex accounts, including disabled providers. It does not enumerate system
+auth, profile homes, or external account integrations. `GET /accounts/<id>` returns exactly one list
+entry. IDs are stable opaque strings scoped to their source and provider; clients must URL-encode
+them and must not parse their format.
+
+```json
+{
+  "schemaVersion": 1,
+  "accounts": [
+    {
+      "id": "<opaque-id>",
+      "provider": "codex",
+      "source": "codex-managed",
+      "label": "Example Workspace",
+      "active": true,
+      "identity": { "accountEmail": "user@example.com" }
+    }
+  ]
+}
+```
+
+`source` is `codex-managed` or `token-account`. Token accounts omit `identity`; managed Codex accounts
+can include `identity.accountEmail`. `active` reflects the configured selection within that provider
+and source, not credential validity, provider enablement, or the system Codex account.
+An empty inventory returns `accounts: []`; an unknown ID returns `404` with
+`{"error":"account not found"}`. Unreadable or unsupported stores return a generic `500` error
+without exposing paths or silently returning an incomplete inventory.
+
+These endpoints share the non-loopback bearer gate used by `/usage` and `/cost`; authorization runs
+before storage is read. All account responses, including errors, carry `Cache-Control: no-store`.
+Each request reads current config and managed-account metadata without collecting usage, accessing
+managed credential files, migrating storage, or changing selections. Tokens, cookies, private paths,
+credential fingerprints, and provider-internal account/workspace identifiers are excluded.
+
+The existing `--identity full|redacted` setting applies. With no flag, `serve` follows the app's
+**Hide personal information** setting per request. Redacted discovery replaces all arbitrary labels
+with generic account placeholders and email local parts with `redacted`, retaining email domains.
+IDs stay the same in both modes. This inventory is separate from dashboard account rows, which may
+also include saved usage and adapter errors.
+
 ## Serve semantics
 
 Snapshot requests share the serve cache and coordination machinery used by `/usage` and `/cost`:
@@ -139,16 +226,38 @@ Snapshot requests share the serve cache and coordination machinery used by `/usa
 ### Snapshot query parameters
 
 - `provider=<id>` returns a snapshot containing only the selected provider row. Provider names are validated like `/usage`; unknown providers return `400` with the normal JSON error shape.
+- With `serve --user-plugins <redacted|full>`, shell and full snapshots also list enabled local plugins. Use the returned opaque ID with `provider=<id>`; raw manifest IDs are never exported. IDs remain stable during the server process, including configuration reordering, and change when it restarts.
 - `detail=full` is the default and returns the complete snapshot. `detail=shell` returns schema-v1 host metadata plus config-derived provider rows containing only `id`, `name`, `enabled`, and `display`; it performs no provider fetches or cost scans. Other detail values return `400`.
 - `detail=shell&provider=<id>` is supported and returns the config-only shell for that provider.
 
+### Optional local plugin disclosure
+
+Local plugin sharing is **off by default**, independently of `--identity` and the app privacy setting.
+`--user-plugins redacted` explicitly shares usage, reset times, balances, and numerical details with authenticated
+clients. Names and labels become numbered placeholders; raw manifest IDs, detail IDs, free-form text, and account
+identity are omitted. Metrics can still reveal activity, so this is an opt-in disclosure, not an anonymity guarantee.
+
+`--user-plugins full` additionally shares manifest names, quota labels, and formatted detail text, which may identify
+private accounts or projects. Configured secret values and secure environment overrides are masked in this text.
+`--identity full` alone never enables plugin sharing, and `--identity redacted` does not override an explicit
+`--user-plugins full`. The separate switch keeps local plugin disclosure an independent startup choice.
+
+Both modes reuse existing plugin approval, fetch deadlines, and response caching. Enabling sharing does not approve
+a plugin or open an approval prompt. Unapproved plugins return generic row-local errors; browser-cookie plugins
+still require the Mac app. Shell responses fetch no usage and contain only `id`, `name`, `enabled`, and `display`.
+
+Full responses may include `pluginDetails`: sections with a `title` and `rows`, each with a `label` and optional
+numeric `amount`. Full-label mode also includes formatted `value` strings. Reset-only extra windows retain their
+reset time but encode unknown `usedPercent` and `remainingPercent` as `null`; the browser shows a dash without a
+quota bar. A known zero remains a measured zero.
+
 ### Stale responses and background refresh
 
-After a fresh cache entry expires, `codexbar serve` may answer immediately with its last-good response while rebuilding that same route and configuration in the background. Concurrent refresh triggers still coalesce, and a slow rebuild commits even if it outlives the initiating request deadline. Clients can use `generatedAt` together with `staleAfterSeconds` to decide how to present freshness. This behavior is disabled when `--refresh-interval 0`.
+After a fresh usage or cost cache entry expires, `codexbar serve` may answer immediately with its last-good response while rebuilding that same route and configuration in the background. Dashboard snapshots instead wait for a rebuild after the normal refresh interval, including when returning to a previously cached used/remaining mode. Concurrent refresh triggers still coalesce, and a slow rebuild commits even if it outlives the initiating request deadline. Failed rebuilds retain the existing bounded last-good fallback. Clients can use `generatedAt` together with `staleAfterSeconds` to decide how to present freshness. Caching is disabled when `--refresh-interval 0`.
 
 ## Payload
 
-The snapshot is a stable display contract, not a raw dump of provider internals. Identity defaults to full account emails and plan labels. Pass `--identity redacted` to replace email local parts with `redacted` while keeping domains and plan labels. On `codexbar serve` an absent `--identity` follows the app's "Hide personal information" setting instead of the full default.
+The snapshot is a stable display contract, not a raw dump of provider internals. Without `--all-accounts`, identity defaults to full account emails and plan labels. Pass `--identity redacted` to replace email local parts with `redacted` while keeping domains and plan labels. On `codexbar serve` an absent `--identity` follows the app's "Hide personal information" setting instead of the full default.
 
 ```json
 {
@@ -173,7 +282,7 @@ The snapshot is a stable display contract, not a raw dump of provider internals.
       },
       "identity": {
         "accountEmail": "user@example.com",
-        "plan": "Pro 20x"
+        "plan": "Pro"
       },
       "windows": [
         {
@@ -204,15 +313,29 @@ The snapshot is a stable display contract, not a raw dump of provider internals.
 }
 ```
 
-### Multi-account providers (claude-swap)
+### Multi-account providers
 
 When the claude-swap integration is enabled, the Claude provider row additionally includes an `accounts` array. This
 is an additive schema-v1 extension: other provider rows and Claude rows without the integration keep their existing
 shape. An account's `label` preserves its alias or disambiguated email/organization label, falling back to its slot label. The web dashboard prefers this projected label over the raw identity email; `identity` is present
 whenever claude-swap reports an email, independently of whether that account's usage fetch succeeds. Both fields follow
 the dashboard identity mode: full by default, or redacted with `--identity redacted`.
+When managed Codex accounts exist, the Codex row uses the same array on both `codexbar dashboard` and
+`GET /dashboard/v1/snapshot`. Entries follow the managed account store's order and have stable
+`codex-managed:<uuid>` IDs, independent of email, workspace labels, and the current selection. `active` identifies
+the managed account selected in CodexBar config; system and profile-home selections leave all managed entries inactive.
+The ambient Codex row remains available separately.
+
+Codex account windows, pace, plan, and `updatedAt` come from the app's last saved account usage, matched to the
+managed UUID, email, and selected workspace. This projection reads only account metadata and saved usage: it does
+not read credentials, refresh accounts, or switch authentication. Missing or mismatched usage leaves the account
+visible with empty windows, null pace/update time, and an account-local diagnostic. Saved refresh failures use a
+fixed diagnostic instead of exporting raw errors that may contain private paths. Refresh the account in CodexBar
+to update its saved usage. No managed accounts means no `accounts` field. The shared identity mode applies to every
+account email and label, including email addresses embedded in workspace labels.
+
 A failure limited to one account stays in that account's `error`; a failure of the whole adapter sets `accountsError`
-while leaving the ambient Claude row intact.
+while leaving the ambient provider row intact.
 The web dashboard retains local spend totals and the daily chart once per provider group, with provider diagnostics labeled separately. Account cards keep their own usage and errors; ambient account credits are not presented as shared balances.
 
 ```json
@@ -252,6 +375,21 @@ The web dashboard retains local spend totals and the daily chart once per provid
 }
 ```
 
+A managed Codex entry in redacted mode (other account fields use the same shapes as above):
+
+```json
+{
+  "id": "codex-managed:9e122a52-b3db-4a7e-a7a7-c3b8fc9d01e9",
+  "label": "redacted@example.com — Work",
+  "active": true,
+  "identity": { "accountEmail": "redacted@example.com", "plan": "Plus" },
+  "windows": [{ "kind": "session", "label": "Session", "usedPercent": 40, "remainingPercent": 60, "resetAt": "2026-10-04T17:00:00Z" }],
+  "pace": null,
+  "error": null,
+  "updatedAt": "2026-10-04T12:00:00Z"
+}
+```
+
 ## Fields
 
 - `schemaVersion`: Dashboard API schema version.
@@ -276,17 +414,25 @@ The web dashboard retains local spend totals and the daily chart once per provid
   menu, which hides an untouched Antigravity model family. Only the producer can set this: a zero `usedPercent` also
   stands for a lane whose usage the provider never reported, and the payload does not carry that distinction.
 - `providers[].credits`: Remaining credits or balance when available.
-- `providers[].cost`: Local cost data when available.
+  Grok's purchased wallet is currently exposed by `codexbar usage --provider grok --json` and `/usage` as
+  `usage.providerCost.balance` with `currencyCode: "USD"`, not by this dashboard projection. It is separate from
+  the included quota: zero is a known balance, absence is unknown, and balance-only `used`/`limit` values of zero
+  do not establish spend or a budget. See [Grok](grok.md#purchased-credits-in-cli-json).
+- `providers[].cost`: Local cost data when available, otherwise a provider's reported 30-day USD history.
+  Reported history preserves its aggregate, including a known zero, and leaves `todayUSD` null because its day
+  boundaries may differ from the host's local calendar. OpenRouter Activity covers completed UTC days; it must
+  not become local "Today" merely because a daily date string matches. Unsupported currencies or history-window
+  lengths remain unavailable in these USD/30-day fields. Existing local cost rows retain precedence.
 - `providers[].display`: UI hints for ordering and coloring.
 - `providers[].error`: Provider error payload when the latest fetch failed.
 - `providers[].updatedAt`: Best-known update timestamp for the provider row.
-- `providers[].accounts`: Ordered local multi-account entries when an integration supplies them; an enabled source
-  with no accounts emits `[]`.
-  - `id`: Stable source and slot identifier, such as `claude-swap:2`.
+- `providers[].accounts`: Ordered local multi-account entries when an integration supplies them; an enabled claude-swap source
+  with no accounts emits `[]`; Codex omits the field when no managed accounts exist.
+  - `id`: Stable source and slot identifier, such as `claude-swap:2` or `codex-managed:<uuid>`.
   - `label`: Projected alias or disambiguated email/organization label, otherwise a slot label such as `Account 2`; follows the dashboard identity mode and is preferred for display over `identity.accountEmail`.
   - `active`: Whether this is the source's active account.
-  - `identity`: Account email with a `null` plan whenever claude-swap reports one, even if usage fetching fails;
-    otherwise `null`. The email local part is hidden only in redacted mode.
+  - `identity`: Account email even when usage is unavailable; otherwise `null`. Claude-swap has a `null` plan;
+    Codex includes the saved plan when available. The email local part is hidden only in redacted mode.
   - `windows`: Account-local session, weekly, and scoped windows in the same shape as `providers[].windows`.
   - `pace`: Account-local primary, secondary, and tertiary pace values when computable. Each pace value contains
     `stage`, `deltaPercent`, `expectedUsedPercent`, `willLastToReset`, `etaSeconds`, `runOutProbability`, and `summary`.
@@ -294,3 +440,8 @@ The web dashboard retains local spend totals and the daily chart once per provid
   - `updatedAt`: Account snapshot update timestamp, or `null`.
 - `providers[].accountsError`: Whole-adapter diagnostic when account collection fails; `accounts` is then absent and
   the ambient provider data remains available.
+- `providers[].warnings`: Optional array of fixed partial-data codes, such as
+  `["model-breakdown-unavailable"]`. This additive schema-v1 field is omitted when there is no warning and from shell
+  rows. Claude emits this code when its CLI reports an unavailable per-model breakdown: session and all-model weekly
+  windows remain usable, and the missing model-specific window must not be read as an account without that limit.
+  The code disappears after a successful breakdown. Provider notice text is never included, in any identity mode.

@@ -1,13 +1,12 @@
 import Foundation
-import SweetCookieKit
 
 public enum DevinProviderDescriptor {
     public static let descriptor: ProviderDescriptor = Self.makeDescriptor()
 
-    /// Devin sessions are normally in Chrome; explicit selection handles other browsers.
+    /// Local storage does not need Chromium Safe Storage cookie decryption.
     private static var browserCookieOrder: BrowserCookieImportOrder? {
         #if os(macOS)
-        [.chrome]
+        ChromiumLocalStorageDiscovery.defaultBrowsers
         #else
         nil
         #endif
@@ -18,6 +17,7 @@ public enum DevinProviderDescriptor {
             id: .devin,
             settingsSection: .init(
                 DevinProviderSettingsKey.self,
+                supportsConfigCookieHeader: true,
                 credentialSettings: { context in
                     let settings = context.cookieSettings(for: .devin)
                     return DevinProviderSettings(
@@ -38,8 +38,6 @@ public enum DevinProviderDescriptor {
                 toggleTitle: "Show Devin usage",
                 cliName: "devin",
                 defaultEnabled: false,
-                isPrimaryProvider: false,
-                usesAccountFallback: false,
                 sharePlanLabels: [
                     "free": "Free",
                     "core": "Core",
@@ -54,10 +52,10 @@ public enum DevinProviderDescriptor {
             branding: ProviderBranding(
                 iconStyle: .init(provider: .devin),
                 iconResourceName: "ProviderIcon-devin",
-                color: ProviderColor(red: 70 / 255, green: 180 / 255, blue: 130 / 255),
+                color: ProviderColor(hex: 0x317CFF),
                 confettiPalette: [
+                    ProviderColor(hex: 0x317CFF),
                     ProviderColor(hex: 0x000000),
-                    ProviderColor(hex: 0x626870),
                     ProviderColor(hex: 0xFFFFFF),
                 ]),
             tokenCost: ProviderTokenCostConfig(
@@ -122,21 +120,12 @@ struct DevinWebFetchStrategy: ProviderFetchStrategy {
         let snapshot = try await fetcher.fetch(
             bearerTokenOverride: settings?.cookieSource == .manual ? settings?
                 .bearerToken(environment: context.env) : nil,
-            organizationOverride: Self.organizationOverride(context: context),
+            organizationOverride: context.env["DEVIN_ORGANIZATION"] ?? context.env["DEVIN_ORG"] ?? settings?
+                .organization,
             timeout: context.webTimeout,
             logger: logger)
         return self.makeResult(
             usage: snapshot.toUsageSnapshot(),
             sourceLabel: "web")
-    }
-
-    func shouldFallback(on _: Error, context _: ProviderFetchContext) -> Bool {
-        false
-    }
-
-    private static func organizationOverride(context: ProviderFetchContext) -> String? {
-        context.env["DEVIN_ORGANIZATION"]
-            ?? context.env["DEVIN_ORG"]
-            ?? context.settings?.devin?.organization
     }
 }

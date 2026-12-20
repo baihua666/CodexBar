@@ -4,24 +4,21 @@ import Foundation
 struct AntigravityProtoReader {
     private let bytes: ArraySlice<UInt8>
     private var offset: Int
-    private(set) var isMalformed = false
-
-    init(bytes: [UInt8]) {
-        self.init(slice: bytes[...])
-    }
 
     private init(slice: ArraySlice<UInt8>) {
         self.bytes = slice
         self.offset = slice.startIndex
     }
 
-    struct ParsedUsage: Equatable, Sendable {
-        var systemPrompt = 0
+    struct ParsedUsage: Equatable, Sendable, Codable {
         var newInput = 0
         var cacheRead = 0
         var output = 0
         var reasoning = 0
         var responseID: String?
+        /// Field 1: the model enum ID (e.g. 1298 for `gemini-3.7-flash`). Validated and kept for
+        /// copied-row identity; never counted as tokens. Absent for JSONL-sourced usage.
+        var modelID: Int?
         fileprivate var botIdentifier = AuxiliaryIdentifier()
 
         var botID: String? {
@@ -29,7 +26,7 @@ struct AntigravityProtoReader {
         }
     }
 
-    struct ParsedTurn: Equatable, Sendable {
+    struct ParsedTurn: Equatable, Sendable, Codable {
         var usage: ParsedUsage?
         var timestampMs: Int64?
         var model: String?
@@ -41,28 +38,23 @@ struct AntigravityProtoReader {
         var seconds: UInt64?
         var nanos: UInt64 = 0
 
-        func milliseconds() throws -> Int64? {
-            guard let seconds else { return nil }
-            guard seconds > 0, seconds <= 253_402_300_799, self.nanos <= 999_999_999,
-                  let seconds = Int64(exactly: seconds), let nanos = Int64(exactly: self.nanos)
-            else { throw AntigravityLocalReader.ScanFailure.invalid }
-            return seconds * 1000 + nanos / 1_000_000
+        var milliseconds: Int64? {
+            self.seconds.map { Int64($0) * 1000 + Int64(self.nanos) / 1_000_000 }
         }
     }
 
     struct Field {
         let number: Int
-        let wire: Int
         let data: ArraySlice<UInt8>?
         let value: UInt64?
 
         func message() throws -> ArraySlice<UInt8> {
-            guard self.wire == 2, let data else { throw AntigravityLocalReader.ScanFailure.invalid }
+            guard let data else { throw AntigravityLocalReader.ScanFailure.invalid }
             return data
         }
 
         func integer() throws -> UInt64 {
-            guard self.wire == 0, let value else { throw AntigravityLocalReader.ScanFailure.invalid }
+            guard let value else { throw AntigravityLocalReader.ScanFailure.invalid }
             return value
         }
 
@@ -82,7 +74,7 @@ struct AntigravityProtoReader {
         }
     }
 
-    fileprivate struct AuxiliaryIdentifier: Equatable, Sendable {
+    fileprivate struct AuxiliaryIdentifier: Equatable, Sendable, Codable {
         private(set) var value: String?
         private var isValid = true
 
@@ -108,7 +100,7 @@ struct AntigravityProtoReader {
         }
     }
 
-    mutating func readVarint() -> UInt64? {
+    private mutating func readVarint() throws -> UInt64 {
         var result: UInt64 = 0
         for index in 0..<10 {
             guard self.offset < self.bytes.endIndex else { break }
@@ -122,36 +114,30 @@ struct AntigravityProtoReader {
                 return result
             }
         }
-        self.isMalformed = true
-        return nil
+        throw AntigravityLocalReader.ScanFailure.invalid
     }
 
-    mutating func nextField() -> Field? {
-        guard self.offset < self.bytes.endIndex else { return nil }
-        guard let tag = self.readVarint(), tag >> 3 > 0, tag >> 3 <= 536_870_911 else {
-            self.isMalformed = true
-            return nil
-        }
+    private mutating func nextField() throws -> Field {
+        let tag = try self.readVarint()
+        guard tag >> 3 > 0, tag >> 3 <= 536_870_911 else { throw AntigravityLocalReader.ScanFailure.invalid }
         let number = Int(tag >> 3)
         let wire = Int(tag & 7)
         if wire == 0 {
-            guard let value = self.readVarint() else { return nil }
-            return Field(number: number, wire: wire, data: nil, value: value)
+            return try Field(number: number, data: nil, value: self.readVarint())
         }
         let count: Int? = switch wire {
         case 1: 8
-        case 2: self.readVarint().flatMap(Int.init(exactly:))
+        case 2: try Int(exactly: self.readVarint())
         case 5: 4
         default: nil
         }
         guard let count, count <= self.bytes.endIndex - self.offset else {
-            self.isMalformed = true
-            return nil
+            throw AntigravityLocalReader.ScanFailure.invalid
         }
         let end = self.offset + count
         let data = self.bytes[self.offset..<end]
         self.offset = end
-        return Field(number: number, wire: wire, data: data, value: nil)
+        return Field(number: number, data: wire == 2 ? data : nil, value: nil)
     }
 
     private static func fields(
@@ -162,10 +148,8 @@ struct AntigravityProtoReader {
         var reader = Self(slice: bytes)
         while reader.offset < reader.bytes.endIndex {
             try checkCancellation()
-            guard let field = reader.nextField() else { break }
-            try visit(field)
+            try visit(reader.nextField())
         }
-        guard !reader.isMalformed else { throw AntigravityLocalReader.ScanFailure.invalid }
     }
 
     static func parseTurn(
@@ -190,7 +174,7 @@ struct AntigravityProtoReader {
                 }
             }
             guard foundChat else { return nil }
-            turn.timestampMs = try time.milliseconds()
+            turn.timestampMs = time.milliseconds
             return turn
         } catch AntigravityLocalReader.ScanFailure.invalid {
             return nil
@@ -238,7 +222,7 @@ struct AntigravityProtoReader {
                     break
                 }
             }
-            let ms = timestampIsValid ? try time.milliseconds() : nil
+            let ms = timestampIsValid ? time.milliseconds : nil
             return StepMetadata(stepUUID: stepUUID, botID: botIdentifier.value, timestampMs: ms)
         } catch AntigravityLocalReader.ScanFailure.invalid {
             return nil
@@ -273,12 +257,16 @@ struct AntigravityProtoReader {
     {
         try self.fields(bytes, checkCancellation: checkCancellation) { field in
             switch field.number {
-            case 1: usage.systemPrompt = try field.counter()
+            case 1:
+                // Field 1 is the model enum ID (e.g. 1298 for gemini-3.7-flash), not a token count.
+                // Keep it for copied-row identity so two rows differing only here still conflict,
+                // but never add it to input or total tokens.
+                usage.modelID = try field.counter()
             case 2: usage.newInput = try field.counter()
             case 5: usage.cacheRead = try field.counter()
             case 7: try usage.botIdentifier.read(field)
-            case 9: usage.output = try field.counter()
-            case 10: usage.reasoning = try field.counter()
+            case 9: usage.reasoning = try field.counter()
+            case 10: usage.output = try field.counter()
             case 11: usage.responseID = try field.string()
             default: break
             }

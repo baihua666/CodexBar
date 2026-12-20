@@ -26,7 +26,11 @@ export OPENROUTER_API_KEY="sk-or-v1-..."
 
 You can also configure the API key in CodexBar Settings → Providers → OpenRouter.
 
-A management key in the API key field enables account Activity when using the official OpenRouter API. A separately configured Management API key takes precedence for Activity; the selected API key still supplies quota and balance when OpenRouter permits it.
+The **API key** field is required and accepts either a regular API key or a Management API key. If you only have a Management API key, enter it here; it enables account Activity when using the official OpenRouter API.
+
+The separate **Management API key** field is an optional additional key for account Activity, only needed when you want to use a different Management API key from the one in the required field above. It does not replace the required API key. When configured, it takes precedence for Activity; the selected API key still supplies quota and balance when OpenRouter permits it.
+
+If the primary field is empty, CodexBar reports a missing credential and asks you to enter either key type in **API key** (or set `OPENROUTER_API_KEY`). Filling only the optional Management field does not select an account for quota or balance requests.
 
 ### CLI config
 
@@ -59,8 +63,8 @@ Without a Management API key, CodexBar still shows regular API-key quota and key
 OpenRouter accepts the regular key. It leaves a rejected balance and 30-day account spend unavailable instead of
 treating either as zero.
 
-Optional requests each have a four-second production deadline, keeping the credits, key, and Activity request stages
-within the plugin's total deadline. If the Key API is slow or unavailable,
+Optional requests each have a four-second production deadline starting when the transport task begins. Scheduler
+waits remain bounded by the plugin's total fetch deadline, without consuming an optional request's own budget. If the Key API is slow or unavailable,
 CodexBar keeps any valid balance and labels the API key limit as unavailable with a safe timeout, HTTP,
 or response diagnostic.
 
@@ -72,7 +76,10 @@ Successful HTTP responses that fail JSON parsing or validation are labeled “Re
 
 Successful account Activity adds a compact summary of tokens, requests, and distinct reported models for the last
 30 completed UTC days. Detailed model breakdowns and spend stay in Usage & Spend. Reasoning tokens are retained
-separately and are not added again to input-plus-output token counts.
+separately and are not added again to input-plus-output token counts. Shorter reporting-period selections also use UTC;
+Today stays unavailable until the Activity API covers that UTC day, regardless of the local-log bucket time zone.
+Narrowed charts end on the selected window's UTC day, including its unavailable current-day slot, while the
+source observation timestamp remains unchanged.
 
 The **Usage Dashboard** menu action opens [OpenRouter Activity](https://openrouter.ai/activity) for request and spending history.
 

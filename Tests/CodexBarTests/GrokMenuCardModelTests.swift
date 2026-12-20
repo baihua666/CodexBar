@@ -26,7 +26,6 @@ struct GrokMenuCardModelTests {
             webBilling: proxy,
             credentials: nil,
             localSummary: nil,
-            cliVersion: nil,
             updatedAt: now).toUsageSnapshot()
         let window = try #require(snapshot.primary)
         let model = try Self.model(now: now, window: window)
@@ -59,7 +58,6 @@ struct GrokMenuCardModelTests {
             webBilling: proxy,
             credentials: nil,
             localSummary: nil,
-            cliVersion: nil,
             updatedAt: now).toUsageSnapshot()
         let window = try #require(snapshot.primary)
         let model = try Self.model(now: now, window: window)
@@ -198,6 +196,35 @@ struct GrokMenuCardModelTests {
     }
 
     @Test
+    func `product composition appears in card details without adding a metric`() throws {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let billing = GrokWebBillingSnapshot(
+            usedPercent: 29,
+            resetsAt: now.addingTimeInterval(5 * 86400),
+            windowMinutes: 10080,
+            productUsage: [
+                GrokProductUsage(product: "GrokBuild", usedPercent: 28),
+                GrokProductUsage(product: "GrokChat", usedPercent: 1),
+            ])
+        let usage = GrokUsageSnapshot(
+            billing: nil,
+            webBilling: billing,
+            credentials: nil,
+            localSummary: nil,
+            updatedAt: now).toUsageSnapshot()
+        let window = try #require(usage.primary)
+        let withoutProducts = try Self.model(now: now, window: window)
+        let withProducts = try Self.model(now: now, window: window, details: usage.details)
+
+        #expect(withProducts.metrics.map(\.id) == withoutProducts.metrics.map(\.id))
+        #expect(withProducts.metrics.count == 1)
+        #expect(withProducts.providerDetails.count == 1)
+        #expect(withProducts.providerDetails.first?.title == "Usage breakdown")
+        #expect(withProducts.providerDetails.first?.rows.map(\.label) == ["Grok Build", "Grok Chat"])
+        #expect(withProducts.providerDetails.first?.rows.map(\.value) == ["28%", "1%"])
+    }
+
+    @Test
     func `untyped coupon details cannot invent current reset credits`() throws {
         let now = Date(timeIntervalSince1970: 1_787_647_576)
         let details = try [
@@ -292,54 +319,6 @@ struct GrokMenuCardModelTests {
         #expect(model.providerDetails.isEmpty)
     }
 
-    @Test
-    func `weekly web quota near reset keeps its label in the detail menu`() throws {
-        let suite = "GrokMenuCardModelTests-detail-menu"
-        let defaults = try #require(UserDefaults(suiteName: suite))
-        defaults.removePersistentDomain(forName: suite)
-        defer { defaults.removePersistentDomain(forName: suite) }
-        let settings = SettingsStore(
-            userDefaults: defaults,
-            configStore: testConfigStore(suiteName: suite),
-            zaiTokenStore: NoopZaiTokenStore(),
-            syntheticTokenStore: NoopSyntheticTokenStore())
-        settings.statusChecksEnabled = false
-        let store = UsageStore(
-            fetcher: UsageFetcher(environment: [:]),
-            browserDetection: BrowserDetection(cacheTTL: 0),
-            settings: settings)
-        let now = Date()
-        store._setSnapshotForTesting(
-            UsageSnapshot(
-                primary: RateWindow(
-                    usedPercent: 50,
-                    windowMinutes: nil,
-                    resetsAt: now.addingTimeInterval(2 * 3600),
-                    resetDescription: nil),
-                secondary: nil,
-                tertiary: nil,
-                updatedAt: now,
-                identity: nil),
-            provider: .grok)
-
-        let descriptor = MenuDescriptor.build(
-            provider: .grok,
-            store: store,
-            settings: settings,
-            account: AccountInfo(email: nil, plan: nil),
-            updateReady: false,
-            includeContextualActions: false)
-        let lines = descriptor.sections
-            .flatMap(\.entries)
-            .compactMap { entry -> String? in
-                guard case let .text(text, _) = entry else { return nil }
-                return text
-            }
-
-        #expect(lines.contains(where: { $0.hasPrefix("Weekly:") }))
-        #expect(!lines.contains(where: { $0.hasPrefix("Credits:") }))
-    }
-
     private static func model(
         now: Date,
         window: RateWindow,
@@ -356,23 +335,12 @@ struct GrokMenuCardModelTests {
             grokResetCredits: resetCredits,
             updatedAt: now,
             identity: nil)
-        return UsageMenuCardView.Model.make(.init(
+        return ProviderMenuCardTestFixture.make(
             provider: .grok,
             metadata: metadata,
             snapshot: snapshot,
-            credits: nil,
-            creditsError: nil,
-            dashboardError: nil,
-            tokenSnapshot: nil,
-            tokenError: nil,
-            account: AccountInfo(email: nil, plan: nil),
-            isRefreshing: false,
-            lastError: nil,
-            usageBarsShowUsed: false,
-            resetTimeDisplayStyle: .countdown,
-            tokenCostUsageEnabled: false,
             showOptionalCreditsAndExtraUsage: showOptionalUsage,
             hidePersonalInfo: false,
-            now: now))
+            now: now)
     }
 }

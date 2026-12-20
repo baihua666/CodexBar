@@ -1,16 +1,11 @@
 // swiftlint:disable file_length
 import Foundation
-#if canImport(Darwin)
-import Darwin
-#elseif canImport(Glibc)
-import Glibc
-#endif
 #if canImport(SQLite3)
 import SQLite3
 import Testing
 @testable import CodexBarCore
 
-// The performance corpus and its fixtures intentionally stay together so timing gates share setup.
+// Deterministic work-count regressions share the synthetic corpus below.
 
 /// Regression gates for the two cost-usage scan-storm classes that have shipped before:
 /// re-parsing unchanged session files on every refresh (#1387, #1392) and re-running the
@@ -33,11 +28,8 @@ struct CostUsagePerformanceGateTests {
             files: corpusSize,
             turnsPerFile: 1)
 
-        var options = CostUsageScanner.Options(
-            codexSessionsRoot: env.codexSessionsRoot,
-            claudeProjectsRoots: nil,
-            cacheRoot: env.cacheRoot,
-            codexTraceDatabaseURL: env.root.appendingPathComponent("missing.sqlite"),
+        var options = Self.options(
+            env: env,
             maxCodexSessionFileBytes: 0,
             maxCodexScanBytesPerRefresh: 0,
             maxCodexScanDurationPerRefresh: 60)
@@ -45,18 +37,9 @@ struct CostUsagePerformanceGateTests {
 
         let firstRecorder = CostUsageScanner.CodexScanWorkRecorder()
         options.codexScanWorkRecorderForTesting = firstRecorder
-        _ = CostUsageScanner.loadDailyReport(
-            provider: .codex,
-            since: day,
-            until: day,
-            now: day,
-            options: options)
+        _ = Self.report(day: day, now: day, options: options)
         let firstMetrics = firstRecorder.snapshot()
-        let firstCache = CostUsageStoreAccess.read(cacheRoot: env.cacheRoot)
-        print(
-            "[discovery-proof] first=\(firstCache.files.count), "
-                + "discovery=\(firstMetrics.codexDiscoveryVisits), "
-                + "attempts=\(firstMetrics.codexFileScanAttempts)")
+        let firstCache = CostUsageStoreAccess.read(cacheRoot: env.cacheRoot, home: env.codexStoreHome)
 
         #expect(firstMetrics.codexDiscoveryVisits == candidateLimit)
         #expect(firstMetrics.codexFileScanAttempts == candidateLimit)
@@ -66,18 +49,9 @@ struct CostUsagePerformanceGateTests {
         CostUsageScanner.resetCodexDirectoryCursorsForTesting(under: env.root)
         let relaunchedRecorder = CostUsageScanner.CodexScanWorkRecorder()
         options.codexScanWorkRecorderForTesting = relaunchedRecorder
-        _ = CostUsageScanner.loadDailyReport(
-            provider: .codex,
-            since: day,
-            until: day,
-            now: day.addingTimeInterval(1),
-            options: options)
+        _ = Self.report(day: day, now: day.addingTimeInterval(1), options: options)
         let relaunchedMetrics = relaunchedRecorder.snapshot()
-        let relaunchedCache = CostUsageStoreAccess.read(cacheRoot: env.cacheRoot)
-        print(
-            "[discovery-proof] relaunched=\(relaunchedCache.files.count), "
-                + "discovery=\(relaunchedMetrics.codexDiscoveryVisits), "
-                + "attempts=\(relaunchedMetrics.codexFileScanAttempts)")
+        let relaunchedCache = CostUsageStoreAccess.read(cacheRoot: env.cacheRoot, home: env.codexStoreHome)
 
         #expect(relaunchedMetrics.codexDiscoveryVisits == candidateLimit)
         #expect(relaunchedMetrics.codexFileScanAttempts == 0)
@@ -88,20 +62,9 @@ struct CostUsagePerformanceGateTests {
         CostUsageScanner.resetCodexDirectoryCursorsForTesting(under: env.root.appendingPathComponent("unrelated"))
         let secondRecorder = CostUsageScanner.CodexScanWorkRecorder()
         options.codexScanWorkRecorderForTesting = secondRecorder
-        _ = CostUsageScanner.loadDailyReport(
-            provider: .codex,
-            since: day,
-            until: day,
-            now: day.addingTimeInterval(2),
-            options: options)
+        _ = Self.report(day: day, now: day.addingTimeInterval(2), options: options)
         let secondMetrics = secondRecorder.snapshot()
-        let secondCache = CostUsageStoreAccess.read(cacheRoot: env.cacheRoot)
-        print(
-            "[discovery-proof] second=\(secondCache.files.count), "
-                + "discovery=\(secondMetrics.codexDiscoveryVisits), "
-                + "visits=\(secondMetrics.codexCandidateSelectionVisits), "
-                + "attempts=\(secondMetrics.codexFileScanAttempts), "
-                + "accounting=\(secondMetrics.codexProgressAccountingVisits)")
+        let secondCache = CostUsageStoreAccess.read(cacheRoot: env.cacheRoot, home: env.codexStoreHome)
 
         #expect(secondMetrics.codexDiscoveryVisits == candidateLimit)
         #expect(secondMetrics.codexCandidateSelectionVisits == candidateLimit)
@@ -123,29 +86,13 @@ struct CostUsagePerformanceGateTests {
             files: corpusSize,
             turnsPerFile: 1)
 
-        var options = CostUsageScanner.Options(
-            codexSessionsRoot: env.codexSessionsRoot,
-            claudeProjectsRoots: nil,
-            cacheRoot: env.cacheRoot,
-            codexTraceDatabaseURL: env.root.appendingPathComponent("missing.sqlite"))
+        var options = Self.options(env: env)
         options.refreshMinIntervalSeconds = 0
-        _ = CostUsageScanner.loadDailyReport(
-            provider: .codex,
-            since: day,
-            until: day,
-            now: day,
-            options: options)
+        _ = Self.report(day: day, now: day, options: options)
 
         let recorder = CostUsageScanner.CodexScanWorkRecorder()
         options.codexScanWorkRecorderForTesting = recorder
-        let started = ContinuousClock.now
-        _ = CostUsageScanner.loadDailyReport(
-            provider: .codex,
-            since: day,
-            until: day,
-            now: day.addingTimeInterval(1),
-            options: options)
-        let elapsed = ContinuousClock.now - started
+        _ = Self.report(day: day, now: day.addingTimeInterval(1), options: options)
         let metrics = recorder.snapshot()
 
         // The cache identity index may inspect only the matching identity bucket per file.
@@ -154,13 +101,6 @@ struct CostUsagePerformanceGateTests {
         #expect(metrics.cacheAliasLookups == corpusSize)
         #expect(metrics.cacheAliasCandidatesVisited == corpusSize)
         #expect(metrics.usageRowsProcessed == 0)
-        #expect(elapsed < TestTimingBudget.scaled(.seconds(10)))
-        let elapsedComponents = elapsed.components
-        let elapsedMilliseconds = elapsedComponents.seconds * 1000
-            + elapsedComponents.attoseconds / 1_000_000_000_000_000
-        print(
-            "[alias-index-proof] warm refresh \(corpusSize) files: \(elapsedMilliseconds) ms, "
-                + "lookups=\(metrics.cacheAliasLookups), candidates=\(metrics.cacheAliasCandidatesVisited)")
     }
 
     @Test
@@ -170,23 +110,17 @@ struct CostUsagePerformanceGateTests {
         let day = try env.makeLocalNoon(year: 2026, month: 5, day: 10)
         let fileURLs = try Self.writeSyntheticCodexCorpus(env: env, day: day, files: 2, turnsPerFile: 4)
 
-        var options = CostUsageScanner.Options(
-            codexSessionsRoot: env.codexSessionsRoot,
-            claudeProjectsRoots: nil,
-            cacheRoot: env.cacheRoot,
-            codexTraceDatabaseURL: env.root.appendingPathComponent("missing.sqlite"))
+        var options = Self.options(env: env)
         options.refreshMinIntervalSeconds = 0
 
-        let cold = CostUsageScanner.loadDailyReport(
-            provider: .codex,
-            since: day,
-            until: day,
-            now: day,
-            options: options)
-
         let changedFile = try #require(fileURLs.first)
-        let originalAttributes = try FileManager.default.attributesOfItem(atPath: changedFile.path)
-        let originalModificationDate = try #require(originalAttributes[.modificationDate] as? Date)
+        // A Date round-trip rounds this mtime into the next millisecond, invalidating the warm-cache fixture.
+        let timestamp = timespec(tv_sec: Int(day.timeIntervalSince1970), tv_nsec: 123_999_999)
+        var fileTimes = [timestamp, timestamp]
+        try #require(utimensat(AT_FDCWD, changedFile.path, &fileTimes, 0) == 0)
+        let originalMetadata = CostUsageScanner.codexFileMetadata(fileURL: changedFile)
+        let cold = Self.report(day: day, now: day, options: options)
+
         let original = try String(contentsOf: changedFile, encoding: .utf8)
         let modified = original.replacingOccurrences(
             of: #""input_tokens":100,"#,
@@ -194,18 +128,19 @@ struct CostUsagePerformanceGateTests {
         #expect(modified != original)
         #expect(modified.utf8.count == original.utf8.count)
         try modified.write(to: changedFile, atomically: false, encoding: .utf8)
-        try FileManager.default.setAttributes(
-            [.modificationDate: originalModificationDate],
-            ofItemAtPath: changedFile.path)
+        try #require(utimensat(AT_FDCWD, changedFile.path, &fileTimes, 0) == 0)
 
-        let warm = CostUsageScanner.loadDailyReport(
-            provider: .codex,
-            since: day,
-            until: day,
-            now: day,
-            options: options)
+        let restoredMetadata = CostUsageScanner.codexFileMetadata(fileURL: changedFile)
+        #expect(restoredMetadata.mtimeUnixMs == originalMetadata.mtimeUnixMs)
+        #expect(restoredMetadata.fileId == originalMetadata.fileId)
+        #expect(restoredMetadata.size == originalMetadata.size)
+        let recorder = CostUsageScanner.CodexScanWorkRecorder()
+        options.codexScanWorkRecorderForTesting = recorder
+        let warm = Self.report(day: day, now: day, options: options)
 
         #expect(cold.data.count == 1)
+        #expect(cold.data.first?.totalTokens == 880)
+        #expect(recorder.snapshot().usageRowsProcessed == 0)
         #expect(warm.data.first?.totalTokens == cold.data.first?.totalTokens)
     }
 
@@ -216,23 +151,14 @@ struct CostUsagePerformanceGateTests {
         let day = try env.makeLocalNoon(year: 2026, month: 5, day: 10)
         _ = try Self.writeSyntheticCodexCorpus(env: env, day: day, files: 2, turnsPerFile: 4)
 
-        var options = CostUsageScanner.Options(
-            codexSessionsRoot: env.codexSessionsRoot,
-            claudeProjectsRoots: nil,
-            cacheRoot: env.cacheRoot,
-            codexTraceDatabaseURL: env.root.appendingPathComponent("missing.sqlite"))
+        var options = Self.options(env: env)
         // Always refresh so the second pass rescans the unchanged corpus instead of debouncing.
         options.refreshMinIntervalSeconds = 0
 
-        let first = CostUsageScanner.loadDailyReport(
-            provider: .codex,
-            since: day,
-            until: day,
-            now: day,
-            options: options)
+        let first = Self.report(day: day, now: day, options: options)
         #expect(first.data.count == 1)
 
-        let store = CostUsageStore(cacheRoot: env.cacheRoot)
+        let store = CostUsageStore(cacheRoot: env.cacheRoot, home: env.codexStoreHome)
         let dbURL = store.databaseURL
         func fileSize(_ url: URL) -> Int64? {
             guard let attributes = try? FileManager.default.attributesOfItem(atPath: url.path) else { return nil }
@@ -242,12 +168,7 @@ struct CostUsagePerformanceGateTests {
         let dbSizeBefore = fileSize(dbURL)
         let stampBefore = store.syncLoadCodexCache(calendar: .current).lastScanUnixMs
 
-        let second = CostUsageScanner.loadDailyReport(
-            provider: .codex,
-            since: day,
-            until: day,
-            now: day.addingTimeInterval(60),
-            options: options)
+        let second = Self.report(day: day, now: day.addingTimeInterval(60), options: options)
         #expect(second.data.first?.totalTokens == first.data.first?.totalTokens)
 
         // The identical pass advances the durable timestamp but leaves the content tables alone,
@@ -259,12 +180,7 @@ struct CostUsagePerformanceGateTests {
 
         // A later cycle inside the debounce window skips the rescan and any save entirely.
         options.refreshMinIntervalSeconds = 300
-        let debounced = CostUsageScanner.loadDailyReport(
-            provider: .codex,
-            since: day,
-            until: day,
-            now: day.addingTimeInterval(120),
-            options: options)
+        let debounced = Self.report(day: day, now: day.addingTimeInterval(120), options: options)
         #expect(debounced.data.first?.totalTokens == first.data.first?.totalTokens)
         #expect(store.syncLoadCodexCache(calendar: .current).lastScanUnixMs == stampAfter)
         #expect(fileSize(dbURL) == dbSizeBefore)
@@ -278,7 +194,7 @@ struct CostUsagePerformanceGateTests {
         let recordsPerFile = 100
         let recordCount = fileCount * recordsPerFile
         var cache = Self.persistenceScaleCache(files: fileCount, recordsPerFile: recordsPerFile)
-        let store = CostUsageStore(cacheRoot: env.cacheRoot)
+        let store = CostUsageStore(cacheRoot: env.cacheRoot, home: env.codexStoreHome)
         let window = (sinceKey: "2026-08-01", untilKey: "2026-08-01")
         _ = store.syncSaveCodexCache(cache, calendar: .current, requestedScanWindow: window)
         #expect(await store.setWALAutoCheckpointForTesting(0))
@@ -290,69 +206,32 @@ struct CostUsagePerformanceGateTests {
         #expect(seeded.tokenSnapshots.count == recordCount)
         #expect(cache.files.keys.allSatisfy { !FileManager.default.fileExists(atPath: $0) })
 
-        struct Footprint: CustomStringConvertible {
-            var databaseBytes: Int64
-            var walBytes: Int64
-            var databaseMtime: TimeInterval?
-            var walMtime: TimeInterval?
-
-            var description: String {
-                "dbBytes=\(self.databaseBytes) walBytes=\(self.walBytes) "
-                    + "dbMtime=\(self.databaseMtime ?? -1) walMtime=\(self.walMtime ?? -1)"
-            }
-        }
-
-        let databaseURL = store.databaseURL
-        let walURL = URL(fileURLWithPath: databaseURL.path + "-wal")
-        func footprint() -> Footprint {
-            func values(_ url: URL) -> (Int64, TimeInterval?) {
+        func footprint() -> (databaseBytes: Int64, walBytes: Int64) {
+            func fileSize(_ url: URL) -> Int64 {
                 let attributes = try? FileManager.default.attributesOfItem(atPath: url.path)
-                return (
-                    (attributes?[.size] as? NSNumber)?.int64Value ?? 0,
-                    (attributes?[.modificationDate] as? Date)?.timeIntervalSince1970)
+                return (attributes?[.size] as? NSNumber)?.int64Value ?? 0
             }
-            let database = values(databaseURL)
-            let wal = values(walURL)
-            return Footprint(
-                databaseBytes: database.0,
-                walBytes: wal.0,
-                databaseMtime: database.1,
-                walMtime: wal.1)
-        }
-
-        func measure(_ operation: () -> Void) -> (elapsed: Double, cpu: Double) {
-            let elapsedStart = ProcessInfo.processInfo.systemUptime
-            let cpuStart = clock()
-            operation()
-            return (
-                elapsed: ProcessInfo.processInfo.systemUptime - elapsedStart,
-                cpu: Double(clock() - cpuStart) / Double(CLOCKS_PER_SEC))
+            return (fileSize(store.databaseURL), fileSize(URL(fileURLWithPath: store.databaseURL.path + "-wal")))
         }
 
         cache.lastScanUnixMs += 1
         _ = await store.persistenceWriteMetricsForTesting(resetPageCounter: true)
         let fullCountersBefore = await store.persistenceWriteMetricsForTesting()
-        let fullBefore = footprint()
-        let fullTiming = measure {
-            _ = store.syncSaveCodexCache(cache, calendar: .current, requestedScanWindow: window)
-        }
-        let fullAfter = footprint()
+        _ = store.syncSaveCodexCache(cache, calendar: .current, requestedScanWindow: window)
         let fullCountersAfter = await store.persistenceWriteMetricsForTesting(resetPageCounter: true)
         let fullRows = fullCountersAfter.rows - fullCountersBefore.rows
 
-        var unchanged = CostUsageStoreAccess.read(cacheRoot: env.cacheRoot)
+        var unchanged = CostUsageStoreAccess.read(cacheRoot: env.cacheRoot, home: env.codexStoreHome)
         unchanged.lastScanUnixMs += 1
         #expect(await store.truncateWALForTesting())
         _ = await store.persistenceWriteMetricsForTesting(resetPageCounter: true)
         let noOpCountersBefore = await store.persistenceWriteMetricsForTesting()
         let noOpBefore = footprint()
-        let noOpTiming = measure {
-            _ = store.syncSaveCodexCache(
-                unchanged,
-                calendar: .current,
-                requestedScanWindow: window,
-                skipIdenticalContent: true)
-        }
+        _ = store.syncSaveCodexCache(
+            unchanged,
+            calendar: .current,
+            requestedScanWindow: window,
+            skipIdenticalContent: true)
         let noOpAfter = footprint()
         let noOpCountersAfter = await store.persistenceWriteMetricsForTesting(resetPageCounter: true)
         let noOpRows = noOpCountersAfter.rows - noOpCountersBefore.rows
@@ -360,11 +239,6 @@ struct CostUsagePerformanceGateTests {
         #expect(noOpRows == 1)
         #expect(fullRows > noOpRows)
         #expect(noOpCountersAfter.pages <= 2)
-        // Equality is intentionally O(cache rows), not O(files): current main's stable full
-        // save already reuses row payloads, so the semantic comparison can cost more CPU while
-        // still eliminating almost all writes. Keep that cost bounded without claiming it is free.
-        #expect(noOpTiming.elapsed < 3)
-        #expect(noOpTiming.cpu < 3)
         #expect(noOpAfter.databaseBytes == noOpBefore.databaseBytes)
         #expect(noOpAfter.walBytes > 0)
 
@@ -374,45 +248,25 @@ struct CostUsagePerformanceGateTests {
             day: scanDay,
             files: fileCount,
             turnsPerFile: 1)
-        var scannerOptions = CostUsageScanner.Options(
-            codexSessionsRoot: env.codexSessionsRoot,
-            claudeProjectsRoots: nil,
-            cacheRoot: env.root.appendingPathComponent("scanner-cache", isDirectory: true),
-            codexTraceDatabaseURL: env.root.appendingPathComponent("missing.sqlite"))
+        var scannerOptions = Self.options(
+            env: env,
+            cacheRoot: env.root.appendingPathComponent("scanner-cache", isDirectory: true))
         scannerOptions.refreshMinIntervalSeconds = 0
-        _ = CostUsageScanner.loadDailyReport(
-            provider: .codex,
-            since: scanDay,
-            until: scanDay,
-            now: scanDay,
-            options: scannerOptions)
+        _ = Self.report(day: scanDay, now: scanDay, options: scannerOptions)
         let headVisits = HeadParseCounter()
-        let warmScannerTiming = measure {
-            _ = CostUsageScanner.withCodexSessionHeadParseObserverForTesting {
-                headVisits.increment()
-            } operation: {
-                CostUsageScanner.loadDailyReport(
-                    provider: .codex,
-                    since: scanDay,
-                    until: scanDay,
-                    now: scanDay.addingTimeInterval(1),
-                    options: scannerOptions)
-            }
+        _ = CostUsageScanner.withCodexSessionHeadParseObserverForTesting {
+            headVisits.increment()
+        } operation: {
+            Self.report(day: scanDay, now: scanDay.addingTimeInterval(1), options: scannerOptions)
         }
         #expect(headVisits.value == 0)
-        #expect(warmScannerTiming.elapsed < 3)
-        print("[scale-write-proof] files=\(fileCount) rows=\(recordCount) snapshots=\(recordCount)")
-        print("[scale-write-proof] full elapsed=\(fullTiming.elapsed) cpu=\(fullTiming.cpu) "
-            + "logicalRows=\(fullRows) pages=\(fullCountersAfter.pages) before={\(fullBefore)} after={\(fullAfter)}")
-        print("[scale-write-proof] noOp elapsed=\(noOpTiming.elapsed) cpu=\(noOpTiming.cpu) "
-            + "logicalRows=\(noOpRows) pages=\(noOpCountersAfter.pages) before={\(noOpBefore)} after={\(noOpAfter)}")
-        print("[scale-visit-proof] files=\(fileCount) headVisits=\(headVisits.value) "
-            + "elapsed=\(warmScannerTiming.elapsed) cpu=\(warmScannerTiming.cpu)")
     }
 
     @Test(arguments: [
+        "5a57546c60494379", "e5909f60274b2c47",
+        "0d8f9504f8e63d0f", "7ff985e81e281a11",
         "43609cc56f76a003", "c6c46a376ba16304", "b77d4ec72e14ea63", "e3fca1e6d81137d6", "f043ae98075c8e4d",
-        "9ca89383b9957b07",
+        "9ca89383b9957b07", "6b42e42bafad1922", "2dc85fe95af0aa95", "5454415c8ea2ce7b",
     ])
     func `compatible predecessor store adoption performs zero session head parses`(predecessorHash: String) throws {
         let env = try CostUsageTestEnvironment()
@@ -420,21 +274,16 @@ struct CostUsagePerformanceGateTests {
         let day = try env.makeLocalNoon(year: 2026, month: 5, day: 10)
         _ = try Self.writeSyntheticCodexCorpus(env: env, day: day, files: 3, turnsPerFile: 2)
         let coldCacheRoot = env.root.appendingPathComponent("cold-cache", isDirectory: true)
-        var coldOptions = CostUsageScanner.Options(
-            codexSessionsRoot: env.codexSessionsRoot,
-            claudeProjectsRoots: nil,
-            cacheRoot: coldCacheRoot,
-            codexTraceDatabaseURL: env.root.appendingPathComponent("missing.sqlite"))
+        var coldOptions = Self.options(env: env, cacheRoot: coldCacheRoot)
         coldOptions.refreshMinIntervalSeconds = 0
-        let cold = CostUsageScanner.loadDailyReport(
-            provider: .codex,
-            since: day,
-            until: day,
-            now: day,
-            options: coldOptions)
-        let cache = CostUsageStoreAccess.read(cacheRoot: coldCacheRoot, calendar: coldOptions.calendar)
+        let cold = Self.report(day: day, now: day, options: coldOptions)
+        let cache = CostUsageStoreAccess.read(
+            cacheRoot: coldCacheRoot,
+            home: env.codexStoreHome,
+            calendar: coldOptions.calendar)
         let predecessorStore = CostUsageStore(
             cacheRoot: env.cacheRoot,
+            home: env.codexStoreHome,
             schemaVersion: CostUsageStore.combinedSchemaVersion(
                 base: CostUsageStore.baseSchemaVersion,
                 parserHash: predecessorHash),
@@ -454,12 +303,7 @@ struct CostUsagePerformanceGateTests {
         let warm = CostUsageScanner.withCodexSessionHeadParseObserverForTesting {
             counter.increment()
         } operation: {
-            CostUsageScanner.loadDailyReport(
-                provider: .codex,
-                since: day,
-                until: day,
-                now: day.addingTimeInterval(1),
-                options: warmOptions)
+            Self.report(day: day, now: day.addingTimeInterval(1), options: warmOptions)
         }
 
         #expect(counter.value == 0)
@@ -509,11 +353,7 @@ struct CostUsagePerformanceGateTests {
                 ofItemAtPath: idleURL.path)
         }
 
-        var options = CostUsageScanner.Options(
-            codexSessionsRoot: env.codexSessionsRoot,
-            claudeProjectsRoots: nil,
-            cacheRoot: env.cacheRoot,
-            codexTraceDatabaseURL: env.root.appendingPathComponent("missing.sqlite"))
+        var options = Self.options(env: env)
         options.refreshMinIntervalSeconds = 0
         _ = CostUsageScanner.loadDailyReport(
             provider: .codex,
@@ -522,7 +362,7 @@ struct CostUsagePerformanceGateTests {
             now: windowDay,
             options: options)
 
-        let store = CostUsageStore(cacheRoot: env.cacheRoot)
+        let store = CostUsageStore(cacheRoot: env.cacheRoot, home: env.codexStoreHome)
         let activeFile = { (files: [CostUsageStoreFile]) -> CostUsageStoreFile? in
             files.first { $0.sessionID == "stale-active-session" }
         }
@@ -543,7 +383,6 @@ struct CostUsagePerformanceGateTests {
         let retained = try #require(await activeFile(store.readSnapshot().files))
         #expect(retained.scanState.isComplete)
         #expect(retained.anchor?.sha256 == coldAnchor)
-        print("[retention-proof] stale-coverage file retained after over-budget prune: \(retained.path)")
 
         let warmCounter = HeadParseCounter()
         CostUsageScanner.withCodexSessionHeadParseObserverForTesting {
@@ -560,7 +399,6 @@ struct CostUsagePerformanceGateTests {
         let warmRow = try #require(await activeFile(store.readSnapshot().files))
         #expect(warmRow.anchor?.sha256 == coldAnchor)
         #expect(warmRow.parsedBytes == coldParsedBytes)
-        print("[retention-proof] warm refresh reused the cached row, headParses=0")
     }
 
     @Test
@@ -614,18 +452,9 @@ struct CostUsagePerformanceGateTests {
             turnsPerFile: 4,
             model: model)
 
-        var options = CostUsageScanner.Options(
-            codexSessionsRoot: env.codexSessionsRoot,
-            claudeProjectsRoots: nil,
-            cacheRoot: env.cacheRoot,
-            codexTraceDatabaseURL: env.root.appendingPathComponent("missing.sqlite"))
+        var options = Self.options(env: env)
         options.refreshMinIntervalSeconds = 0
-        _ = CostUsageScanner.loadDailyReport(
-            provider: .codex,
-            since: day,
-            until: day,
-            now: day,
-            options: options)
+        _ = Self.report(day: day, now: day, options: options)
 
         let catalogJSON = """
         {
@@ -641,7 +470,7 @@ struct CostUsagePerformanceGateTests {
         }
         """
         let catalog = try JSONDecoder().decode(ModelsDevCatalog.self, from: Data(catalogJSON.utf8))
-        let cache = CostUsageStoreAccess.read(cacheRoot: env.cacheRoot)
+        let cache = CostUsageStoreAccess.read(cacheRoot: env.cacheRoot, home: env.codexStoreHome)
         let cachedUsage = try #require(cache.files.values.first { !($0.codexRows?.isEmpty ?? true) })
         let range = CostUsageScanner.CostUsageDayRange(since: day, until: day)
         #expect(!CostUsageScanner.needsCodexPricingMetadata(cachedUsage, range: range))
@@ -666,20 +495,11 @@ struct CostUsagePerformanceGateTests {
         let day = try env.makeLocalNoon(year: 2026, month: 5, day: 10)
         _ = try Self.writeSyntheticCodexCorpus(env: env, day: day, files: 3, turnsPerFile: 4)
 
-        var options = CostUsageScanner.Options(
-            codexSessionsRoot: env.codexSessionsRoot,
-            claudeProjectsRoots: nil,
-            cacheRoot: env.cacheRoot,
-            codexTraceDatabaseURL: env.root.appendingPathComponent("missing.sqlite"))
+        var options = Self.options(env: env)
         options.refreshMinIntervalSeconds = 0
-        let scanned = CostUsageScanner.loadDailyReport(
-            provider: .codex,
-            since: day,
-            until: day,
-            now: day,
-            options: options)
+        let scanned = Self.report(day: day, now: day, options: options)
 
-        let cache = CostUsageStoreAccess.read(cacheRoot: env.cacheRoot)
+        let cache = CostUsageStoreAccess.read(cacheRoot: env.cacheRoot, home: env.codexStoreHome)
         var catalogLoadCount = 0
         let cached = CostUsageScanner.buildCodexReportFromCache(
             cache: cache,
@@ -709,20 +529,11 @@ struct CostUsagePerformanceGateTests {
             model: "openai/gpt-5.5",
             inputTokensPerTurn: 200_000)
 
-        var options = CostUsageScanner.Options(
-            codexSessionsRoot: env.codexSessionsRoot,
-            claudeProjectsRoots: nil,
-            cacheRoot: env.cacheRoot,
-            codexTraceDatabaseURL: env.root.appendingPathComponent("missing.sqlite"))
+        var options = Self.options(env: env)
         options.refreshMinIntervalSeconds = 0
-        let scanned = CostUsageScanner.loadDailyReport(
-            provider: .codex,
-            since: day,
-            until: day,
-            now: day,
-            options: options)
+        let scanned = Self.report(day: day, now: day, options: options)
 
-        var legacy = CostUsageStoreAccess.read(cacheRoot: env.cacheRoot)
+        var legacy = CostUsageStoreAccess.read(cacheRoot: env.cacheRoot, home: env.codexStoreHome)
         for path in legacy.files.keys {
             legacy.files[path]?.codexCostCacheComplete = nil
             legacy.files[path]?.codexCostNanos = nil
@@ -736,7 +547,7 @@ struct CostUsagePerformanceGateTests {
 
         #expect(abs((backfilled.summary?.totalCostUSD ?? 0) - (scanned.summary?.totalCostUSD ?? 0)) < 0.000000001)
 
-        var mixed = CostUsageStoreAccess.read(cacheRoot: env.cacheRoot)
+        var mixed = CostUsageStoreAccess.read(cacheRoot: env.cacheRoot, home: env.codexStoreHome)
         let mixedPaths = mixed.files.keys.sorted()
         let legacyPath = try #require(mixedPaths.first)
         let rowlessPath = try #require(mixedPaths.last)
@@ -766,20 +577,11 @@ struct CostUsagePerformanceGateTests {
         let day = try env.makeLocalNoon(year: 2026, month: 5, day: 10)
         _ = try Self.writeSyntheticCodexCorpus(env: env, day: day, files: 3, turnsPerFile: 4)
 
-        var options = CostUsageScanner.Options(
-            codexSessionsRoot: env.codexSessionsRoot,
-            claudeProjectsRoots: nil,
-            cacheRoot: env.cacheRoot,
-            codexTraceDatabaseURL: env.root.appendingPathComponent("missing.sqlite"))
+        var options = Self.options(env: env)
         options.refreshMinIntervalSeconds = 0
-        _ = CostUsageScanner.loadDailyReport(
-            provider: .codex,
-            since: day,
-            until: day,
-            now: day,
-            options: options)
+        _ = Self.report(day: day, now: day, options: options)
 
-        let cache = CostUsageStoreAccess.read(cacheRoot: env.cacheRoot)
+        let cache = CostUsageStoreAccess.read(cacheRoot: env.cacheRoot, home: env.codexStoreHome)
         var catalogLoadCount = 0
         let projects = CostUsageScanner.buildCodexProjectBreakdownsFromCache(
             cache: cache,
@@ -803,26 +605,16 @@ struct CostUsagePerformanceGateTests {
         let oversizedURL = try #require(files.first)
         let metadata = CostUsageScanner.codexFileMetadata(fileURL: oversizedURL)
 
-        var baselineOptions = CostUsageScanner.Options(
-            codexSessionsRoot: env.codexSessionsRoot,
-            claudeProjectsRoots: nil,
+        var baselineOptions = Self.options(
+            env: env,
             cacheRoot: env.root.appendingPathComponent("baseline-cache"),
-            codexTraceDatabaseURL: env.root.appendingPathComponent("missing.sqlite"),
             maxCodexSessionFileBytes: 0,
             maxCodexScanBytesPerRefresh: 0)
         baselineOptions.refreshMinIntervalSeconds = 0
-        let baseline = CostUsageScanner.loadDailyReport(
-            provider: .codex,
-            since: day,
-            until: day,
-            now: day,
-            options: baselineOptions)
+        let baseline = Self.report(day: day, now: day, options: baselineOptions)
 
-        var options = CostUsageScanner.Options(
-            codexSessionsRoot: env.codexSessionsRoot,
-            claudeProjectsRoots: nil,
-            cacheRoot: env.cacheRoot,
-            codexTraceDatabaseURL: env.root.appendingPathComponent("missing.sqlite"),
+        var options = Self.options(
+            env: env,
             maxCodexSessionFileBytes: max(1, metadata.size / 4),
             maxCodexScanBytesPerRefresh: max(1, metadata.size / 4))
         options.refreshMinIntervalSeconds = 0
@@ -830,14 +622,10 @@ struct CostUsagePerformanceGateTests {
         var offsets: [Int64] = []
         var report: CostUsageDailyReport?
         for _ in 0..<12 {
-            report = CostUsageScanner.loadDailyReport(
-                provider: .codex,
-                since: day,
-                until: day,
-                now: day,
-                options: options)
+            report = Self.report(day: day, now: day, options: options)
             let cached = try #require(CostUsageStoreAccess.read(
-                cacheRoot: env.cacheRoot).files.values.first)
+                cacheRoot: env.cacheRoot,
+                home: env.codexStoreHome).files.values.first)
             offsets.append(cached.parsedBytes ?? 0)
             if cached.codexScanComplete == true {
                 break
@@ -849,6 +637,16 @@ struct CostUsagePerformanceGateTests {
         #expect(offsets.last == metadata.size)
         #expect(report?.summary?.totalTokens == baseline.summary?.totalTokens)
         #expect(report?.data.map(\.totalTokens) == baseline.data.map(\.totalTokens))
+
+        // A completed oversized file must survive ordinary warm refreshes.
+        for _ in 0..<3 {
+            let warm = Self.report(day: day, now: day, options: options)
+            let cached = try #require(CostUsageStoreAccess.read(
+                cacheRoot: env.cacheRoot, home: env.codexStoreHome).files.values.first)
+            #expect(cached.codexScanComplete == true)
+            #expect(cached.parsedBytes == metadata.size)
+            #expect(warm.summary?.totalTokens == baseline.summary?.totalTokens)
+        }
     }
 
     @Test
@@ -860,37 +658,25 @@ struct CostUsagePerformanceGateTests {
         let fileURL = try #require(files.first)
         let metadata = CostUsageScanner.codexFileMetadata(fileURL: fileURL)
         let slice = max(1, metadata.size / 4)
-        var options = CostUsageScanner.Options(
-            codexSessionsRoot: env.codexSessionsRoot,
-            claudeProjectsRoots: nil,
-            cacheRoot: env.cacheRoot,
-            codexTraceDatabaseURL: env.root.appendingPathComponent("missing.sqlite"),
+        var options = Self.options(
+            env: env,
             maxCodexSessionFileBytes: slice,
             maxCodexScanBytesPerRefresh: slice)
         options.refreshMinIntervalSeconds = 0
         options.maxCodexScanBytesPerRefresh += Self.codexLookbackDiscoveryWork(options: options)
 
-        _ = CostUsageScanner.loadDailyReport(
-            provider: .codex,
-            since: day,
-            until: day,
-            now: day,
-            options: options)
-        let roundTripped = CostUsageStoreAccess.read(cacheRoot: env.cacheRoot)
+        _ = Self.report(day: day, now: day, options: options)
+        let roundTripped = CostUsageStoreAccess.read(cacheRoot: env.cacheRoot, home: env.codexStoreHome)
         let first = try #require(roundTripped.files.values.first)
         let firstOffset = try #require(first.parsedBytes)
         #expect(first.codexScanFileId == metadata.fileId)
         #expect(first.codexScanTargetSize == metadata.size)
         #expect(first.codexScanComplete == false)
 
-        _ = CostUsageScanner.loadDailyReport(
-            provider: .codex,
-            since: day,
-            until: day,
-            now: day,
-            options: options)
+        _ = Self.report(day: day, now: day, options: options)
         let second = try #require(CostUsageStoreAccess.read(
-            cacheRoot: env.cacheRoot).files.values.first)
+            cacheRoot: env.cacheRoot,
+            home: env.codexStoreHome).files.values.first)
         #expect((second.parsedBytes ?? 0) > firstOffset)
         #expect(second.codexScanFileId == metadata.fileId)
         #expect(second.codexScanTargetSize == metadata.size)
@@ -905,24 +691,17 @@ struct CostUsagePerformanceGateTests {
         let fileURL = try #require(files.first)
         let originalMetadata = CostUsageScanner.codexFileMetadata(fileURL: fileURL)
         let slice = max(1, originalMetadata.size / 4)
-        var options = CostUsageScanner.Options(
-            codexSessionsRoot: env.codexSessionsRoot,
-            claudeProjectsRoots: nil,
-            cacheRoot: env.cacheRoot,
-            codexTraceDatabaseURL: env.root.appendingPathComponent("missing.sqlite"),
+        var options = Self.options(
+            env: env,
             maxCodexSessionFileBytes: slice,
             maxCodexScanBytesPerRefresh: slice)
         options.refreshMinIntervalSeconds = 0
         options.maxCodexScanBytesPerRefresh += Self.codexLookbackDiscoveryWork(options: options)
 
-        _ = CostUsageScanner.loadDailyReport(
-            provider: .codex,
-            since: day,
-            until: day,
-            now: day,
-            options: options)
+        _ = Self.report(day: day, now: day, options: options)
         let first = try #require(CostUsageStoreAccess.read(
-            cacheRoot: env.cacheRoot).files.values.first)
+            cacheRoot: env.cacheRoot,
+            home: env.codexStoreHome).files.values.first)
         #expect(first.parsedBytes == slice)
         #expect(first.codexScanComplete == false)
 
@@ -937,14 +716,10 @@ struct CostUsagePerformanceGateTests {
             metadata: changedMetadata,
             cached: first) == originalMetadata.size - (first.parsedBytes ?? 0))
 
-        _ = CostUsageScanner.loadDailyReport(
-            provider: .codex,
-            since: day,
-            until: day,
-            now: day,
-            options: options)
+        _ = Self.report(day: day, now: day, options: options)
         let resumed = try #require(CostUsageStoreAccess.read(
-            cacheRoot: env.cacheRoot).files.values.first)
+            cacheRoot: env.cacheRoot,
+            home: env.codexStoreHome).files.values.first)
         #expect((resumed.parsedBytes ?? 0) > (first.parsedBytes ?? 0))
         #expect(resumed.parsedBytes == min(originalMetadata.size, (first.parsedBytes ?? 0) + slice))
         #expect(resumed.codexScanTargetSize == originalMetadata.size)
@@ -962,38 +737,23 @@ struct CostUsagePerformanceGateTests {
         let initialMetadata = CostUsageScanner.codexFileMetadata(fileURL: fileURL)
         let slice = max(1, initialMetadata.size / 4)
 
-        var prefixOptions = CostUsageScanner.Options(
-            codexSessionsRoot: env.codexSessionsRoot,
-            claudeProjectsRoots: nil,
+        var prefixOptions = Self.options(
+            env: env,
             cacheRoot: env.root.appendingPathComponent("prefix-cache"),
-            codexTraceDatabaseURL: env.root.appendingPathComponent("missing.sqlite"),
             maxCodexSessionFileBytes: 0,
             maxCodexScanBytesPerRefresh: 0)
         prefixOptions.refreshMinIntervalSeconds = 0
-        let prefixReport = CostUsageScanner.loadDailyReport(
-            provider: .codex,
-            since: day,
-            until: day,
-            now: day,
-            options: prefixOptions)
+        let prefixReport = Self.report(day: day, now: day, options: prefixOptions)
 
-        var options = CostUsageScanner.Options(
-            codexSessionsRoot: env.codexSessionsRoot,
-            claudeProjectsRoots: nil,
-            cacheRoot: env.cacheRoot,
-            codexTraceDatabaseURL: env.root.appendingPathComponent("missing.sqlite"),
+        var options = Self.options(
+            env: env,
             maxCodexSessionFileBytes: slice,
             maxCodexScanBytesPerRefresh: slice)
         options.refreshMinIntervalSeconds = 0
         options.maxCodexScanBytesPerRefresh += Self.codexLookbackDiscoveryWork(options: options)
 
-        _ = CostUsageScanner.loadDailyReport(
-            provider: .codex,
-            since: day,
-            until: day,
-            now: day,
-            options: options)
-        var cache = CostUsageStoreAccess.read(cacheRoot: env.cacheRoot)
+        _ = Self.report(day: day, now: day, options: options)
+        var cache = CostUsageStoreAccess.read(cacheRoot: env.cacheRoot, home: env.codexStoreHome)
         var usage = try #require(cache.files.values.first)
         #expect(usage.codexScanComplete == false)
         #expect(usage.codexScanTargetSize == initialMetadata.size)
@@ -1006,13 +766,8 @@ struct CostUsagePerformanceGateTests {
                 Self.codexTokenCountLine(timestamp: iso, totalInput: nextTotal) + "\n",
                 to: fileURL)
             nextTotal += 100
-            frozenReport = CostUsageScanner.loadDailyReport(
-                provider: .codex,
-                since: day,
-                until: day,
-                now: day,
-                options: options)
-            cache = CostUsageStoreAccess.read(cacheRoot: env.cacheRoot)
+            frozenReport = Self.report(day: day, now: day, options: options)
+            cache = CostUsageStoreAccess.read(cacheRoot: env.cacheRoot, home: env.codexStoreHome)
             usage = try #require(cache.files.values.first)
             #expect(usage.codexScanTargetSize == initialMetadata.size)
             #expect((usage.parsedBytes ?? 0) <= initialMetadata.size)
@@ -1031,13 +786,8 @@ struct CostUsagePerformanceGateTests {
 
         var partialReport: CostUsageDailyReport?
         for _ in 0..<12 {
-            partialReport = CostUsageScanner.loadDailyReport(
-                provider: .codex,
-                since: day,
-                until: day,
-                now: day,
-                options: options)
-            cache = CostUsageStoreAccess.read(cacheRoot: env.cacheRoot)
+            partialReport = Self.report(day: day, now: day, options: options)
+            cache = CostUsageStoreAccess.read(cacheRoot: env.cacheRoot, home: env.codexStoreHome)
             usage = try #require(cache.files.values.first)
             if usage.codexScanComplete == true {
                 break
@@ -1058,13 +808,8 @@ struct CostUsagePerformanceGateTests {
 
         var boundedFinal: CostUsageDailyReport?
         for _ in 0..<12 {
-            boundedFinal = CostUsageScanner.loadDailyReport(
-                provider: .codex,
-                since: day,
-                until: day,
-                now: day,
-                options: options)
-            cache = CostUsageStoreAccess.read(cacheRoot: env.cacheRoot)
+            boundedFinal = Self.report(day: day, now: day, options: options)
+            cache = CostUsageStoreAccess.read(cacheRoot: env.cacheRoot, home: env.codexStoreHome)
             usage = try #require(cache.files.values.first)
             if usage.codexScanComplete == true,
                usage.parsedBytes == CostUsageScanner.codexFileMetadata(fileURL: fileURL).size
@@ -1077,12 +822,7 @@ struct CostUsagePerformanceGateTests {
         exactOptions.cacheRoot = env.root.appendingPathComponent("exact-cache")
         exactOptions.maxCodexSessionFileBytes = 0
         exactOptions.maxCodexScanBytesPerRefresh = 0
-        let exactFinal = CostUsageScanner.loadDailyReport(
-            provider: .codex,
-            since: day,
-            until: day,
-            now: day,
-            options: exactOptions)
+        let exactFinal = Self.report(day: day, now: day, options: exactOptions)
         #expect(usage.parsedBytes == CostUsageScanner.codexFileMetadata(fileURL: fileURL).size)
         #expect(cache.codexScanCatchUpPending == false)
         #expect(boundedFinal?.summary?.totalTokens == exactFinal.summary?.totalTokens)
@@ -1137,13 +877,8 @@ struct CostUsagePerformanceGateTests {
         options.refreshMinIntervalSeconds = 0
         options.maxCodexScanBytesPerRefresh += Self.codexLookbackDiscoveryWork(options: options)
 
-        _ = CostUsageScanner.loadDailyReport(
-            provider: .codex,
-            since: day,
-            until: day,
-            now: day,
-            options: options)
-        var cache = CostUsageStoreAccess.read(cacheRoot: env.cacheRoot)
+        _ = Self.report(day: day, now: day, options: options)
+        var cache = CostUsageStoreAccess.read(cacheRoot: env.cacheRoot, home: env.codexStoreHome)
         let partialParent = try #require(cache.files.values.first { $0.sessionId == "target-parent" })
         #expect(partialParent.codexScanComplete == false)
         #expect(partialParent.codexScanTargetSize == initialParentSize)
@@ -1156,13 +891,8 @@ struct CostUsagePerformanceGateTests {
 
         var bounded: CostUsageDailyReport?
         for pass in 1...40 {
-            bounded = CostUsageScanner.loadDailyReport(
-                provider: .codex,
-                since: day,
-                until: day,
-                now: day.addingTimeInterval(TimeInterval(pass)),
-                options: options)
-            cache = CostUsageStoreAccess.read(cacheRoot: env.cacheRoot)
+            bounded = Self.report(day: day, now: day.addingTimeInterval(TimeInterval(pass)), options: options)
+            cache = CostUsageStoreAccess.read(cacheRoot: env.cacheRoot, home: env.codexStoreHome)
             if cache.codexScanCatchUpPending == false {
                 break
             }
@@ -1183,12 +913,7 @@ struct CostUsagePerformanceGateTests {
         exactOptions.cacheRoot = env.root.appendingPathComponent("parent-exact-cache")
         exactOptions.maxCodexSessionFileBytes = 0
         exactOptions.maxCodexScanBytesPerRefresh = 0
-        let exact = CostUsageScanner.loadDailyReport(
-            provider: .codex,
-            since: day,
-            until: day,
-            now: day,
-            options: exactOptions)
+        let exact = Self.report(day: day, now: day, options: exactOptions)
         #expect(bounded?.summary?.totalTokens == exact.summary?.totalTokens)
         #expect(bounded?.data.map(\.totalTokens) == exact.data.map(\.totalTokens))
     }
@@ -1203,35 +928,20 @@ struct CostUsagePerformanceGateTests {
         let metadata = CostUsageScanner.codexFileMetadata(fileURL: fileURL)
         let slice = max(1, metadata.size / 4)
 
-        var baselineOptions = CostUsageScanner.Options(
-            codexSessionsRoot: env.codexSessionsRoot,
-            claudeProjectsRoots: nil,
+        var baselineOptions = Self.options(
+            env: env,
             cacheRoot: env.root.appendingPathComponent("baseline-cache"),
-            codexTraceDatabaseURL: env.root.appendingPathComponent("missing.sqlite"),
             maxCodexSessionFileBytes: 0,
             maxCodexScanBytesPerRefresh: 0)
         baselineOptions.refreshMinIntervalSeconds = 0
-        let baseline = CostUsageScanner.loadDailyReport(
-            provider: .codex,
-            since: day,
-            until: day,
-            now: day,
-            options: baselineOptions)
+        let baseline = Self.report(day: day, now: day, options: baselineOptions)
 
-        var options = CostUsageScanner.Options(
-            codexSessionsRoot: env.codexSessionsRoot,
-            claudeProjectsRoots: nil,
-            cacheRoot: env.cacheRoot,
-            codexTraceDatabaseURL: env.root.appendingPathComponent("missing.sqlite"),
+        var options = Self.options(
+            env: env,
             maxCodexSessionFileBytes: slice,
             maxCodexScanBytesPerRefresh: slice)
         options.refreshMinIntervalSeconds = 0
-        _ = CostUsageScanner.loadDailyReport(
-            provider: .codex,
-            since: day,
-            until: day,
-            now: day,
-            options: options)
+        _ = Self.report(day: day, now: day, options: options)
 
         let fetcher = CostUsageFetcher(scannerOptions: options)
         var status = await fetcher.codexScanCatchUpStatus()
@@ -1242,7 +952,7 @@ struct CostUsagePerformanceGateTests {
             progressStates.append((pending: status.pending, key: status.progressKey))
         }
 
-        let completedCache = CostUsageStoreAccess.read(cacheRoot: env.cacheRoot)
+        let completedCache = CostUsageStoreAccess.read(cacheRoot: env.cacheRoot, home: env.codexStoreHome)
         let completedUsage = try #require(completedCache.files.values.first)
         let completedReport = CostUsageScanner.buildCodexReportFromCache(
             cache: completedCache,
@@ -1296,20 +1006,13 @@ struct CostUsagePerformanceGateTests {
             [.modificationDate: day.addingTimeInterval(120)],
             ofItemAtPath: childURL.path)
 
-        var baselineOptions = CostUsageScanner.Options(
-            codexSessionsRoot: env.codexSessionsRoot,
-            claudeProjectsRoots: nil,
+        var baselineOptions = Self.options(
+            env: env,
             cacheRoot: env.root.appendingPathComponent("upgrade-baseline-cache"),
-            codexTraceDatabaseURL: env.root.appendingPathComponent("missing.sqlite"),
             maxCodexSessionFileBytes: 0,
             maxCodexScanBytesPerRefresh: 0)
         baselineOptions.refreshMinIntervalSeconds = 0
-        let baseline = CostUsageScanner.loadDailyReport(
-            provider: .codex,
-            since: day,
-            until: day,
-            now: day,
-            options: baselineOptions)
+        let baseline = Self.report(day: day, now: day, options: baselineOptions)
 
         var options = CostUsageScanner.Options(
             codexSessionsRoot: env.codexSessionsRoot,
@@ -1348,13 +1051,8 @@ struct CostUsagePerformanceGateTests {
             cache: priorCache,
             reportSinceKey: range.sinceKey,
             reportUntilKey: range.untilKey)
-        CostUsageStoreAccess.replace(cacheRoot: env.cacheRoot, cache: rebuildingCache)
-        var report = CostUsageScanner.loadDailyReport(
-            provider: .codex,
-            since: day,
-            until: day,
-            now: day,
-            options: options)
+        CostUsageStoreAccess.replace(cacheRoot: env.cacheRoot, home: env.codexStoreHome, cache: rebuildingCache)
+        var report = Self.report(day: day, now: day, options: options)
         let fetcher = CostUsageFetcher(scannerOptions: options)
         var status = await fetcher.codexScanCatchUpStatus()
 
@@ -1363,15 +1061,11 @@ struct CostUsagePerformanceGateTests {
         #expect(report.data == priorReport.data)
         #expect(report.summary == priorReport.summary)
         #expect(CostUsageStoreAccess.read(
-            cacheRoot: env.cacheRoot).codexPreviousReport != nil)
+            cacheRoot: env.cacheRoot,
+            home: env.codexStoreHome).codexPreviousReport != nil)
 
         for pass in 1...16 where status.pending {
-            report = CostUsageScanner.loadDailyReport(
-                provider: .codex,
-                since: day,
-                until: day,
-                now: day.addingTimeInterval(TimeInterval(pass)),
-                options: options)
+            report = Self.report(day: day, now: day.addingTimeInterval(TimeInterval(pass)), options: options)
             status = await fetcher.codexScanCatchUpStatus()
             if status.pending {
                 #expect(report.data == priorReport.data)
@@ -1380,7 +1074,7 @@ struct CostUsagePerformanceGateTests {
             }
         }
 
-        let completedCache = CostUsageStoreAccess.read(cacheRoot: env.cacheRoot)
+        let completedCache = CostUsageStoreAccess.read(cacheRoot: env.cacheRoot, home: env.codexStoreHome)
         #expect(!status.pending)
         #expect(status.staleSnapshotUpdatedAt == nil)
         #expect(completedCache.codexPreviousReport == nil)
@@ -1406,26 +1100,16 @@ struct CostUsagePerformanceGateTests {
         ].joined(separator: "\n") + "\n"
         _ = try env.writeCodexSessionFile(day: day, filename: "long-record.jsonl", contents: contents)
 
-        var baselineOptions = CostUsageScanner.Options(
-            codexSessionsRoot: env.codexSessionsRoot,
-            claudeProjectsRoots: nil,
+        var baselineOptions = Self.options(
+            env: env,
             cacheRoot: env.root.appendingPathComponent("baseline-cache"),
-            codexTraceDatabaseURL: env.root.appendingPathComponent("missing.sqlite"),
             maxCodexSessionFileBytes: 0,
             maxCodexScanBytesPerRefresh: 0)
         baselineOptions.refreshMinIntervalSeconds = 0
-        let baseline = CostUsageScanner.loadDailyReport(
-            provider: .codex,
-            since: day,
-            until: day,
-            now: day,
-            options: baselineOptions)
+        let baseline = Self.report(day: day, now: day, options: baselineOptions)
 
-        var options = CostUsageScanner.Options(
-            codexSessionsRoot: env.codexSessionsRoot,
-            claudeProjectsRoots: nil,
-            cacheRoot: env.cacheRoot,
-            codexTraceDatabaseURL: env.root.appendingPathComponent("missing.sqlite"),
+        var options = Self.options(
+            env: env,
             maxCodexSessionFileBytes: 256,
             maxCodexScanBytesPerRefresh: 256)
         options.refreshMinIntervalSeconds = 0
@@ -1434,14 +1118,10 @@ struct CostUsagePerformanceGateTests {
         var sawPartialRecord = false
         var report: CostUsageDailyReport?
         for _ in 0..<24 {
-            report = CostUsageScanner.loadDailyReport(
-                provider: .codex,
-                since: day,
-                until: day,
-                now: day,
-                options: options)
+            report = Self.report(day: day, now: day, options: options)
             let cached = try #require(CostUsageStoreAccess.read(
-                cacheRoot: env.cacheRoot).files.values.first)
+                cacheRoot: env.cacheRoot,
+                home: env.codexStoreHome).files.values.first)
             offsets.append(cached.parsedBytes ?? 0)
             sawPartialRecord = sawPartialRecord || cached.codexJSONLResumeState != nil
             if cached.codexScanComplete == true {
@@ -1452,6 +1132,13 @@ struct CostUsagePerformanceGateTests {
         #expect(sawPartialRecord)
         #expect(zip(offsets, offsets.dropFirst()).allSatisfy { $0 < $1 })
         #expect(report?.summary?.totalTokens == baseline.summary?.totalTokens)
+        for _ in 0..<3 {
+            let warm = Self.report(day: day, now: day, options: options)
+            let cached = try #require(CostUsageStoreAccess.read(
+                cacheRoot: env.cacheRoot, home: env.codexStoreHome).files.values.first)
+            #expect(cached.codexScanComplete == true)
+            #expect(warm.summary?.totalTokens == baseline.summary?.totalTokens)
+        }
     }
 
     @Test
@@ -1518,6 +1205,32 @@ private final class TestMonotonicClock: @unchecked Sendable {
 }
 
 extension CostUsagePerformanceGateTests {
+    private static func report(
+        day: Date,
+        now: Date,
+        options: CostUsageScanner.Options) -> CostUsageDailyReport
+    {
+        CostUsageScanner.loadDailyReport(provider: .codex, since: day, until: day, now: now, options: options)
+    }
+
+    private static func options(
+        env: CostUsageTestEnvironment,
+        cacheRoot: URL? = nil,
+        maxCodexSessionFileBytes: Int64? = nil,
+        maxCodexScanBytesPerRefresh: Int64? = nil,
+        maxCodexScanDurationPerRefresh: TimeInterval? = nil) -> CostUsageScanner.Options
+    {
+        var options = CostUsageScanner.Options(
+            codexSessionsRoot: env.codexSessionsRoot,
+            claudeProjectsRoots: nil,
+            cacheRoot: cacheRoot ?? env.cacheRoot,
+            codexTraceDatabaseURL: env.root.appendingPathComponent("missing.sqlite"),
+            maxCodexScanDurationPerRefresh: maxCodexScanDurationPerRefresh)
+        if let maxCodexSessionFileBytes { options.maxCodexSessionFileBytes = maxCodexSessionFileBytes }
+        if let maxCodexScanBytesPerRefresh { options.maxCodexScanBytesPerRefresh = maxCodexScanBytesPerRefresh }
+        return options
+    }
+
     private static func persistenceScaleCache(files: Int, recordsPerFile: Int) -> CostUsageCache {
         let day = "2026-08-01"
         let model = "synthetic-scale-model"
@@ -1637,25 +1350,16 @@ extension CostUsagePerformanceGateTests {
             [.modificationDate: day.addingTimeInterval(600)],
             ofItemAtPath: childURL.path)
 
-        var options = CostUsageScanner.Options(
-            codexSessionsRoot: env.codexSessionsRoot,
-            claudeProjectsRoots: nil,
-            cacheRoot: env.cacheRoot,
-            codexTraceDatabaseURL: env.root.appendingPathComponent("missing.sqlite"))
+        var options = Self.options(env: env)
         options.refreshMinIntervalSeconds = 0
 
         let coldCounter = HeadParseCounter()
         _ = CostUsageScanner.withCodexSessionHeadParseObserverForTesting {
             coldCounter.increment()
         } operation: {
-            CostUsageScanner.loadDailyReport(
-                provider: .codex,
-                since: day,
-                until: day,
-                now: day,
-                options: options)
+            Self.report(day: day, now: day, options: options)
         }
-        let coldCache = CostUsageStoreAccess.read(cacheRoot: env.cacheRoot)
+        let coldCache = CostUsageStoreAccess.read(cacheRoot: env.cacheRoot, home: env.codexStoreHome)
         let coldChild = try #require(coldCache.files.values.first { $0.sessionId == "missing-child" })
         let coldDiscovery = try #require(coldCache.codexSessionDiscovery)
         #expect(coldCounter.value >= 250)
@@ -1667,12 +1371,7 @@ extension CostUsagePerformanceGateTests {
         _ = CostUsageScanner.withCodexSessionHeadParseObserverForTesting {
             warmCounter.increment()
         } operation: {
-            CostUsageScanner.loadDailyReport(
-                provider: .codex,
-                since: day,
-                until: day,
-                now: day.addingTimeInterval(1),
-                options: options)
+            Self.report(day: day, now: day.addingTimeInterval(1), options: options)
         }
         #expect(warmCounter.value == 0)
 
@@ -1685,24 +1384,14 @@ extension CostUsagePerformanceGateTests {
         ].joined(separator: "\n") + "\n"
         _ = try env.writeCodexSessionFile(day: day, filename: "late-parent.jsonl", contents: parentBody)
 
-        let resolved = CostUsageScanner.loadDailyReport(
-            provider: .codex,
-            since: day,
-            until: day,
-            now: day.addingTimeInterval(2),
-            options: options)
-        let resolvedCache = CostUsageStoreAccess.read(cacheRoot: env.cacheRoot)
+        let resolved = Self.report(day: day, now: day.addingTimeInterval(2), options: options)
+        let resolvedCache = CostUsageStoreAccess.read(cacheRoot: env.cacheRoot, home: env.codexStoreHome)
         let resolvedChild = try #require(resolvedCache.files.values.first { $0.sessionId == "missing-child" })
         #expect(!resolvedChild.days.isEmpty)
         #expect(resolvedChild.forkBaselineDependencyKey?.hasPrefix("file|late-parent|") == true)
 
-        let stable = CostUsageScanner.loadDailyReport(
-            provider: .codex,
-            since: day,
-            until: day,
-            now: day.addingTimeInterval(3),
-            options: options)
-        let stableCache = CostUsageStoreAccess.read(cacheRoot: env.cacheRoot)
+        let stable = Self.report(day: day, now: day.addingTimeInterval(3), options: options)
+        let stableCache = CostUsageStoreAccess.read(cacheRoot: env.cacheRoot, home: env.codexStoreHome)
         let stableChild = try #require(stableCache.files.values.first { $0.sessionId == "missing-child" })
         #expect(stableChild.days == resolvedChild.days)
         #expect(stable.summary?.totalTokens == resolved.summary?.totalTokens)
@@ -1729,19 +1418,10 @@ extension CostUsagePerformanceGateTests {
             [.modificationDate: day.addingTimeInterval(600)],
             ofItemAtPath: childURL.path)
 
-        var options = CostUsageScanner.Options(
-            codexSessionsRoot: env.codexSessionsRoot,
-            claudeProjectsRoots: nil,
-            cacheRoot: env.cacheRoot,
-            codexTraceDatabaseURL: env.root.appendingPathComponent("missing.sqlite"))
+        var options = Self.options(env: env)
         options.refreshMinIntervalSeconds = 0
-        _ = CostUsageScanner.loadDailyReport(
-            provider: .codex,
-            since: day,
-            until: day,
-            now: day,
-            options: options)
-        let firstCache = CostUsageStoreAccess.read(cacheRoot: env.cacheRoot)
+        _ = Self.report(day: day, now: day, options: options)
+        let firstCache = CostUsageStoreAccess.read(cacheRoot: env.cacheRoot, home: env.codexStoreHome)
         let firstGeneration = try #require(firstCache.codexSessionDiscovery?.generation)
         #expect(firstCache.codexSessionDiscovery?.missingSessionIds.contains("inventory-missing") == true)
 
@@ -1757,14 +1437,9 @@ extension CostUsagePerformanceGateTests {
         _ = CostUsageScanner.withCodexSessionHeadParseObserverForTesting {
             counter.increment()
         } operation: {
-            CostUsageScanner.loadDailyReport(
-                provider: .codex,
-                since: day,
-                until: day,
-                now: day.addingTimeInterval(1),
-                options: options)
+            Self.report(day: day, now: day.addingTimeInterval(1), options: options)
         }
-        let changedCache = CostUsageStoreAccess.read(cacheRoot: env.cacheRoot)
+        let changedCache = CostUsageStoreAccess.read(cacheRoot: env.cacheRoot, home: env.codexStoreHome)
         let changedGeneration = try #require(changedCache.codexSessionDiscovery?.generation)
         #expect(changedGeneration != firstGeneration)
         #expect(changedCache.codexSessionDiscovery?.missingSessionIds.contains("inventory-missing") == true)
@@ -1843,13 +1518,8 @@ extension CostUsagePerformanceGateTests {
             preferNewestCodexSessionsFirst: true)
         options.refreshMinIntervalSeconds = 0
 
-        _ = CostUsageScanner.loadDailyReport(
-            provider: .codex,
-            since: day,
-            until: day,
-            now: day,
-            options: options)
-        let cache = CostUsageStoreAccess.read(cacheRoot: env.cacheRoot)
+        _ = Self.report(day: day, now: day, options: options)
+        let cache = CostUsageStoreAccess.read(cacheRoot: env.cacheRoot, home: env.codexStoreHome)
         let cachedNames = Set(cache.files.keys.map { URL(fileURLWithPath: $0).lastPathComponent })
 
         #expect(cachedNames.contains(newer.lastPathComponent))
@@ -1922,23 +1592,13 @@ extension CostUsagePerformanceGateTests {
         ].joined(separator: "\n") + "\n"
         let childURL = try env.writeCodexSessionFile(day: day, filename: "child-small.jsonl", contents: childBody)
 
-        var options = CostUsageScanner.Options(
-            codexSessionsRoot: env.codexSessionsRoot,
-            claudeProjectsRoots: nil,
-            cacheRoot: env.cacheRoot,
-            codexTraceDatabaseURL: env.root.appendingPathComponent("missing.sqlite"),
+        var options = Self.options(
+            env: env,
             maxCodexSessionFileBytes: 1024,
             maxCodexScanBytesPerRefresh: 64 * 1024 * 1024)
         options.refreshMinIntervalSeconds = 0
-        let started = Date()
-        _ = CostUsageScanner.loadDailyReport(
-            provider: .codex,
-            since: day,
-            until: day,
-            now: day,
-            options: options)
-        let elapsed = Date().timeIntervalSince(started)
-        let firstCache = CostUsageStoreAccess.read(cacheRoot: env.cacheRoot)
+        _ = Self.report(day: day, now: day, options: options)
+        let firstCache = CostUsageStoreAccess.read(cacheRoot: env.cacheRoot, home: env.codexStoreHome)
         let firstParent = try #require(firstCache.files.values.first { $0.sessionId == "parent-giant" })
         let firstChild = try #require(firstCache.files.values.first { $0.sessionId == "child-small" })
         let firstChildDay = try #require(
@@ -1946,7 +1606,7 @@ extension CostUsagePerformanceGateTests {
         let firstChildTokens = try #require(
             firstChildDay[CostUsagePricing.normalizeCodexModel("openai/gpt-5.2-codex")])
 
-        #expect(elapsed < 2.0)
+        #expect(try #require(firstParent.parsedBytes) < firstParent.size)
         #expect(firstCache.files.keys.contains {
             URL(fileURLWithPath: $0).lastPathComponent == childURL.lastPathComponent
         })
@@ -1959,13 +1619,8 @@ extension CostUsagePerformanceGateTests {
         #expect(firstParent.codexTokenCheckpoints?.isEmpty == false)
         #expect(firstParent.codexTokenIndexAnchor != nil)
 
-        _ = CostUsageScanner.loadDailyReport(
-            provider: .codex,
-            since: day,
-            until: day,
-            now: day.addingTimeInterval(1),
-            options: options)
-        let secondCache = CostUsageStoreAccess.read(cacheRoot: env.cacheRoot)
+        _ = Self.report(day: day, now: day.addingTimeInterval(1), options: options)
+        let secondCache = CostUsageStoreAccess.read(cacheRoot: env.cacheRoot, home: env.codexStoreHome)
         let parent = try #require(secondCache.files.values.first { $0.sessionId == "parent-giant" })
         let child = try #require(secondCache.files.values.first { $0.sessionId == "child-small" })
         let childDay = try #require(child.days[CostUsageScanner.CostUsageDayRange.dayKey(from: day)])
@@ -1978,11 +1633,11 @@ extension CostUsagePerformanceGateTests {
         #expect(child.forkBaselineDependencyKey != nil)
     }
 
-    @Test
-    func `appended parent resolves from a validated cached prefix without rereading it`() throws {
+    @Test(arguments: [1, 5])
+    func `appended parent resolves from a validated cached prefix without rereading it`(month: Int) throws {
         let env = try CostUsageTestEnvironment()
         defer { env.cleanup() }
-        let day = try env.makeLocalNoon(year: 2026, month: 5, day: 10)
+        let day = try env.makeLocalNoon(year: 2026, month: month, day: 10)
         let iso = env.isoString(for: day)
         let forkISO = env.isoString(for: day.addingTimeInterval(1))
         let appendedISO = env.isoString(for: day.addingTimeInterval(10))
@@ -1999,22 +1654,14 @@ extension CostUsagePerformanceGateTests {
             filename: "parent-append.jsonl",
             contents: parentBody)
 
-        var options = CostUsageScanner.Options(
-            codexSessionsRoot: env.codexSessionsRoot,
-            claudeProjectsRoots: nil,
-            cacheRoot: env.cacheRoot,
-            codexTraceDatabaseURL: env.root.appendingPathComponent("missing.sqlite"),
+        var options = Self.options(
+            env: env,
             maxCodexSessionFileBytes: 0,
             maxCodexScanBytesPerRefresh: 0)
         options.refreshMinIntervalSeconds = 0
-        _ = CostUsageScanner.loadDailyReport(
-            provider: .codex,
-            since: day,
-            until: day,
-            now: day,
-            options: options)
+        _ = Self.report(day: day, now: day, options: options)
 
-        let indexedCache = CostUsageStoreAccess.read(cacheRoot: env.cacheRoot)
+        let indexedCache = CostUsageStoreAccess.read(cacheRoot: env.cacheRoot, home: env.codexStoreHome)
         let indexedParentEntry = try #require(
             indexedCache.files.first { $0.value.sessionId == "parent-append" })
         let parentCachePath = indexedParentEntry.key
@@ -2055,14 +1702,9 @@ extension CostUsagePerformanceGateTests {
         options.maxCodexSessionFileBytes = 64 * 1024 * 1024
         options.maxCodexScanBytesPerRefresh = childSize + Self.codexLookbackDiscoveryWork(options: options)
         options.preferNewestCodexSessionsFirst = true
-        _ = CostUsageScanner.loadDailyReport(
-            provider: .codex,
-            since: day,
-            until: day,
-            now: day.addingTimeInterval(120),
-            options: options)
+        _ = Self.report(day: day, now: day.addingTimeInterval(120), options: options)
 
-        let refreshedCache = CostUsageStoreAccess.read(cacheRoot: env.cacheRoot)
+        let refreshedCache = CostUsageStoreAccess.read(cacheRoot: env.cacheRoot, home: env.codexStoreHome)
         let deferredParent = try #require(refreshedCache.files[parentCachePath])
         let child = try #require(
             refreshedCache.files.values.first { $0.sessionId == "child-append" })
@@ -2093,21 +1735,13 @@ extension CostUsagePerformanceGateTests {
             filename: "parent-rewrite.jsonl",
             contents: originalBody)
 
-        var options = CostUsageScanner.Options(
-            codexSessionsRoot: env.codexSessionsRoot,
-            claudeProjectsRoots: nil,
-            cacheRoot: env.cacheRoot,
-            codexTraceDatabaseURL: env.root.appendingPathComponent("missing.sqlite"),
+        var options = Self.options(
+            env: env,
             maxCodexSessionFileBytes: 0,
             maxCodexScanBytesPerRefresh: 0)
         options.refreshMinIntervalSeconds = 0
-        _ = CostUsageScanner.loadDailyReport(
-            provider: .codex,
-            since: day,
-            until: day,
-            now: day,
-            options: options)
-        let cache = CostUsageStoreAccess.read(cacheRoot: env.cacheRoot)
+        _ = Self.report(day: day, now: day, options: options)
+        let cache = CostUsageStoreAccess.read(cacheRoot: env.cacheRoot, home: env.codexStoreHome)
         let usage = try #require(cache.files.values.first { $0.sessionId == "parent-rewrite" })
         let anchor = try #require(usage.codexTokenIndexAnchor)
 

@@ -34,6 +34,37 @@ read_when:
 4. **Optional file log**: enable Debug → Logging → "Enable file logging" to write
    `~/Library/Logs/CodexBar/CodexBar.log` (verbosity defaults to "Verbose")
 
+CLI path diagnostics in **Settings → Debug** load when that pane opens. Startup still captures the login-shell PATH for normal provider commands; the Debug pane waits for that capture before resolving its diagnostic paths.
+
+Debug provider pickers sort by localized display name, with the provider ID breaking ties. Capability filters retain the same members, and selections still use stable provider IDs.
+
+## Plural format validation
+
+Plural references share printf argument positions with ordinary values and star width/precision arguments. For example, `%d: %#@count@` can be translated as `%2$#@count@ (%1$d)`; swapping the count to `%1$#@count@` is invalid even though both arguments are integers. Run `node --test Scripts/test_localization_formats.mjs` for focused validator tests and `node Scripts/check-app-locales.mjs` for the catalogs.
+
+## Localized countdowns
+
+`UsageFormatter.resetCountdownDescription` returns a complete relative phrase. Use `resetCountdownDuration` inside sentences that already include a preposition, such as “Runs out in %@”. Countdown wrappers such as “Regenerates %@” and “Expires %@” receive the complete relative phrase; keep their grammar without repeating its time words. Countdown units come from each language’s existing abbreviated templates; Ukrainian uses `дн.`, `год`, and `хв`, which do not require plural inflection. Keep widget catalogs generated from the app catalogs with `node Scripts/sync-widget-locales.mjs`.
+
+## Swift Toolchain Compatibility
+
+CI builds and tests with Xcode 27 only, on GitHub's `xcode-27` image. Older
+toolchains (the former Xcode 26.3 / macOS 15 compatibility build) are no longer
+verified; the package manifest still declares Swift tools 6.2, but builds with
+older Xcode releases are best effort.
+
+`SettingsMenuPicker` uses the native picker for the official Swift 6.4 / macOS 27 SDK pairing. Older Xcode
+builds retain the menu-backed workaround for disabled picker items when SDK 26 builds run on macOS 27
+(#1904, #1936). The compiler check is a proxy for that paired toolchain, not an SDK-linkage check. Custom
+compiler/SDK combinations need separate validation. Keep the workaround until both SDK 26-linked and
+SDK 27-linked builds have verified interactive, persisted selection.
+
+Usage & Spend measures the ideal width of its time-range and detail pickers. Segmented controls are used when all labels fit; narrower panes use pop-up menus with the same choices and selection bindings. Check the 800-point Settings window with both the default and widest sidebar, and widen it to verify the segmented presentation returns.
+
+Keep large initializer and `#expect` expressions simple: bind intermediate values
+to explicitly typed locals when the type checker struggles. Use
+`ProviderColor(hex:)` for provider colors instead of arithmetic inside spec initializers.
+
 ## Keychain Prompts (Development)
 
 ### First Launch After Fresh Clone
@@ -85,9 +116,11 @@ Key source, test, and packaging paths (not exhaustive):
 CodexBar/
 ├── Sources/CodexBar/          # Main app (SwiftUI + AppKit)
 │   ├── CodexbarApp.swift      # App entry point
-│   ├── StatusItemController*.swift  # Menu bar icon, menu rendering, and actions
-│   ├── UsageStore*.swift      # Usage refresh, caching, widgets, and history
-│   ├── SettingsStore*.swift   # User preferences and config persistence
+│   ├── StatusItem/            # Menu bar icon, menu rendering, and actions
+│   ├── UsageStore/            # Usage refresh, caching, widgets, and history
+│   ├── Settings/              # Preferences panes and config persistence
+│   ├── Menu/                  # Shared menu models, views, charts, and layout
+│   ├── SpendDashboard/        # Usage and spend dashboard
 │   ├── Providers/             # App-side provider settings/runtime glue
 │   └── Resources/             # Assets and localized strings
 ├── Sources/CodexBarCore/      # Shared business logic used by app, CLI, and widgets
@@ -103,6 +136,13 @@ CodexBar/
 ├── TestsLinux/                # Portable and Linux-specific CLI/core tests (target exists on macOS too)
 └── Scripts/                   # Build and packaging scripts
 ```
+
+## Linux CLI linkage
+
+The glibc CLI must not depend on `libxml2`: newer distributions use an incompatible SONAME. Keep
+`FoundationXML` imports and XML parsing under `#if os(macOS)`. Plugin SVG icons fall back to their monogram
+on Linux. CI and release builds run `bash Scripts/check-linux-cli-linkage.sh <CodexBarCLI>` against each glibc
+binary; static musl builds do not have a dynamic dependency table.
 
 ## Common Tasks
 
@@ -130,25 +170,69 @@ See the canonical [provider authoring guide](provider.md#adding-a-new-provider) 
 
 Status-item creation checks the item's saved preferred position and its matching legacy key before assigning the
 autosave name. Malformed, non-finite, non-positive, and out-of-bounds positions are removed; unrelated items are
-untouched. The bound is at least the widest connected display's width in points and retains any larger legacy global
-coordinate bound, plus the existing safety padding. This avoids newly deleting menu-manager parking positions while
-covering wide displays left of the primary screen. When no display bound is available, finite positive positions are preserved.
-The stable autosave name is assigned immediately after `statusItem(withLength:)` and before any `onCreated` setup, so
-provider-item registration never observes the transient `Item-N` identity during callback work. Isolated placement tests
-cover this cleanup without creating status items or changing the user's saved preferences. Passing these tests does
-not establish the cause of a position that changes again after launch; that requires runtime placement evidence.
+untouched, and each removed key is logged. The bound is the widest connected display's width in points plus a
+512-point margin, independent of display arrangement. Finite positive positions are preserved when no display bound
+is available. Unlike the older global-coordinate bound, this also clears menu-manager parking positions beyond that
+range. Preferred-position repair runs on each creation, independently of the one-time hidden-visibility repair flag.
+Items are created with zero length, assigned their stable autosave name, registered, then given variable length.
+Startup, provider vending, and visibility recovery all use this synchronous factory; recovery keeps `codexbar-merged`.
+Dictionary-backed placement tests and a recording item cover cleanup and creation order without creating live status
+items. AppKit exposes no public factory taking an autosave name, so zero-length creation cannot prove how a menu
+manager enumerates an item inside AppKit's factory. These tests also do not establish the writer of a position that
+changes after launch; recurring placement and Bartender UUID behavior still require isolated runtime evidence.
 
-Runtime removal and visibility changes preserve the current saved position if AppKit clears it. This also covers
-status-menu Quit, which removes items before AppKit termination begins. The deterministic tests use in-memory
-defaults; native proof must use a signed, isolated app with a visibly hosted item and exercise removal/recreation,
-hide/show, and removal before termination. This does not diagnose older out-of-range placement reports.
+Runtime removal and visibility changes preserve the current saved position if AppKit clears it. Runtime removal
+hides the item under its stable name, removes it with that name intact, then retires the autosave identity to prevent
+later cleanup from clearing the restored position. This includes startup visibility recovery when Control Center
+has not hosted the items yet: resetting a visible item's name before removal exposes a new automatic identity to
+menu bar managers. Replacement items keep the existing `codexbar-merged` and `codexbar-<provider>` names. During
+`applicationWillTerminate`, removal instead keeps the identity intact: renaming a host immediately before exit can
+leave a blank Control Center slot on macOS 26.6.2. Status-menu Quit requests termination after menu tracking unwinds
+and leaves cleanup to that callback; shutdown detaches menus without hiding or renaming the items before removal.
+The deterministic tests use in-memory defaults, an injected recording status bar, and a hosting probe that misses
+the first startup sample to check recovery and teardown ordering, identity, visibility, and placement restoration.
+They compare already-hosted relaunches with delayed hosting; they do not reproduce Sparkle or Bartender's UUID store.
+Native proof must use a signed, isolated app with visibly hosted
+merged and provider items: record the exact old window IDs, quit normally, confirm those windows disappear, then
+relaunch and check custom positions. Also exercise runtime removal/recreation and hide/show. Unit tests cannot prove
+Control Center host removal or placement after process exit. This does not diagnose older out-of-range placement reports.
 
 ### Run Tests Only
+
+The shell test runners and all Make test targets source `Scripts/test_environment.sh` before launching Swift.
+The Linux CI test step sources it too. It removes exported variables whose names contain `TOKEN`, `KEY`, `SECRET`,
+`PASSWORD`, `PASSWD`, `WEBHOOK`, `CREDENTIAL`, `COOKIE`, `PRIVATE`, or `_PAT`, ignoring case. Explicit non-secret
+exceptions preserve `CODEXBAR_ALLOW_TEST_KEYCHAIN_ACCESS`, `CODEXBAR_SUPPRESS_TEST_KEYCHAIN_ACCESS`,
+`CODEXBAR_DISABLE_KEYCHAIN_ACCESS`, and `CODEXBAR_USE_LOCAL_SWEETCOOKIEKIT`. Standard build and loader search paths
+(`LD_LIBRARY_PATH`, `DYLD_LIBRARY_PATH`, `DYLD_FRAMEWORK_PATH`, `LIBRARY_PATH`, and `PKG_CONFIG_PATH`) are also preserved:
+their `_PATH` suffix otherwise matches `_PAT`. Other matching variables, including `CODEXBAR_*` credentials, are removed.
+Use synthetic dictionaries or set synthetic sentinels inside fixtures; never depend on inherited real credentials.
+For direct `swift test`, source the script in a Bash subshell first. This does not authorize live account tests.
+
+`make test`, `make test-fast`, and `make test-skip-build` also give test discovery and execution a temporary
+`HOME` and `CFFIXED_USER_HOME`, removed when the invocation ends. This keeps incidental default cost-store
+access out of the developer's cache. Direct `swift test` callers must provide their own isolated home.
+
+`@ProcessEnvironment` provides count-only descriptions and reflection for stored process-environment dictionaries
+throughout the app, CLI, provider contexts, and session scanners. Use it on every stored environment, including
+captured configuration structs and optional dictionaries. Optional storage preserves `nil` versus an empty map;
+equality still compares the original contents. Keep formerly immutable properties `private(set)`.
+Explicit dictionary access still returns the original values for provider/subprocess use; never log that dictionary.
+Harness scrubbing remains essential and does not replace a review of debug output before sharing it.
+
+`ProcessEnvironmentStorageTests` scans shipped Swift in `Sources/` and `WidgetExtension/` for environment-named
+dictionary declarations (including optional, multiline, and `Dictionary<String, String>` spellings). This lexical
+tripwire checks locals too; its exact-source allowlist documents only transient dictionaries and rejects stale or
+duplicate exceptions. Computed getters and function parameters are not storage. Inferred types, aliases, differently
+named dictionaries, and explicit dictionary logging still require code review; this is not a Swift dataflow analyzer.
 
 Lint tools are installed at repository-pinned versions by `Scripts/install_lint_tools.sh`, with archive checksums
 verified before installation. TypeScript 7 installs its native package for the running Node platform and architecture
 (including Rosetta). Plugin typechecking uses only its declared libraries and source declarations, so unrelated
 ancestor `node_modules/@types` packages do not affect the result. SwiftFormat targets the package's Swift 6.2 floor.
+
+`make check` and `make lint` use the portable `lint-linux` checks on Linux. On macOS, they run the full
+`lint` checks, including app localization, the AppleScript installer regression, and SwiftFormat.
 
 ```bash
 make test
@@ -170,6 +254,9 @@ existing binaries. No framework search-path override is added.
 `make test` remains the complete sharded path. Measured expensive suites run in their own groups, retaining all
 selections and their deadlines while avoiding whole-batch retries. Apple-Silicon macOS CI includes the CLI entry suite;
 the former Intel-runner exclusion is retired.
+
+Ordinary settings fixtures use an instance-owned Keychain access policy, including direct `SettingsStore`
+initializers. Tests that deliberately exercise the process-wide gate must explicitly inject `.live` and restore it.
 
 Claude OAuth gate tests use `ClaudeOAuthDefaultsFixtures()` so each test case owns an in-memory preferences store.
 Keep reset, expiry, and persisted-key assertions inside that scope; nested tasks inherit it, detached tasks do not.
@@ -260,7 +347,42 @@ Menu fixtures use `enableTestProviders` to arrange their initial provider select
 already-correct config entries. The real setter still handles changed flags and selected-provider cleanup. Keep
 provider-toggle actions under test on the production setter; the fixture helper is for setup before observing changes.
 
+### Subprocess timeout fixtures
+
+`SubprocessRunner` shares the direct `SpawnedProcessGroup` launcher with PTY/pipe probes. Child exit is observed
+with `waitid`/`waitpid`, independently of output EOF. Swift Foundation's Linux `Process` passes a lifecycle socket
+into its child; an inheriting sibling or descendant can keep it open after the command exits and cause false
+timeouts. The shared launcher closes unrelated descriptors, while preserving explicit stdin and working directories.
+Owned waiter threads keep blocking `waitid` calls off the timeout worker pool. Timeout/cancellation cleanup reserves
+the unreaped leader through escalation, so its process-group ID cannot be reused while descendants are terminated.
+
+Port-discovery policy tests inject lsof results and errors instead of racing shell startup against a short deadline.
+The injected runner checks the executable, arguments, and forwarded budget, and yields a fixed amount of work;
+CLI readiness advances its synthetic clock with discovery attempts. The Linux listener test still reads real procfs.
+
+Ownership timeout fixtures use the task-local `SubprocessRunner.scheduleTimeout` seam to retain the real termination
+handler and fire it only after the child acknowledges readiness. The scheduler records callbacks without blocking
+a queue or cooperative executor. Success and nonzero-exit fixtures disable the command timer; suite deadlines and
+readiness/cleanup watchdogs guard hangs. Real timer tests hold stdin open in `cat`, so natural completion cannot
+mask a missing timeout. Production timer scheduling and termination budgets are unchanged.
+CLI print timeout/cancellation tests use the same scheduler and PID readiness gate for both version-probe and
+print-report phases; their held child has no natural expiry that could conceal missing termination.
+
 ### Cost scanner CPU regressions
+
+Claude request reconciliation accepts an initial printable ASCII byte as proof that an identifier is not blank; other inputs keep Foundation's whitespace predicate. The original identifier bytes, duplicate winners, and provider scoping are unchanged. `CostUsageClaudeIdentityWorkTests` pins Foundation trim counts and checks whitespace, Unicode, and empty identities against the original predicate.
+
+Claude projects with one conversation reuse its report instead of repricing the same rows again. Projects with multiple conversations still aggregate in reconciled row order. `CostUsageClaudeSessionProjectTests` pins the repricing count on a changed refresh containing both shapes and checks their partition of the native report.
+
+Native cache loads decode each file's saved details once, at cache conversion, rather than decoding its request ledger again just to admit usage rows. The read-work counter guards this per-file decode count. Malformed details still exclude the file from the restored cache, and persisted row counts remain intact. Storage-only changes do not alter the parser hash or invalidate existing accounting.
+
+Cost marker searches compare exact UTF-8 bytes with bounded libc `memchr` and `memcmp` calls.
+Both buffers remain borrowed during the search, and candidate starts stop at the last position
+where the complete needle fits. Empty needles retain Foundation's `Data.range(of:)` behavior.
+`CostUsageAsciiSearchTests` compares results with Foundation, including nonzero-index data views,
+binary bytes, Unicode, repeated prefixes, and matches at the buffer boundary.
+JSON decoding, parser classification, and resumable scan state keep their existing paths.
+The parser-hash change retains `3f88178bf03ad704` as a tested compatible native-store predecessor.
 
 `CostUsageJsonl` finds complete physical LF spans with bounded libc `memchr` on Darwin, Glibc, and
 Musl, using the same span algorithm with scalar LF search elsewhere. Borrowed pointers stay inside
@@ -360,6 +482,12 @@ semantics remain unchanged. Published `494eee446bb2e5f9` is a tested compatible 
 predecessors and store receipt logic remain intact. Pi/OMP pricing keys include this hash and therefore
 reparse once under the existing invalidation contract, also tested with and without a catalog.
 
+Claude project and session attribution lives only in `*Claude*` scanner files: the parser records each
+session's first `cwd` per transcript in `CostUsageClaudeCache.sourceProjectPaths`, and
+`CostUsageScanner+ClaudeProjects.swift` projects the reconciled rows by session and project. Those files are
+excluded from the Codex parser hash, so `Scripts/regenerate-codex-parser-hash.sh --check` stays green and Pi/OMP
+caches do not reparse. The Claude cache schema bump to 6 rebuilds Claude/Vertex caches once.
+
 A second optimized synthetic check against main `354191af9` used three fresh-cache scans per provider
 with 32–128 KiB text bodies. Median CPU decreased by 3–18% across Claude/Vertex cases (the 3% case is
 small); a separate long-provider-string stress case decreased by 73–75%. The isolated decoded metadata
@@ -413,8 +541,8 @@ launch-count, isolation, and stale-artifact assertions remain independent of the
 Ordinary tests deny Codex credential-file access at the Codex-owned I/O boundaries, before reads,
 existence probes, or writes. Detection uses the actual process name/environment, independently of
 the credential environment under test. `HOME`, `CODEX_HOME`, `XDG_DATA_HOME`, and
-`CODEXBAR_ALLOW_TEST_KEYCHAIN_ACCESS` do not authorize files. The disabled live-account test remains
-disabled; neither `LIVE_TEST` nor Keychain permission alone bypasses this boundary.
+`CODEXBAR_ALLOW_TEST_KEYCHAIN_ACCESS` do not authorize files. Neither live-test flags nor Keychain
+permission alone bypass this boundary.
 
 Use `CodexCredentialFileAccess.withFixtureScope(.init(files: [...], roots: [...]))` for an explicitly
 owned fixture. Synchronous and asynchronous forms restore the previous scope on return or throw.
@@ -474,15 +602,31 @@ factory tests; exclude those when running a nonpersistent-only focused check.
 
 ### CI Aggregate Contract
 
+`make check` and portable CI lint run `node Scripts/check-package-resolved.mjs` and its synthetic regression tests
+(`node --test Scripts/test_package_resolved.mjs`). This offline, read-only check compares every package identity,
+revision, and version in the root and widget workspace `Package.resolved` files, including missing or extra pins.
+Pin order and workspace-specific `originHash` values do not affect the comparison. After changing dependencies,
+resolve the widget workspace from the repository root and commit both resolved files together:
+
+```bash
+xcodebuild -resolvePackageDependencies -project WidgetExtension/CodexBarWidgetExtension.xcodeproj
+```
+
+The check names each drifted package and prints this repair command before packaging can fail with an out-of-date
+resolved file when automatic resolution is disabled.
+
 The `lint-build-test` check in `.github/workflows/ci.yml` keeps its existing name and requires successful lint,
-change detection, and the full `build-linux-cli` glibc matrix (x86_64 and ARM64 build, tests, and smoke checks).
-Glibc Linux has no path or draft skip: failure, cancellation, skipped, empty, missing, or unknown matrix results
-fail verification. macOS tests and the musl build may skip only when their path gates allow it; required macOS
+change detection, and the full `build-linux-cli` glibc matrix (x86_64 and ARM64 build, tests, and smoke checks)
+when the shared macOS/Linux path gate requires it. Both platforms use the same docs/site allowlist; source,
+test, widget, and workflow paths always require builds, including Markdown resources and fixtures. Linux has
+no draft deferral. Only `required=true / result=success` or `required=false / result=skipped` passes; failure,
+cancellation, missing or unknown values, and unexpected skips or executions fail verification.
+The musl build retains its separate path gate; required macOS
 tests deferred for a draft still leave the aggregate incomplete. Whole-workflow cancellation retains the existing
 `always() && !cancelled()` condition, so the verifier does not run in that case.
 
-`Scripts/test_ci_path_gate.sh` checks these result combinations and the workflow's Linux dependency and eighth
-verifier argument. `CodexBarLinuxTests` includes the portable `AntigravityLocalhostSessionLifetimeTests` suite on
+`Scripts/test_ci_path_gate.sh` checks these result combinations, shared path decisions, and the workflow's Linux
+dependency, condition, and verifier arguments. `CodexBarLinuxTests` includes the portable `AntigravityLocalhostSessionLifetimeTests` suite on
 both macOS and Linux. It checks session reuse and concurrent synthetic loopback failures without credentials;
 this coverage does not establish or fix the cause of Linux dispatch crashes.
 
@@ -503,17 +647,50 @@ swiftlint --strict
 
 ## Distribution
 
+### Allocator policy
+
+The packaged app sets `LSEnvironment.MallocLargeCache=0` before LaunchServices starts it. On recent xzone
+allocators (macOS 26.3 and later published sources), this disables huge-allocation caching and deferred
+reclamation of freed large, tiny, and small storage. Three paired synthetic whole-app runs on macOS 27 reduced
+mean refresh/settled physical footprint by 38%/36%, with less than 1% additional busy CPU. This reduces freed
+allocator storage; it does not establish or fix every memory-growth report.
+
+`MallocLargeCache` is an undocumented Apple allocator control whose meaning varies by OS. On macOS 14/15,
+and the magazine path in 26.0, it only disables the large last-free cache; 26.0's xzone initializer does not
+read it. Those older runtimes have not been benchmarked. Recheck the policy when updating the SDK or OS baseline.
+
+malloc reads the policy before `main`; the app then removes the variable before constructing provider environments,
+so provider CLIs and the HTTP helper retain their normal allocator policy. The separately launched widget has no
+override. Sparkle relaunches through LaunchServices. Direct binary execution does not apply `LSEnvironment`;
+explicitly pass `MallocLargeCache=0` when reproducing the packaged allocator policy from a shell.
+
 ### Local Development Build
 ```bash
 ./Scripts/package_app.sh
 # Creates: CodexBar.app with ad-hoc signing by default
 ```
 
+For an identity-signed package, set `CODEXBAR_SIGNING=identity` and `APP_IDENTITY` to an installed Developer ID Application signing
+identity's full name, unique name substring, or SHA-1 certificate hash. Packaging resolves it through
+`security find-identity -p codesigning -v`, derives the Team ID from the selected identity, and signs with that
+certificate's hash. A missing or ambiguous match, a certificate other than Developer ID Application with a ten-character Team ID, or a conflicting
+`APP_TEAM_ID` fails before entitlements are generated. Self-signed and Apple Development/Distribution certificates are not supported by this
+path; use ad-hoc packaging or a Developer ID Application identity. Developer ID names carry a Team ID, whereas
+development certificate names can carry a personal ID. Explicit identity selections are also validated in LLDB builds.
+
+App and widget entitlements use the resolved team. Only upstream-team identity-signed release builds embed the
+upstream provisioning profile and CloudKit entitlements; other teams package without those upstream resources.
+Widget build failures and timestamp/signature failures still fail packaging. The sandboxed launch smoke check is
+retained; the existing `CODEXBAR_SKIP_LAUNCH_SMOKE=1` override explicitly reports that it skipped validation.
+
 ### Release Build (Notarized)
 ```bash
 ./Scripts/sign-and-notarize.sh
 # Creates: CodexBar-<version>.zip and CodexBar-<version>.dSYM.zip
 ```
+
+`sign-and-notarize.sh` honors `APP_IDENTITY` and passes the same selection to packaging; it defaults to the upstream
+Developer ID. Timestamping and hardened runtime remain required for all identity-signed releases.
 
 See `docs/RELEASING.md` for full release process.
 
@@ -575,3 +752,92 @@ defaults delete com.steipete.codexbar debugMainThreadHangWatchdog
 - Parallel provider fetches
 - First failure can be suppressed when prior data exists
 - WidgetKit snapshot for macOS widgets
+
+### macOS direct test groups
+
+`make test` remains serial by default. Invoke
+`./Scripts/test.sh --direct-workers 4` to request up to eight isolated group workers locally.
+SwiftPM still builds and discovers the complete inventory. Before launch, the adapter enumerates
+both XCTest and Swift Testing using the selected Xcode toolchain helpers and requires an exact
+inventory match, including duplicate detection. An inventory mismatch fails the run before any
+group executes. Local runs with missing helpers, unsupported toolchains, or Linux retain the serial
+SwiftPM path with a diagnostic. On CI, requesting direct workers requires a verified direct runtime:
+capability failures also fail the job instead of falling back to serial execution.
+
+Hosted macOS CI runs the complete inventory with two direct workers on one `xcode-27` (Xcode 27)
+runner, retaining the 75-minute test step and 90-minute job limits. All groups are required:
+discovery, admission, helper crashes, unrecovered timeouts and test failures fail the job. Group size remains
+eight with a 120-second suite timeout and no retries for ordinary test failures. Timed-out groups retain
+the existing isolated-selection retry policy; each retry has its own deadline. Three independent
+hosted complete-inventory runs validated this mode before enabling it.
+Both serial and direct modes print ordered selection groups and timing summaries.
+Discovery-home cleanup unmounts volumes Xcode mounted beneath that temporary home before deleting it,
+without following symlinks. Unmount, traversal, and deletion errors still fail discovery.
+
+Each macOS job restores a compiled SwiftPM cache bound to its toolchain, SDK, architecture,
+package state and build scripts/options. The helper verifies tracked input contents and permissions
+before restoring unchanged file timestamps. Changed contents invalidate preserved or backdated
+timestamps; added/deleted package paths or changed package symlink targets require clean products.
+Missing, invalid or unverifiable metadata also cleans products before rebuilding. Symlink payloads
+are checked without following them; reuse requires each package link to name a regular tracked file
+in both snapshots, whose contents are verified separately. External, untracked, chained and directory
+targets, including noncanonical paths that could conceal a symlink ancestor, require clean products
+without reading or modifying the target. Only successful main jobs with a clean tracked tree
+save new snapshots, and cleanup keeps one snapshot per active lane and deletes retired lanes. The first main run seeds the cache;
+a cache miss or a changed input graph still requires a cold build.
+
+The adapter includes both public and private platform framework search paths and disables Swift
+Testing during XCTest discovery, matching SwiftPM's launcher. Probe failures print the helper,
+exit status or signal, and redacted stdout/stderr. On CI, signal failures also wait up to five
+seconds for fresh helper crash reports in the original and temporary homes. The workflow collects
+fresh test crash reports again after failures in the required full test job. Credential
+values and local home identities are redacted; unrelated process reports are excluded.
+
+Each group has a fresh process and temporary `HOME` and `CFFIXED_USER_HOME`, with the existing credential
+and session-file isolation, Keychain suppression, timeout, retry, and descendant cleanup.
+Async process fixtures should use `ProcessExitRelease.afterExit` after signaling a Foundation child,
+instead of blocking a cooperative executor in `waitUntilExit()`. PTY setup tests should keep the child
+alive until its output is observed; Darwin can discard unread output when the last slave descriptor closes.
+The TTY runner retains its slave descriptor until it has harvested output after child exit, then closes it
+before checking EOF. The fast-exit regression waits for child exit before the first read, without a timed delay.
+Compare working directories after resolving symlinks.
+
+Synchronous version and shell fixtures inject the exit wait or polling clock. Advance a timeout only after
+fixture readiness; wait for captured output before exercising inherited-pipe draining. Publish descendant
+PID files atomically and keep helpers alive until signaled, so startup speed cannot select the result.
+The version coalescing fixture releases its probe after every competing caller reaches the pending result;
+these blocking fixtures use XCTest and dedicated threads, outside Swift's cooperative pool.
+CLI config command tests use an infinite subprocess deadline with a suite cancellation watchdog and the
+runner's process containment. Production command deadlines and termination grace periods stay unchanged.
+
+Detached SIGTERM-ignoring fixtures use `KiroProcessTestSupport` to watch the test process with kqueue
+`NOTE_EXIT`, with a 120-second backstop. Watch the test process rather than a short-lived fixture parent;
+heartbeat loops also retain an absolute deadline so they cannot wait forever while the owner remains alive.
+Test output is buffered per group. A direct runtime failure after execution begins fails the run;
+it does not silently rerun the suite through a different runtime. This opt-in adapter depends on
+SwiftPM's toolchain helper contract and needs compatibility validation when updating Xcode.
+
+`--swift-command /path/to/swift-wrapper` works when the wrapper forwards `-print-target-info`
+unchanged to the selected Xcode Swift compiler and supports `build --show-bin-path`. The runner
+queries the wrapper's products directory; a different compiler/target or command prefix arguments
+are rejected (local serial fallback, CI failure). For a host requiring the native build backend,
+use the same wrapper for serial and direct comparisons:
+
+```bash
+#!/bin/bash
+set -euo pipefail
+case "${1:-}" in
+  test|build)
+    subcommand="$1"
+    shift
+    exec /usr/bin/xcrun swift "$subcommand" --build-system native --jobs 4 -Xswiftc -gnone "$@"
+    ;;
+  *) exec /usr/bin/xcrun swift "$@" ;;
+esac
+```
+
+Save it as an executable file, then invoke
+`./Scripts/test.sh --swift-command /path/to/swift-wrapper --direct-workers 4`.
+Wrappers may add build options; test-selection or runtime-environment changes inside a wrapper
+cannot be reproduced by direct launch and are unsupported. Live/opt-in tests remain disabled by
+their existing test conditions; this flag does not enable them.

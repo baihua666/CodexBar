@@ -6,13 +6,6 @@ struct GrokProviderImplementation: ProviderImplementation {
     let id: UsageProvider = .grok
 
     @MainActor
-    func observeSettings(_ settings: SettingsStore) {
-        _ = settings.grokUsageDataSource
-        _ = settings.grokCookieSource
-        _ = settings.grokCookieHeader
-    }
-
-    @MainActor
     func sourceMode(context: ProviderSourceModeContext) -> ProviderSourceMode {
         context.settings.grokUsageDataSource
     }
@@ -63,7 +56,7 @@ struct GrokProviderImplementation: ProviderImplementation {
                 allowsOff: true,
                 subtitles: {
                     .init(
-                        auto: L("Automatic imports grok.com cookies from Chrome."),
+                        auto: L("Automatic imports browser cookies."),
                         manual: L("Paste a Cookie header from %@.", "a grok.com request"),
                         off: L("%@ cookies are disabled.", "Grok"))
                 },

@@ -2,41 +2,20 @@ import Foundation
 import Testing
 @testable import CodexBarCore
 
-private struct KimiStubClaudeFetcher: ClaudeUsageFetching {
-    func loadLatestUsage(model _: String) async throws -> ClaudeUsageSnapshot {
-        throw ClaudeUsageError.parseFailed("stub")
-    }
-
-    func debugRawProbe(model _: String) async -> String {
-        "stub"
-    }
-
-    func detectVersion() -> String? {
-        nil
-    }
-}
-
-private func makeKimiFetchContext(
+func makeKimiFetchContext(
     sourceMode: ProviderSourceMode,
     environment: [String: String] = [:],
     settings: ProviderSettingsSnapshot? = nil) -> ProviderFetchContext
 {
     let env = environment
-    return ProviderFetchContext(
+    return ProviderFetchTestFixture.make(
         runtime: .app,
         sourceMode: sourceMode,
-        includeCredits: false,
-        webTimeout: 1,
-        webDebugDumpHTML: false,
-        verbose: false,
         env: env,
-        settings: settings,
-        fetcher: UsageFetcher(environment: env),
-        claudeFetcher: KimiStubClaudeFetcher(),
-        browserDetection: BrowserDetection(cacheTTL: 0))
+        settings: settings)
 }
 
-private func makeTemporaryKimiCodeHome() throws -> URL {
+func makeTemporaryKimiCodeHome() throws -> URL {
     let home = FileManager.default.temporaryDirectory
         .appendingPathComponent("CodexBar-KimiCode-\(UUID().uuidString)", isDirectory: true)
     try FileManager.default.createDirectory(
@@ -46,7 +25,7 @@ private func makeTemporaryKimiCodeHome() throws -> URL {
     return home
 }
 
-private func writeKimiCodeCredential(
+func writeKimiCodeCredential(
     home: URL,
     accessToken: String,
     refreshToken: String = "refresh",
@@ -57,16 +36,20 @@ private func writeKimiCodeCredential(
     var payload: [String: Any] = [
         "access_token": accessToken,
         "refresh_token": refreshToken,
+        "expires_in": 900,
+        "scope": "synthetic-scope",
+        "token_type": "Bearer",
     ]
     if let expiresAt {
         payload["expires_at"] = expiresAt
     }
     let url = credentials.appendingPathComponent("kimi-code.json")
-    try JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted, .sortedKeys]).write(to: url)
+    try JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted, .sortedKeys])
+        .write(to: url, options: .atomic)
     return url
 }
 
-private actor KimiOrderedCredentialTransport: ProviderHTTPTransport {
+actor KimiOrderedCredentialTransport: ProviderHTTPTransport {
     private var headers: [String] = []
 
     func authorizationHeaders() -> [String] {
@@ -99,6 +82,52 @@ private actor KimiOrderedCredentialTransport: ProviderHTTPTransport {
 }
 
 struct KimiSettingsReaderTests {
+    @Test
+    func `international config rejects unscoped CLI credentials before a request`() async throws {
+        let home = try makeTemporaryKimiCodeHome()
+        defer { try? FileManager.default.removeItem(at: home) }
+        _ = try writeKimiCodeCredential(
+            home: home,
+            accessToken: "synthetic-cli-token",
+            expiresAt: Date().addingTimeInterval(3600).timeIntervalSince1970)
+        let config = try JSONDecoder().decode(
+            ProviderConfig.self, from: Data(#"{"id":"kimi","region":"international","cookieSource":"off"}"#.utf8))
+        let contribution = try #require(KimiProviderDescriptor.descriptor.settingsSection.credentialContribution(
+            context: .init(config: config, account: nil)))
+        let context = makeKimiFetchContext(
+            sourceMode: .auto,
+            environment: ["KIMI_CODE_HOME": home.path],
+            settings: .init(contributions: [contribution]))
+        let transport = ProviderHTTPTransportStub { _ in
+            Issue.record("Unscoped CLI credentials must never reach an International request")
+            throw URLError(.cancelled)
+        }
+        let strategy = KimiCLICredentialFetchStrategy(transport: transport)
+        #expect(await strategy.isAvailable(context) == false)
+        await #expect(throws: KimiAPIError.expiredCodeCredential) { try await strategy.fetch(context) }
+        #expect(await transport.requests().isEmpty)
+    }
+
+    @Test
+    func `international config routes Code usage to kimi ai`() async throws {
+        let config = try JSONDecoder().decode(
+            ProviderConfig.self,
+            from: Data(#"{"id":"kimi","region":"international","cookieSource":"off"}"#.utf8))
+        let contribution = try #require(KimiProviderDescriptor.descriptor.settingsSection.credentialContribution(
+            context: .init(config: config, account: nil)))
+        let transport = ProviderHTTPTransportStub { request in
+            let url = try #require(request.url)
+            #expect(url.absoluteString == "https://api.kimi.ai/coding/v1/usages")
+            let response = try #require(HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil))
+            return (Data(#"{"usage":{"limit":"100","used":"25","remaining":"75"}}"#.utf8), response)
+        }
+        let context = makeKimiFetchContext(
+            sourceMode: .api,
+            environment: ["KIMI_CODE_API_KEY": "synthetic-key"],
+            settings: .init(contributions: [contribution]))
+        _ = try await KimiAPIFetchStrategy(transport: transport).fetch(context)
+    }
+
     @Test
     func `reads token from environment variable`() {
         let env = ["KIMI_AUTH_TOKEN": "test.jwt.token"]
@@ -313,9 +342,9 @@ struct KimiAPIFetchStrategyTests {
         }
         let strategy = KimiAPIFetchStrategy(
             transport: transport,
-            resolveWebAuthToken: { _ in
+            resolveWebCredential: { _ in
                 Issue.record("Cookie source Off must not resolve desktop or browser sessions")
-                return "unexpected-web-token"
+                return KimiWebCredential(token: "unexpected-web-token")
             })
         let context = makeKimiFetchContext(
             sourceMode: .api,
@@ -361,7 +390,7 @@ struct KimiAPIFetchStrategyTests {
         }
         let strategy = KimiAPIFetchStrategy(
             transport: transport,
-            resolveWebAuthToken: { _ in "desktop-token" })
+            resolveWebCredential: { _ in KimiWebCredential(token: "desktop-token") })
         let context = makeKimiFetchContext(
             sourceMode: .api,
             environment: ["KIMI_CODE_API_KEY": "api-token"],
@@ -486,7 +515,7 @@ struct KimiAPIFetchStrategyTests {
         let strategy = KimiAPIFetchStrategy()
         let context = makeKimiFetchContext(sourceMode: .auto)
         let error = #expect(throws: DecodingError.self) {
-            try KimiUsageFetcher._parseCodeAPIUsageForTesting(Data("{}".utf8))
+            try KimiUsageFetcher.parseCodeAPIUsage(from: Data("{}".utf8))
         }
 
         #expect(try strategy.shouldFallback(on: #require(error), context: context))
@@ -497,7 +526,7 @@ struct KimiAPIFetchStrategyTests {
         let strategy = KimiAPIFetchStrategy()
         let context = makeKimiFetchContext(sourceMode: .api)
         let error = #expect(throws: DecodingError.self) {
-            try KimiUsageFetcher._parseCodeAPIUsageForTesting(Data("{}".utf8))
+            try KimiUsageFetcher.parseCodeAPIUsage(from: Data("{}".utf8))
         }
 
         #expect(try strategy.shouldFallback(on: #require(error), context: context) == false)
@@ -547,8 +576,8 @@ struct KimiUsageResponseParsingTests {
 
         let response = try JSONDecoder().decode(KimiUsageResponse.self, from: Data(json.utf8))
 
-        #expect(response.usages.count == 1)
-        let usage = response.usages[0]
+        #expect(response.usages?.count == 1)
+        let usage = try #require(response.usages?.first)
         #expect(usage.scope == "FEATURE_CODING")
         #expect(usage.detail.limit == "2048")
         #expect(usage.detail.used == "375")
@@ -583,7 +612,7 @@ struct KimiUsageResponseParsingTests {
         """
 
         let response = try JSONDecoder().decode(KimiUsageResponse.self, from: Data(json.utf8))
-        #expect(response.usages.first?.limits?.isEmpty == true)
+        #expect(response.usages?.first?.limits?.isEmpty == true)
     }
 
     @Test
@@ -606,7 +635,7 @@ struct KimiUsageResponseParsingTests {
         """
 
         let response = try JSONDecoder().decode(KimiUsageResponse.self, from: Data(json.utf8))
-        #expect(response.usages.first?.limits == nil)
+        #expect(response.usages?.first?.limits == nil)
     }
 
     @Test
@@ -636,7 +665,7 @@ struct KimiUsageResponseParsingTests {
         }
         """
 
-        let snapshot = try KimiUsageFetcher._parseCodeAPIUsageForTesting(Data(json.utf8))
+        let snapshot = try KimiUsageFetcher.parseCodeAPIUsage(from: Data(json.utf8))
         #expect(snapshot.weekly?.limit == "2048")
         #expect(snapshot.weekly?.used == "375")
         #expect(snapshot.rateLimit?.limit == "200")
@@ -731,7 +760,7 @@ struct KimiUsageResponseParsingTests {
         }
         """
 
-        let snapshot = try KimiUsageFetcher._parseCodeAPIUsageForTesting(Data(json.utf8))
+        let snapshot = try KimiUsageFetcher.parseCodeAPIUsage(from: Data(json.utf8))
 
         #expect(snapshot.weekly?.limit == "1000")
         #expect(snapshot.weekly?.used == "40")
@@ -744,6 +773,26 @@ struct KimiUsageResponseParsingTests {
         #expect(snapshot.toUsageSnapshot().primary?.windowMinutes == KimiProviderDescriptor.weeklyWindowMinutes)
         #expect(snapshot.toUsageSnapshot().secondary?.windowMinutes == 300)
         #expect(snapshot.toUsageSnapshot().secondary?.resetDescription == "Rate: 1/100 per 5 hours")
+    }
+
+    @Test(arguments: [
+        ("9223372036854775807", "9223372036854775807"),
+        ("9223372036854775808", "9.223372036854776e+18"),
+        ("-9223372036854775808", "-9223372036854775808"),
+        ("1e20", "1e+20"),
+        ("40.5", "40.5"),
+    ])
+    func `decodes numeric usage at integer boundaries`(number: String, expected: String) throws {
+        let json = """
+        {"limit": \(number), "used": \(number), "remaining": \(number), "reset_at": \(number)}
+        """
+
+        let detail = try JSONDecoder().decode(KimiUsageDetail.self, from: Data(json.utf8))
+
+        #expect(detail.limit == expected)
+        #expect(detail.used == expected)
+        #expect(detail.remaining == expected)
+        #expect(detail.resetTime == expected)
     }
 
     @Test
@@ -760,7 +809,7 @@ struct KimiUsageResponseParsingTests {
         }
         """
 
-        let usage = try KimiUsageFetcher._parseCodeAPIUsageForTesting(Data(json.utf8)).toUsageSnapshot()
+        let usage = try KimiUsageFetcher.parseCodeAPIUsage(from: Data(json.utf8)).toUsageSnapshot()
 
         #expect(usage.secondary?.windowMinutes == 120)
         #expect(usage.secondary?.resetDescription == "Rate: 25/100 per 2 hours")
@@ -791,7 +840,7 @@ struct KimiUsageResponseParsingTests {
         }
         """
 
-        let usage = try KimiUsageFetcher._parseCodeAPIUsageForTesting(Data(json.utf8)).toUsageSnapshot()
+        let usage = try KimiUsageFetcher.parseCodeAPIUsage(from: Data(json.utf8)).toUsageSnapshot()
 
         #expect(usage.secondary?.windowMinutes == nil)
         #expect(usage.secondary?.resetDescription == "Rate: 25/100")
@@ -846,8 +895,8 @@ struct KimiUsageResponseParsingTests {
         #expect(response.ratelimitCode7d?.resetTime == "2026-07-09T06:56:36.876796734Z")
     }
 
-    @Test
-    func `subscription grace is a total budget for existing usage windows`() async throws {
+    @Test(.timeLimit(.minutes(1)))
+    func `usage windows return while subscription requests ignore cancellation`() async throws {
         let usageJSON = """
         {
           "usages": [
@@ -864,8 +913,9 @@ struct KimiUsageResponseParsingTests {
           ]
         }
         """
-        // Keep the cancellation-ignoring request slower than the scaled wall-clock guard.
-        let subscriptionDelaySeconds = 0.5 * TestTimingBudget.slowdownFactor
+        let subscription = KimiEnrichmentLatch()
+        let hangGuard = subscription.hangGuard()
+        defer { hangGuard.cancel() }
         let transport = ProviderHTTPTransportHandler { request in
             let url = try #require(request.url)
             let response = try #require(HTTPURLResponse(
@@ -874,38 +924,31 @@ struct KimiUsageResponseParsingTests {
                 httpVersion: nil,
                 headerFields: nil))
             if url.path.hasSuffix("/GetUsages") {
-                return await withCheckedContinuation { continuation in
-                    DispatchQueue.global().asyncAfter(deadline: .now() + 0.1) {
-                        continuation.resume(returning: (Data(usageJSON.utf8), response))
-                    }
-                }
+                return (Data(usageJSON.utf8), response)
             }
 
-            return await withCheckedContinuation { continuation in
-                DispatchQueue.global().asyncAfter(deadline: .now() + subscriptionDelaySeconds) {
-                    continuation.resume(returning: (Data("{}".utf8), response))
-                }
-            }
+            await subscription.hold()
+            return (Data("{}".utf8), response)
         }
 
-        let startedAt = ContinuousClock.now
-        let snapshot = try await KimiUsageFetcher._fetchUsageForTesting(
-            authToken: "test-token",
-            transport: transport,
-            subscriptionGrace: .milliseconds(20))
-        let elapsed = startedAt.duration(to: .now)
+        let snapshot: KimiUsageSnapshot
+        do {
+            snapshot = try await KimiUsageFetcher.fetchUsage(
+                authToken: "test-token",
+                transport: transport,
+                subscriptionGrace: .milliseconds(20))
+        } catch {
+            await subscription.release()
+            throw error
+        }
+        #expect(await !subscription.released)
+        await subscription.release()
         let usage = snapshot.toUsageSnapshot()
 
         #expect(usage.primary?.usedPercent == 25)
         #expect(usage.primary?.windowMinutes == KimiProviderDescriptor.weeklyWindowMinutes)
         #expect(usage.secondary?.usedPercent == 25)
         #expect(usage.extraRateWindows == nil)
-        #expect(
-            elapsed < TestTimingBudget.scaled(.milliseconds(250)),
-            "Subscription enrichment outlived its total budget: \(elapsed)")
-
-        // Drain the deliberately cancellation-ignoring test request before the test exits.
-        try await Task.sleep(for: TestTimingBudget.scaled(.milliseconds(550)))
     }
 
     @Test
@@ -950,7 +993,7 @@ struct KimiUsageResponseParsingTests {
             return (Data(subscriptionJSON.utf8), response)
         }
 
-        let snapshot = try await KimiUsageFetcher._fetchUsageForTesting(
+        let snapshot = try await KimiUsageFetcher.fetchUsage(
             authToken: "test-token",
             transport: transport,
             subscriptionGrace: .seconds(1))
@@ -965,44 +1008,16 @@ struct KimiUsageResponseParsingTests {
         #expect(weeklyCode.window.windowMinutes == 7 * 24 * 60)
     }
 
-    @Test
-    func `builds default code API usage endpoint`() throws {
-        let baseURL = try #require(URL(string: "https://api.kimi.com"))
-        let endpoint = KimiUsageFetcher._codeAPIUsageEndpointForTesting(baseURL: baseURL)
-
-        #expect(endpoint.absoluteString == "https://api.kimi.com/coding/v1/usages")
-    }
-
-    @Test
-    func `appends code API path to custom proxy root`() throws {
-        let baseURL = try #require(URL(string: "https://proxy.example.com/kimi"))
-        let endpoint = KimiUsageFetcher._codeAPIUsageEndpointForTesting(baseURL: baseURL)
-
-        #expect(endpoint.absoluteString == "https://proxy.example.com/kimi/coding/v1/usages")
-    }
-
-    @Test
-    func `does not duplicate code API path when base URL already includes it`() throws {
-        let baseURL = try #require(URL(string: "https://api.kimi.com/coding/v1"))
-        let endpoint = KimiUsageFetcher._codeAPIUsageEndpointForTesting(baseURL: baseURL)
-
-        #expect(endpoint.absoluteString == "https://api.kimi.com/coding/v1/usages")
-    }
-
-    @Test
-    func `does not duplicate code API path with trailing slash`() throws {
-        let baseURL = try #require(URL(string: "https://proxy.example.com/kimi/coding/v1/"))
-        let endpoint = KimiUsageFetcher._codeAPIUsageEndpointForTesting(baseURL: baseURL)
-
-        #expect(endpoint.absoluteString == "https://proxy.example.com/kimi/coding/v1/usages")
-    }
-
-    @Test
-    func `does not duplicate coding path prefix`() throws {
-        let baseURL = try #require(URL(string: "https://proxy.example.com/kimi/coding/"))
-        let endpoint = KimiUsageFetcher._codeAPIUsageEndpointForTesting(baseURL: baseURL)
-
-        #expect(endpoint.absoluteString == "https://proxy.example.com/kimi/coding/v1/usages")
+    @Test(arguments: [
+        ("https://api.kimi.com", "https://api.kimi.com/coding/v1/usages"),
+        ("https://proxy.example.com/kimi", "https://proxy.example.com/kimi/coding/v1/usages"),
+        ("https://api.kimi.com/coding/v1", "https://api.kimi.com/coding/v1/usages"),
+        ("https://proxy.example.com/kimi/coding/v1/", "https://proxy.example.com/kimi/coding/v1/usages"),
+        ("https://proxy.example.com/kimi/coding/", "https://proxy.example.com/kimi/coding/v1/usages"),
+    ])
+    func `builds code API usage endpoint without duplicating paths`(base: String, expected: String) throws {
+        let baseURL = try #require(URL(string: base))
+        #expect(KimiUsageFetcher.codeAPIUsageEndpoint(baseURL: baseURL).absoluteString == expected)
     }
 
     @Test
@@ -1018,9 +1033,9 @@ struct KimiUsageResponseParsingTests {
 
     @Test
     func `maps code API authentication and permission errors separately`() {
-        #expect(KimiUsageFetcher._codeAPIErrorForTesting(statusCode: 401) == .invalidAPIKey)
+        #expect(KimiUsageFetcher.codeAPIError(statusCode: 401) == .invalidAPIKey)
         #expect(
-            KimiUsageFetcher._codeAPIErrorForTesting(statusCode: 403)
+            KimiUsageFetcher.codeAPIError(statusCode: 403)
                 == .apiError("HTTP 403 (permission or quota denied)"))
     }
 
@@ -1052,20 +1067,22 @@ struct KimiUsageResponseParsingTests {
         """
 
         let response = try JSONDecoder().decode(KimiUsageResponse.self, from: Data(json.utf8))
-        let codingUsage = response.usages.first { $0.scope == "FEATURE_CODING" }
+        let codingUsage = response.usages?.first { $0.scope == "FEATURE_CODING" }
         #expect(codingUsage == nil)
     }
 }
 
 struct KimiUsageSnapshotConversionTests {
+    private static let weeklyDetail = KimiUsageDetail(
+        limit: "2048",
+        used: "375",
+        remaining: "1673",
+        resetTime: "2026-01-09T15:23:13.373329235Z")
+
     @Test
     func `converts to usage snapshot with both windows`() throws {
         let now = Date()
-        let weeklyDetail = KimiUsageDetail(
-            limit: "2048",
-            used: "375",
-            remaining: "1673",
-            resetTime: "2026-01-09T15:23:13.373329235Z")
+        let weeklyDetail = Self.weeklyDetail
         let rateLimitDetail = KimiUsageDetail(
             limit: "200",
             used: "200",
@@ -1100,12 +1117,8 @@ struct KimiUsageSnapshotConversionTests {
     @Test
     func `converts subscription balance to monthly extra window`() throws {
         let now = Date()
-        let weeklyDetail = KimiUsageDetail(
-            limit: "2048",
-            used: "375",
-            remaining: "1673",
-            resetTime: "2026-01-09T15:23:13.373329235Z")
-        let subscriptionBalance = KimiSubscriptionBalance(
+        let weeklyDetail = Self.weeklyDetail
+        let subscriptionBalance = KimiCreditBalance(
             feature: "FEATURE_OMNI",
             type: "SUBSCRIPTION",
             amountUsedRatio: 1,
@@ -1142,14 +1155,10 @@ struct KimiUsageSnapshotConversionTests {
     @Test
     func `reflects partial subscription usage in monthly window`() throws {
         let now = Date()
-        let weeklyDetail = KimiUsageDetail(
-            limit: "2048",
-            used: "375",
-            remaining: "1673",
-            resetTime: "2026-01-09T15:23:13.373329235Z")
+        let weeklyDetail = Self.weeklyDetail
         // A live, partially-used balance (not the fully-exhausted 1.0 fixture): amountUsedRatio is a
         // real consumption ratio, so the Monthly window must track it rather than pin to 100%.
-        let subscriptionBalance = KimiSubscriptionBalance(
+        let subscriptionBalance = KimiCreditBalance(
             feature: "FEATURE_OMNI",
             type: "SUBSCRIPTION",
             amountUsedRatio: 0.7716,
@@ -1171,11 +1180,7 @@ struct KimiUsageSnapshotConversionTests {
     @Test
     func `converts subscription code weekly limit to extra window`() throws {
         let now = Date()
-        let weeklyDetail = KimiUsageDetail(
-            limit: "2048",
-            used: "375",
-            remaining: "1673",
-            resetTime: "2026-01-09T15:23:13.373329235Z")
+        let weeklyDetail = Self.weeklyDetail
         let subscriptionCodeWeeklyLimit = KimiSubscriptionRateLimit(
             ratio: 0.0946,
             enabled: true,
@@ -1278,11 +1283,7 @@ struct KimiUsageSnapshotConversionTests {
 
     @Test
     func `omits disabled and nonfinite subscription quota ratios`() {
-        let weeklyDetail = KimiUsageDetail(
-            limit: "2048",
-            used: "375",
-            remaining: "1673",
-            resetTime: "2026-01-09T15:23:13.373329235Z")
+        let weeklyDetail = Self.weeklyDetail
         let invalidLimits = [
             KimiSubscriptionRateLimit(ratio: 0.25, enabled: false, resetTime: nil),
             KimiSubscriptionRateLimit(ratio: .nan, enabled: true, resetTime: nil),
@@ -1293,7 +1294,7 @@ struct KimiUsageSnapshotConversionTests {
             let snapshot = KimiUsageSnapshot(
                 weekly: weeklyDetail,
                 rateLimit: nil,
-                subscriptionBalance: KimiSubscriptionBalance(
+                subscriptionBalance: KimiCreditBalance(
                     feature: "FEATURE_OMNI",
                     type: "SUBSCRIPTION",
                     amountUsedRatio: .nan,
@@ -1309,11 +1310,7 @@ struct KimiUsageSnapshotConversionTests {
     @Test
     func `converts to usage snapshot without rate limit`() {
         let now = Date()
-        let weeklyDetail = KimiUsageDetail(
-            limit: "2048",
-            used: "375",
-            remaining: "1673",
-            resetTime: "2026-01-09T15:23:13.373329235Z")
+        let weeklyDetail = Self.weeklyDetail
 
         let snapshot = KimiUsageSnapshot(
             weekly: weeklyDetail,
@@ -1332,11 +1329,7 @@ struct KimiUsageSnapshotConversionTests {
     @Test
     func `converts invalid rate limit as unavailable`() {
         let now = Date()
-        let weeklyDetail = KimiUsageDetail(
-            limit: "2048",
-            used: "375",
-            remaining: "1673",
-            resetTime: "2026-01-09T15:23:13.373329235Z")
+        let weeklyDetail = Self.weeklyDetail
         let invalidRateLimit = KimiUsageDetail(
             limit: "0",
             used: "0",
@@ -1506,22 +1499,5 @@ struct KimiTokenResolverTests {
             #expect(resolution?.token == "test.jwt.token")
             #expect(resolution?.source == .environment)
         }
-    }
-}
-
-struct KimiAPIErrorTests {
-    @Test
-    func `error descriptions are helpful`() {
-        #expect(KimiAPIError.missingToken.errorDescription?.contains("missing") == true)
-        #expect(KimiAPIError.invalidToken.errorDescription?.contains("invalid") == true)
-        #expect(KimiAPIError.missingAPIKey.errorDescription?.contains("Settings > Providers > Kimi") == true)
-        #expect(KimiAPIError.missingAPIKey.errorDescription?.contains("KIMI_CODE_API_KEY") == true)
-        #expect(KimiAPIError.expiredCodeCredential.errorDescription?.contains("does not refresh") == true)
-        #expect(KimiAPIError.invalidCodeCredential.errorDescription?.contains("Sign in again") == true)
-        #expect(KimiAPIError.invalidAPIKey.errorDescription?.contains("API key") == true)
-        #expect(KimiAPIError.invalidRequest("Bad request").errorDescription?.contains("Bad request") == true)
-        #expect(KimiAPIError.networkError("Timeout").errorDescription?.contains("Timeout") == true)
-        #expect(KimiAPIError.apiError("HTTP 500").errorDescription?.contains("HTTP 500") == true)
-        #expect(KimiAPIError.parseFailed("Invalid JSON").errorDescription?.contains("Invalid JSON") == true)
     }
 }

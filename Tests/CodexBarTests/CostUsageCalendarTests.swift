@@ -70,12 +70,7 @@ struct CostUsageCalendarTests {
             calendar: buddhist)
         options.refreshMinIntervalSeconds = 0
 
-        let firstReport = CostUsageScanner.loadDailyReport(
-            provider: .codex,
-            since: firstDay,
-            until: firstDay,
-            now: firstDay,
-            options: options)
+        let firstReport = env.dailyReport(provider: .codex, day: firstDay, options: options)
         #expect(firstReport.data.map(\.date) == ["2026-07-22"])
         #expect(firstReport.data.first?.totalTokens == 10)
 
@@ -85,13 +80,8 @@ struct CostUsageCalendarTests {
             partitionCalendar: gregorian,
             filename: "second.jsonl",
             tokens: 20)
-        let secondReport = CostUsageScanner.loadDailyReport(
-            provider: .codex,
-            since: secondDay,
-            until: secondDay,
-            now: secondDay,
-            options: options)
-        let cache = CostUsageStoreAccess.read(cacheRoot: env.cacheRoot, calendar: buddhist)
+        let secondReport = env.dailyReport(provider: .codex, day: secondDay, options: options)
+        let cache = CostUsageStoreAccess.read(cacheRoot: env.cacheRoot, home: env.codexStoreHome, calendar: buddhist)
 
         #expect(secondReport.data.map(\.date) == ["2026-07-23"])
         #expect(secondReport.data.first?.totalTokens == 20)
@@ -126,7 +116,7 @@ struct CostUsageCalendarTests {
             until: windowEnd,
             now: windowEnd,
             options: Self.codexOptions(env: env, calendar: utc))
-        let utcCache = CostUsageStoreAccess.read(cacheRoot: env.cacheRoot, calendar: utc)
+        let utcCache = CostUsageStoreAccess.read(cacheRoot: env.cacheRoot, home: env.codexStoreHome, calendar: utc)
         #expect(utcReport.data.map(\.date) == ["2026-07-22"])
         #expect(utcCache.timeZoneIdentifier == utc.timeZone.identifier)
         #expect(utcCache.files.values.compactMap(\.sessionId) == ["calendar-time-zone-change.jsonl"])
@@ -137,7 +127,10 @@ struct CostUsageCalendarTests {
             until: windowEnd,
             now: windowEnd,
             options: Self.codexOptions(env: env, calendar: bangkok))
-        let bangkokCache = CostUsageStoreAccess.read(cacheRoot: env.cacheRoot, calendar: bangkok)
+        let bangkokCache = CostUsageStoreAccess.read(
+            cacheRoot: env.cacheRoot,
+            home: env.codexStoreHome,
+            calendar: bangkok)
         #expect(bangkokReport.data.map(\.date) == ["2026-07-23"])
         #expect(bangkokReport.data.first?.totalTokens == 10)
         #expect(bangkokCache.timeZoneIdentifier == "Asia/Bangkok")
@@ -229,22 +222,13 @@ struct CostUsageCalendarTests {
         _ = try env.writeClaudeProjectFile(
             relativePath: "calendar/session.jsonl",
             contents: env.jsonl([
-                [
-                    "type": "assistant",
-                    "timestamp": env.isoString(for: boundary),
-                    "sessionId": "claude-calendar-session",
-                    "requestId": "claude-calendar-request",
-                    "message": [
-                        "id": "claude-calendar-message",
-                        "model": "claude-sonnet-4-20250514",
-                        "usage": [
-                            "input_tokens": 10,
-                            "cache_creation_input_tokens": 0,
-                            "cache_read_input_tokens": 0,
-                            "output_tokens": 2,
-                        ],
-                    ],
-                ],
+                CostUsageLogFixture.claude(
+                    timestamp: env.isoString(for: boundary),
+                    model: "claude-sonnet-4-20250514",
+                    usage: (input: 10, cacheCreation: 0, cacheRead: 0, output: 2),
+                    messageID: "claude-calendar-message",
+                    requestID: "claude-calendar-request",
+                    sessionID: "claude-calendar-session"),
             ]))
         _ = try env.writePiSessionFile(
             relativePath: "calendar/2026-07-22T18-00-00-000Z_session.jsonl",

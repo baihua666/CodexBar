@@ -115,6 +115,36 @@ struct CommandCodeUsageFetcherTests {
     }
 
     @Test
+    func `api key requests use alpha routes with bearer auth`() async throws {
+        try await CommandCodeUsageFetcher.withIsolatedPlanCacheForTesting {
+            let transport = ProviderHTTPTransportStub { request in
+                let path = try #require(request.url?.path)
+                #expect(path.hasPrefix("/alpha/billing/"))
+                #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer user_test")
+                #expect(request.value(forHTTPHeaderField: "Cookie") == nil)
+                let body = path.hasSuffix("/credits") ? Self.creditsJSON : Self.subscriptionJSON
+                return try Self.response(request: request, statusCode: 200, body: body)
+            }
+
+            let snapshot = try await CommandCodeUsageFetcher.fetchUsage(apiKey: "user_test", session: transport)
+
+            #expect(snapshot.monthlyCreditsRemaining == 8.7784)
+            #expect(snapshot.plan?.id == "individual-go")
+        }
+    }
+
+    @Test
+    func `rejected api key reports invalid api key`() async {
+        let transport = ProviderHTTPTransportStub { request in
+            try Self.response(request: request, statusCode: 401, body: "{}")
+        }
+
+        await #expect(throws: CommandCodeUsageError.invalidAPIKey) {
+            try await CommandCodeUsageFetcher.fetchUsage(apiKey: "user_test", session: transport)
+        }
+    }
+
+    @Test
     func `subscription failure envelope preserves required credits`() async throws {
         try await CommandCodeUsageFetcher.withIsolatedPlanCacheForTesting {
             let transport = ProviderHTTPTransportStub { request in
@@ -175,65 +205,73 @@ struct CommandCodeUsageFetcherTests {
 
     @Test
     func `subscription timeout does not hold credits for full request timeout`() async throws {
+        let subscriptionStarted = HeldRequestGate()
+        let subscriptionCancelled = HeldRequestGate()
         try await CommandCodeUsageFetcher.withIsolatedPlanCacheForTesting {
             let transport = ProviderHTTPTransportStub { request in
                 let path = try #require(request.url?.path)
                 if path.hasSuffix("/credits") {
+                    await subscriptionStarted.wait()
                     return try Self.response(request: request, statusCode: 200, body: Self.creditsJSON)
                 }
-                try await Task.sleep(for: .seconds(10))
+                await subscriptionStarted.open()
+                do {
+                    try await Task.sleep(for: .seconds(60))
+                } catch {
+                    await subscriptionCancelled.open()
+                    throw error
+                }
                 return try Self.response(request: request, statusCode: 200, body: Self.subscriptionJSON)
             }
 
-            let startedAt = ContinuousClock.now
             let snapshot = try await CommandCodeUsageFetcher.fetchUsage(
                 cookieHeader: "session=valid",
                 session: transport)
-            let elapsed = startedAt.duration(to: .now)
 
             #expect(snapshot.monthlyCreditsRemaining == 8.7784)
             #expect(snapshot.plan == nil)
             #expect(snapshot.subscriptionEnrichmentUnavailable)
-            #expect(elapsed < .seconds(3), "Subscription enrichment delayed credits: \(elapsed)")
+            await subscriptionCancelled.wait()
         }
     }
 
     @Test
     func `subscription grace does not wait for transport that ignores cancellation`() async throws {
+        let subscriptionStarted = HeldRequestGate()
+        let releaseSubscription = HeldRequestGate()
+        let subscriptionFinished = HeldRequestGate()
+        defer { Task { await releaseSubscription.open() } }
         try await CommandCodeUsageFetcher.withIsolatedPlanCacheForTesting {
             let transport = ProviderHTTPTransportStub { request in
                 let path = try #require(request.url?.path)
                 if path.hasSuffix("/credits") {
+                    await subscriptionStarted.wait()
                     return try Self.response(request: request, statusCode: 200, body: Self.creditsJSON)
                 }
                 let response = try Self.response(request: request, statusCode: 200, body: Self.subscriptionJSON)
-                return await withCheckedContinuation { continuation in
-                    DispatchQueue.global().asyncAfter(deadline: .now() + 0.5) {
-                        continuation.resume(returning: response)
-                    }
-                }
+                await subscriptionStarted.open()
+                await releaseSubscription.wait()
+                await subscriptionFinished.open()
+                return response
             }
 
-            let startedAt = ContinuousClock.now
-            let snapshot = try await CommandCodeUsageFetcher._fetchUsageForTesting(
-                cookieHeader: "session=valid",
+            let snapshot = try await CommandCodeUsageFetcher.fetchUsage(
+                credential: .cookieHeader("session=valid"),
                 transport: transport,
                 subscriptionGrace: .milliseconds(20))
-            let elapsed = startedAt.duration(to: .now)
 
             #expect(snapshot.monthlyCreditsRemaining == 8.7784)
             #expect(snapshot.plan == nil)
             #expect(snapshot.subscriptionEnrichmentUnavailable)
-            #expect(elapsed < .milliseconds(300), "Subscription enrichment delayed credits: \(elapsed)")
-
-            // Let the deliberately cancellation-ignoring test task drain before the test exits.
-            try await Task.sleep(for: .milliseconds(550))
+            #expect(await releaseSubscription.isOpen == false)
+            await releaseSubscription.open()
+            await subscriptionFinished.wait()
         }
     }
 
     @Test
     func `cancellation after credits complete does not return partial snapshot`() async throws {
-        let subscriptionStarted = CommandCodeRequestGate()
+        let subscriptionStarted = HeldRequestGate()
         let transport = ProviderHTTPTransportStub { request in
             let path = try #require(request.url?.path)
             if path.hasSuffix("/credits") {
@@ -260,23 +298,22 @@ struct CommandCodeUsageFetcherTests {
 
     @Test
     func `cancellation cleans up subscription when credits transport ignores cancellation`() async throws {
-        let creditsStarted = CommandCodeRequestGate()
-        let subscriptionStarted = CommandCodeRequestGate()
-        let subscriptionCancelled = CommandCodeRequestGate()
+        let releaseCredits = HeldRequestGate()
+        defer { Task { await releaseCredits.open() } }
+        let creditsStarted = HeldRequestGate()
+        let subscriptionStarted = HeldRequestGate()
+        let subscriptionCancelled = HeldRequestGate()
         let transport = ProviderHTTPTransportStub { request in
             let path = try #require(request.url?.path)
             if path.hasSuffix("/credits") {
                 await creditsStarted.open()
                 let response = try Self.response(request: request, statusCode: 200, body: Self.creditsJSON)
-                return await withCheckedContinuation { continuation in
-                    DispatchQueue.global().asyncAfter(deadline: .now() + 0.5) {
-                        continuation.resume(returning: response)
-                    }
-                }
+                await releaseCredits.wait()
+                return response
             }
             await subscriptionStarted.open()
             do {
-                try await Task.sleep(for: .seconds(10))
+                try await Task.sleep(for: .seconds(60))
             } catch {
                 await subscriptionCancelled.open()
                 throw error
@@ -291,11 +328,11 @@ struct CommandCodeUsageFetcherTests {
 
         await creditsStarted.wait()
         await subscriptionStarted.wait()
-        let cancellationStartedAt = ContinuousClock.now
         task.cancel()
 
         await subscriptionCancelled.wait()
-        #expect(cancellationStartedAt.duration(to: .now) < .milliseconds(300))
+        #expect(await releaseCredits.isOpen == false)
+        await releaseCredits.open()
         await #expect(throws: CancellationError.self) {
             try await task.value
         }
@@ -303,7 +340,7 @@ struct CommandCodeUsageFetcherTests {
 
     @Test
     func `cancellation wins when optional transport ignores cancellation then fails`() async throws {
-        let subscriptionStarted = CommandCodeRequestGate()
+        let subscriptionStarted = HeldRequestGate()
         let transport = ProviderHTTPTransportStub { request in
             let path = try #require(request.url?.path)
             if path.hasSuffix("/credits") {
@@ -333,22 +370,37 @@ struct CommandCodeUsageFetcherTests {
     }
 
     @Test
-    func `successful unknown active subscription still fails explicitly`() async {
-        await CommandCodeUsageFetcher.withIsolatedPlanCacheForTesting {
-            let unknownPlanJSON = Self.subscriptionJSON.replacingOccurrences(
-                of: #""planId":"individual-go""#,
-                with: #""planId":"individual-future""#)
+    func `unknown subscription preserves API usage and its plan label`() async throws {
+        try await CommandCodeUsageFetcher.withIsolatedPlanCacheForTesting {
             let transport = ProviderHTTPTransportStub { request in
                 let path = try #require(request.url?.path)
-                let body = path.hasSuffix("/credits") ? Self.creditsJSON : unknownPlanJSON
+                let body = path.hasSuffix("/credits")
+                    ? #"""
+                    {"credits":{"monthlyCredits":8,"monthlyCreditsGranted":20},
+                    "windowLimits":{"fiveHour":{"used":1,"cap":4}}}
+                    """#
+                    : #"{"success":true,"data":{"status":"active","planId":"individual-future"}}"#
                 return try Self.response(request: request, statusCode: 200, body: body)
             }
+            let snapshot = try await CommandCodeUsageFetcher.fetchUsage(
+                cookieHeader: "session=synthetic", session: transport)
+            #expect(snapshot.toUsageSnapshot().primary?.usedPercent == 25)
+            #expect(snapshot.monthlyCreditsRemaining == 8)
+            #expect(snapshot.monthlyCreditsUsed == 12)
+            #expect(snapshot.toUsageSnapshot().tertiary?.usedPercent == 60)
+            #expect(snapshot.toUsageSnapshot().identity?.loginMethod == "individual-future · $12.00 of $20.00")
 
-            await #expect(throws: CommandCodeUsageError.unknownPlan("individual-future")) {
-                try await CommandCodeUsageFetcher.fetchUsage(
-                    cookieHeader: "session=valid",
-                    session: transport)
+            let unsizedTransport = ProviderHTTPTransportStub { request in
+                let path = try #require(request.url?.path)
+                let body = path.hasSuffix("/credits") ? Self.creditsJSON
+                    : #"{"success":true,"data":{"status":"active","planId":"individual-future"}}"#
+                return try Self.response(request: request, statusCode: 200, body: body)
             }
+            let unsized = try await CommandCodeUsageFetcher.fetchUsage(
+                cookieHeader: "session=synthetic", session: unsizedTransport)
+            #expect(unsized.monthlyCreditsTotal == nil)
+            #expect(unsized.toUsageSnapshot().tertiary == nil)
+            #expect(unsized.toUsageSnapshot().identity?.loginMethod == "individual-future · $8.78 remaining")
         }
     }
 
@@ -401,15 +453,16 @@ struct CommandCodeUsageFetcherTests {
         #expect(snapshot.toUsageSnapshot().tertiary == nil)
     }
 
-    @Test
-    func `active pro-v1 subscription resolves to the eighty dollar plan`() async throws {
+    @Test(arguments: ["individual-pro-v1", "individual-go-v1"])
+    func `versioned subscriptions resolve to their published grants`(planID: String) async throws {
+        let expectedGrant = planID == "individual-pro-v1" ? 80.0 : 10.0
         try await CommandCodeUsageFetcher.withIsolatedPlanCacheForTesting {
-            let proV1JSON = Self.subscriptionJSON.replacingOccurrences(
+            let versionedJSON = Self.subscriptionJSON.replacingOccurrences(
                 of: #""planId":"individual-go""#,
-                with: #""planId":"individual-pro-v1""#)
+                with: "\"planId\":\"\(planID)\"")
             let transport = ProviderHTTPTransportStub { request in
                 let path = try #require(request.url?.path)
-                let body = path.hasSuffix("/credits") ? Self.creditsJSON : proV1JSON
+                let body = path.hasSuffix("/credits") ? Self.creditsJSON : versionedJSON
                 return try Self.response(request: request, statusCode: 200, body: body)
             }
 
@@ -418,17 +471,24 @@ struct CommandCodeUsageFetcherTests {
                 session: transport)
 
             let plan = try #require(snapshot.plan)
-            #expect(plan.id == "individual-pro-v1")
-            #expect(plan.monthlyCreditsUSD == 80)
-            #expect(snapshot.monthlyCreditsTotal == 80)
-            #expect(abs((snapshot.monthlyCreditsUsed ?? -1) - 71.2216) < 0.0001)
+            #expect(plan.id == planID)
+            #expect(plan.monthlyCreditsUSD == expectedGrant)
+            #expect(snapshot.monthlyCreditsTotal == expectedGrant)
+            #expect(abs((snapshot.monthlyCreditsUsed ?? -1) - (expectedGrant - 8.7784)) < 0.0001)
             #expect(snapshot.subscriptionEnrichmentUnavailable == false)
         }
     }
 
     @Test
+    func `credit labels retain their currency precision`() {
+        #expect(CommandCodeUsageSnapshot.formatUSD(8.7784) == "$8.78")
+        #expect(CommandCodeUsageSnapshot.formatUSD(150.75) == "$151")
+    }
+
+    @Test
     func `plan catalog covers known plans`() {
         #expect(CommandCodePlanCatalog.plan(forID: "individual-go")?.monthlyCreditsUSD == 10)
+        #expect(CommandCodePlanCatalog.plan(forID: "individual-go-v1")?.monthlyCreditsUSD == 10)
         #expect(CommandCodePlanCatalog.plan(forID: "individual-goat")?.monthlyCreditsUSD == 70)
         #expect(CommandCodePlanCatalog.plan(forID: "individual-pro")?.monthlyCreditsUSD == 30)
         #expect(CommandCodePlanCatalog.plan(forID: "individual-pro-v1")?.monthlyCreditsUSD == 80)
@@ -436,6 +496,23 @@ struct CommandCodeUsageFetcherTests {
         #expect(CommandCodePlanCatalog.plan(forID: "individual-ultra")?.monthlyCreditsUSD == 300)
         #expect(CommandCodePlanCatalog.plan(forID: "unknown") == nil)
     }
+
+    #if os(macOS)
+    @Test
+    func `session keeps cookie order while preferring the production token`() throws {
+        let cookies = try ["better-auth.session_token", "commandcode_prod_.session_token"].map { name in
+            try #require(HTTPCookie(properties: [
+                .name: name,
+                .value: "fixture",
+                .domain: "commandcode.ai",
+                .path: "/",
+            ]))
+        }
+        let session = CommandCodeCookieImporter.SessionInfo(cookies: cookies, sourceLabel: "Fixture")
+        #expect(session.cookieHeader == "better-auth.session_token=fixture; commandcode_prod_.session_token=fixture")
+        #expect(session.sessionCookie?.name == "commandcode_prod_.session_token")
+    }
+    #endif
 
     @Test
     func `cookie header extracts secure session cookie`() throws {
@@ -464,9 +541,9 @@ struct CommandCodeUsageFetcherTests {
     }
 
     @Test
-    func `cookie header accepts bare token and uses secure name`() throws {
+    func `cookie header accepts bare token and uses production name`() throws {
         let override = try #require(CommandCodeCookieHeader.override(from: "bare-value"))
-        #expect(override.name == "__Secure-better-auth.session_token")
+        #expect(override.name == "__Secure-commandcode_prod_.session_token")
         #expect(override.token == "bare-value")
     }
 
@@ -488,8 +565,8 @@ struct CommandCodeUsageFetcherTests {
                 return try Self.response(request: request, statusCode: 503, body: #"{"error":"unavailable"}"#)
             }
 
-            let snapshot = try await CommandCodeUsageFetcher._fetchUsageForTesting(
-                cookieHeader: "session=valid",
+            let snapshot = try await CommandCodeUsageFetcher.fetchUsage(
+                credential: .cookieHeader("session=valid"),
                 transport: transport,
                 subscriptionGrace: .seconds(5))
 
@@ -498,6 +575,92 @@ struct CommandCodeUsageFetcherTests {
             #expect(snapshot.toUsageSnapshot().tertiary == nil)
             #expect(snapshot.monthlyCreditsRemaining == 8.7784)
         }
+    }
+
+    @Test
+    func `parses granted monthly credits`() throws {
+        let data = Data("""
+        {"credits":{"monthlyCredits":4,"purchasedCredits":0,"premiumMonthlyCredits":0,
+        "opensourceMonthlyCredits":4,"monthlyCreditsGranted":10}}
+        """.utf8)
+        let payload = try CommandCodeUsageFetcher.parseCredits(data: data)
+        #expect(payload.monthlyCreditsGranted == 10)
+
+        let legacy = try CommandCodeUsageFetcher.parseCredits(data: #require(Self.creditsJSON.data(using: .utf8)))
+        #expect(legacy.monthlyCreditsGranted == nil)
+    }
+
+    @Test(arguments: [(4.0, 60.0), (0.0, 100.0)])
+    func `subscription failure in a fresh process sizes the monthly window from granted credits`(
+        remaining: Double,
+        usedPercent: Double) async throws
+    {
+        try await CommandCodeUsageFetcher.withIsolatedPlanCacheForTesting {
+            let transport = ProviderHTTPTransportStub { request in
+                let path = try #require(request.url?.path)
+                if path.hasSuffix("/credits") {
+                    let body = """
+                    {"credits":{"monthlyCredits":\(remaining),"purchasedCredits":0,"premiumMonthlyCredits":0,
+                    "opensourceMonthlyCredits":\(remaining),"monthlyCreditsGranted":10},
+                    "windowLimits":{"fiveHour":{"used":2.5,"cap":10,"resetAt":0},
+                    "weekly":{"used":30,"cap":100,"resetAt":0}}}
+                    """
+                    return try Self.response(request: request, statusCode: 200, body: body)
+                }
+                return try Self.response(request: request, statusCode: 503, body: #"{"error":"unavailable"}"#)
+            }
+
+            let snapshot = try await CommandCodeUsageFetcher.fetchUsage(
+                credential: .cookieHeader("session=valid"),
+                transport: transport,
+                subscriptionGrace: .seconds(5))
+
+            #expect(snapshot.subscriptionEnrichmentUnavailable)
+            #expect(snapshot.plan == nil)
+            let usage = snapshot.toUsageSnapshot()
+            let monthly = try #require(usage.tertiary)
+            #expect(abs(monthly.usedPercent - usedPercent) < 0.0001)
+            // The billing period end only comes from the subscription lookup.
+            #expect(monthly.resetsAt == nil)
+            #expect(usage.primary?.usedPercent == 25)
+            #expect(usage.secondary?.usedPercent == 30)
+        }
+    }
+
+    @Test
+    func `granted credits size the monthly window over the plan catalog`() throws {
+        let plan = try #require(CommandCodePlanCatalog.plan(forID: "individual-go"))
+        let snapshot = CommandCodeUsageSnapshot(
+            monthlyCreditsRemaining: 9,
+            purchasedCredits: 0,
+            premiumMonthlyCredits: 0,
+            opensourceMonthlyCredits: 9,
+            monthlyCreditsGranted: 12,
+            plan: plan,
+            billingPeriodEnd: nil,
+            subscriptionStatus: "active")
+
+        #expect(snapshot.monthlyCreditsTotal == 12)
+        let monthly = try #require(snapshot.toUsageSnapshot().tertiary)
+        #expect(abs(monthly.usedPercent - 25) < 0.0001)
+        #expect(snapshot.toUsageSnapshot().identity?.loginMethod == "Go · $3.00 of $12.00")
+    }
+
+    @Test(arguments: [0.0, -5.0, Double.infinity])
+    func `unusable granted credits keep the free tier reading`(granted: Double) throws {
+        let snapshot = CommandCodeUsageSnapshot(
+            monthlyCreditsRemaining: 0,
+            purchasedCredits: 5,
+            premiumMonthlyCredits: 0,
+            opensourceMonthlyCredits: 0,
+            monthlyCreditsGranted: granted,
+            plan: nil,
+            billingPeriodEnd: nil,
+            subscriptionStatus: nil)
+
+        #expect(snapshot.monthlyCreditsTotal == nil)
+        let monthly = try #require(snapshot.toUsageSnapshot().tertiary)
+        #expect(monthly.usedPercent == 0)
     }
 
     @Test
@@ -533,26 +696,5 @@ struct CommandCodeUsageFetcherTests {
             httpVersion: nil,
             headerFields: nil))
         return (Data(body.utf8), response)
-    }
-}
-
-private actor CommandCodeRequestGate {
-    private var isOpen = false
-    private var continuations: [CheckedContinuation<Void, Never>] = []
-
-    func wait() async {
-        guard !self.isOpen else { return }
-        await withCheckedContinuation { continuation in
-            self.continuations.append(continuation)
-        }
-    }
-
-    func open() {
-        self.isOpen = true
-        let continuations = self.continuations
-        self.continuations.removeAll()
-        for continuation in continuations {
-            continuation.resume()
-        }
     }
 }

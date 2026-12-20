@@ -52,7 +52,7 @@ enum OpenCodeZenBillingParser {
     }
 
     private static func parsePayload(text: String) -> OpenCodeZenBillingInfo? {
-        guard self.containsMatch(pattern: self.fieldPattern(for: "customerID", value: #"\"[^\"]+\""#), text: text),
+        guard self.hasCustomer(text: text),
               let rawUsage = self.number(field: "monthlyUsage", text: text)
         else {
             return nil
@@ -94,13 +94,17 @@ enum OpenCodeZenBillingParser {
         return nil
     }
 
+    static func hasCustomer(text: String) -> Bool {
+        self.containsMatch(pattern: self.fieldPattern(for: "customerID", value: #"\"[^\"]+\""#), text: text)
+    }
+
     /// Matches both JSON (`"balance": 1`) and the `$R[...]` payload (`balance:$R[3]=1`).
     private static func fieldPattern(for field: String, value: String) -> String {
         #"(?:\""# + field + #"\"|"# + field + #")\s*:\s*(?:\$R\[\d+\]\s*=\s*)?"# + value
     }
 
-    private static func number(field: String, text: String) -> Double? {
-        self.firstCapture(
+    static func number(field: String, text: String) -> Double? {
+        TextParsing.firstCapture(
             pattern: self.fieldPattern(for: field, value: #"(-?[0-9]+(?:\.[0-9]+)?)"#),
             text: text)
             .flatMap(Double.init)
@@ -108,21 +112,11 @@ enum OpenCodeZenBillingParser {
 
     private static func payloadDate(field: String, text: String) -> Date? {
         let value = #"(?:new\s+Date\(\s*)?\"([^\"]+)\""#
-        guard let raw = self.firstCapture(pattern: self.fieldPattern(for: field, value: value), text: text) else {
-            return nil
-        }
-        return self.dateValue(from: raw)
-    }
-
-    private static func firstCapture(pattern: String, text: String) -> String? {
-        guard let regex = try? NSRegularExpression(pattern: pattern, options: []) else { return nil }
-        let nsrange = NSRange(text.startIndex..<text.endIndex, in: text)
-        guard let match = regex.firstMatch(in: text, options: [], range: nsrange),
-              let range = Range(match.range(at: 1), in: text)
+        guard let raw = TextParsing.firstCapture(pattern: self.fieldPattern(for: field, value: value), text: text)
         else {
             return nil
         }
-        return String(text[range])
+        return self.dateValue(from: raw)
     }
 
     private static func containsMatch(pattern: String, text: String) -> Bool {
@@ -132,34 +126,13 @@ enum OpenCodeZenBillingParser {
     }
 
     private static func doubleValue(from value: Any?) -> Double? {
-        let number: Double? = switch value {
-        case is Bool:
-            nil
-        case let number as Double:
-            number
-        case let number as NSNumber:
-            number.doubleValue
-        case let string as String:
-            Double(string.trimmingCharacters(in: .whitespacesAndNewlines))
-        default:
-            nil
-        }
-        guard let number, number.isFinite else { return nil }
-        return number
+        guard !(value is Bool) else { return nil }
+        return OpenCodeWebParsing.doubleValue(from: value)
     }
 
     private static func dateValue(from value: Any?) -> Date? {
-        if let string = value as? String {
-            return ISO8601DateParser.parse(string)
-        }
-        if let number = self.doubleValue(from: value) {
-            if number > 1_000_000_000_000 {
-                return Date(timeIntervalSince1970: number / 1000)
-            }
-            if number > 1_000_000_000 {
-                return Date(timeIntervalSince1970: number)
-            }
-        }
-        return nil
+        if let string = value as? String { return ISO8601DateParser.parse(string) }
+        guard !(value is Bool) else { return nil }
+        return OpenCodeWebParsing.dateValue(from: value)
     }
 }

@@ -36,13 +36,31 @@ struct CursorAccountSwitchBrowserScanTests {
         #expect(unknown == nil)
         #expect(unverifiedArcChannel == nil)
         #expect(ambiguousYandexChannel == nil)
+        #expect(CursorStatusProbe.interactiveBrowser(bundleIdentifier: nil) == nil)
+        #expect(CursorStatusProbe.interactiveBrowser(bundleIdentifier: "") == nil)
+        #expect(CursorStatusProbe.interactiveBrowser(bundleIdentifier: " \n\t") == nil)
+    }
+
+    @Test(arguments: [
+        ("at.studio.AsideBrowser", Browser.aside),
+        ("com.google.Chrome.dev", .chromeDev),
+        ("com.operasoftware.Opera", .opera),
+        ("com.operasoftware.OperaNeon", .operaNeon),
+        ("com.brave.Browser.origin", .braveOrigin),
+    ])
+    func `new catalog browsers use their verified application identifiers`(fixture: (String, Browser)) {
+        let (identifier, browser) = fixture
+        #expect(CursorStatusProbe.interactiveBrowser(bundleIdentifier: identifier) == browser)
+        #expect(CursorStatusProbe.interactiveBrowser(bundleIdentifier: " \(identifier.uppercased())\n") == browser)
     }
 
     @Test
     func `interactive browser mapping covers every unambiguous SweetCookieKit browser`() {
         let mapping = CursorStatusProbe.interactiveBrowserByBundleIdentifier
         let mappedBrowsers = Set(mapping.values)
-        let deliberatelyUnsupported: Set<Browser> = [.arcBeta, .arcCanary, .yandex]
+        // Ego Lite (SweetCookieKit 0.5.6) has no verified application bundle identifier yet.
+        // Claude desktop supplies Claude cookies but cannot perform Cursor browser login.
+        let deliberatelyUnsupported: Set<Browser> = [.arcBeta, .arcCanary, .yandex, .egoLite, .claudeDesktop]
 
         #expect(mapping.count == mappedBrowsers.count)
         #expect(mappedBrowsers.isDisjoint(with: deliberatelyUnsupported))
@@ -350,52 +368,6 @@ struct CursorAccountSwitchBrowserScanTests {
             Issue.record("Expected Cursor no-session error, got \(error)")
         }
         #expect(importedBrowsers.snapshot() == ["strict:Comet", "domain:Comet"])
-    }
-
-    @Test
-    func `browser scan skips rejected old account and caches only accepted new account`() async {
-        let probe = CursorStatusProbe(browserDetection: BrowserDetection(cacheTTL: 0))
-        let safari = Self.makeSessionInfo(sourceLabel: "Safari")
-        let chrome = Self.makeSessionInfo(sourceLabel: "Chrome")
-        let fixtures = [
-            safari.cookieHeader: Self.snapshot(accountID: "old-id", email: "old@example.com"),
-            chrome.cookieHeader: Self.snapshot(accountID: "new-id", email: "new@example.com"),
-        ]
-        let attemptedHeaders = LockedArray<String>()
-        let cachedSources = LockedArray<String>()
-
-        let result = await probe.scanBrowsers(
-            [.safari, .chrome],
-            importSessions: { browser in
-                switch browser {
-                case .safari: [safari]
-                case .chrome: [chrome]
-                default: []
-                }
-            },
-            attemptFetch: { session in
-                await probe.fetchIfSessionAccepted(
-                    session,
-                    log: { _ in },
-                    acceptSnapshot: { $0.accountID == "new-id" },
-                    fetchSnapshot: { cookieHeader in
-                        attemptedHeaders.append(cookieHeader)
-                        guard let snapshot = fixtures[cookieHeader] else {
-                            throw URLError(.badServerResponse)
-                        }
-                        return snapshot
-                    },
-                    cacheAcceptedSession: { cachedSources.append($0.sourceLabel) })
-            })
-
-        switch result {
-        case let .succeeded(snapshot):
-            #expect(snapshot.accountID == "new-id")
-        case .exhausted:
-            Issue.record("Expected the later Chrome account to be accepted")
-        }
-        #expect(attemptedHeaders.snapshot() == [safari.cookieHeader, chrome.cookieHeader])
-        #expect(cachedSources.snapshot() == ["Chrome"])
     }
 
     private static func makeSessionInfo(sourceLabel: String) -> CursorCookieImporter.SessionInfo {

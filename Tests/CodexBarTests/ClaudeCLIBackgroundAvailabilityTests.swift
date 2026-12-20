@@ -2,80 +2,69 @@ import Foundation
 import Testing
 @testable import CodexBarCore
 
+@Suite(ClaudeOAuthDefaultsFixtures())
 struct ClaudeCLIBackgroundAvailabilityTests {
-    @Test
-    func `disabled Keychain allows cold background Auto usage without an established marker`() async throws {
+    @Test(arguments: [
+        (false, ClaudeStatusProbeError.timedOut, false),
+        (true, ClaudeStatusProbeError.timedOut, true),
+        (true, ClaudeStatusProbeError.parseFailed("Claude CLI /usage is still loading usage data."), true),
+        (true, ClaudeStatusProbeError.authenticationFailed("Synthetic authentication timeout"), false),
+    ])
+    func `transient failures preserve only established background CLI availability`(
+        established: Bool, failure: ClaudeStatusProbeError, remainsAvailable: Bool) async throws
+    {
         let strategy = self.makeStrategy()
-        let profile = try self.makeProfile(accountID: "account-a")
+        let profile = try self.makeProfile(accountID: "timeout-account")
         defer { try? FileManager.default.removeItem(at: profile.root) }
         let context = self.makeContext(environment: profile.environment)
-
-        await self.withBackgroundGates(keychainDisabled: true, promptMode: .never) {
-            #expect(await strategy.isAvailable(context))
-        }
-    }
-
-    @Test
-    func `enabled Keychain rejects cold background Auto usage without an established marker`() async throws {
-        let strategy = self.makeStrategy()
-        let profile = try self.makeProfile(accountID: "account-a")
-        defer { try? FileManager.default.removeItem(at: profile.root) }
-        let context = self.makeContext(environment: profile.environment)
-
-        // Credentials are present-but-denied here, not durably absent, so the deadlock-breaker must not fire.
-        await self.withBackgroundGates(keychainDisabled: false, promptMode: .always, oauthCredentialsMissing: false) {
-            #expect(await !strategy.isAvailable(context))
-        }
-    }
-
-    @Test
-    func `disabled Keychain allows background Auto after foreground availability is established`() async throws {
-        let strategy = self.makeStrategy()
-        let profile = try self.makeProfile(accountID: "account-a")
-        defer { try? FileManager.default.removeItem(at: profile.root) }
-        let context = self.makeContext(environment: profile.environment)
-
         await self.withBackgroundGates(
-            keychainDisabled: true,
-            promptMode: .never,
-            establishedBinary: "/bin/echo",
-            establishedEnvironment: context.env)
-        {
-            #expect(await strategy.isAvailable(context))
-        }
-    }
-
-    @Test
-    func `background Auto CLI keeps prompt policy after foreground availability is established`() async throws {
-        let strategy = self.makeStrategy()
-        let profile = try self.makeProfile(accountID: "account-a")
-        defer { try? FileManager.default.removeItem(at: profile.root) }
-        let context = self.makeContext(environment: profile.environment)
-
-        await self.withBackgroundGates(
-            keychainDisabled: false,
-            promptMode: .onlyOnUserAction,
-            establishedBinary: "/bin/echo",
-            establishedEnvironment: context.env)
-        {
-            #expect(await !strategy.isAvailable(context))
-        }
-    }
-
-    @Test
-    func `background Auto CLI uses foreground availability with explicit prompt opt in`() async throws {
-        let strategy = self.makeStrategy()
-        let profile = try self.makeProfile(accountID: "account-a")
-        defer { try? FileManager.default.removeItem(at: profile.root) }
-        let context = self.makeContext(environment: profile.environment)
-
-        await self.withBackgroundGates(
-            keychainDisabled: false,
+            keychainDisabled: !established,
             promptMode: .always,
-            establishedBinary: "/bin/echo",
-            establishedEnvironment: context.env)
+            establishedBinary: established ? "/bin/echo" : nil,
+            establishedEnvironment: context.env,
+            oauthCredentialsMissing: true)
         {
             #expect(await strategy.isAvailable(context))
+            let fetchOverride: ClaudeStatusProbe.FetchOverride = { _, _, _ in throw failure }
+            let error = await #expect(throws: ClaudeStatusProbeError.self) {
+                try await ClaudeStatusProbe.$fetchOverride.withValue(fetchOverride) {
+                    try await strategy.fetch(context)
+                }
+            }
+            #expect(error?.localizedDescription == failure.localizedDescription)
+            #expect(await strategy.isAvailable(context) == remainsAvailable)
+        }
+    }
+
+    @Test(arguments: [
+        (true, ClaudeOAuthKeychainPromptMode.never, false, Bool?.none, true),
+        (false, .always, false, false, false),
+        (true, .never, true, nil, true),
+        (false, .onlyOnUserAction, true, nil, false),
+        (false, .always, true, nil, true),
+        (false, .always, false, true, true),
+        (false, .onlyOnUserAction, false, true, false),
+        (false, .onlyOnUserAction, false, false, false),
+    ])
+    func `background Auto availability honors stored policy marker and credential absence`(
+        keychainDisabled: Bool,
+        promptMode: ClaudeOAuthKeychainPromptMode,
+        established: Bool,
+        credentialsMissing: Bool?,
+        expected: Bool) async throws
+    {
+        let strategy = self.makeStrategy()
+        let profile = try self.makeProfile(accountID: "account-a")
+        defer { try? FileManager.default.removeItem(at: profile.root) }
+        let context = self.makeContext(environment: profile.environment)
+        await self.withBackgroundGates(
+            keychainDisabled: keychainDisabled,
+            promptMode: promptMode,
+            establishedBinary: established ? "/bin/echo" : nil,
+            establishedEnvironment: established ? context.env : nil,
+            oauthCredentialsMissing: credentialsMissing)
+        {
+            #expect(await strategy.isAvailable(context) == expected)
         }
     }
 
@@ -242,67 +231,6 @@ struct ClaudeCLIBackgroundAvailabilityTests {
     }
 
     @Test
-    func `background Auto CLI falls back without an established marker when OAuth absence prompts are allowed`()
-        async throws
-    {
-        let strategy = self.makeStrategy()
-        let profile = try self.makeProfile(accountID: "account-a")
-        defer { try? FileManager.default.removeItem(at: profile.root) }
-        let context = self.makeContext(environment: profile.environment)
-
-        // A confirmed absence of CodexBar-readable credentials does not by itself prove the interactive
-        // CLI is safe to launch unattended, so the deadlock-breaker still requires the same explicit
-        // background opt-in (`.always`) that the pre-existing opaque-child gate requires.
-        await self.withBackgroundGates(
-            keychainDisabled: false,
-            promptMode: .always,
-            oauthCredentialsMissing: true)
-        {
-            #expect(await strategy.isAvailable(context))
-        }
-    }
-
-    @Test
-    func `background Auto CLI stays blocked without an established marker when OAuth absence prompts are not allowed`()
-        async throws
-    {
-        let strategy = self.makeStrategy()
-        let profile = try self.makeProfile(accountID: "account-a")
-        defer { try? FileManager.default.removeItem(at: profile.root) }
-        let context = self.makeContext(environment: profile.environment)
-
-        // Even a durable, confirmed absence of OAuth credentials must not launch the interactive CLI
-        // unattended without the user's explicit background opt-in.
-        await self.withBackgroundGates(
-            keychainDisabled: false,
-            promptMode: .onlyOnUserAction,
-            oauthCredentialsMissing: true)
-        {
-            #expect(await !strategy.isAvailable(context))
-        }
-    }
-
-    @Test
-    func `background Auto CLI stays blocked without an established marker when OAuth credentials are merely denied`()
-        async throws
-    {
-        let strategy = self.makeStrategy()
-        let profile = try self.makeProfile(accountID: "account-a")
-        defer { try? FileManager.default.removeItem(at: profile.root) }
-        let context = self.makeContext(environment: profile.environment)
-
-        // Credentials exist but are transiently unreadable/denied (not a durable absence) — the
-        // deadlock-breaker must not fire here, only for a confirmed "credentials not found" signal.
-        await self.withBackgroundGates(
-            keychainDisabled: false,
-            promptMode: .onlyOnUserAction,
-            oauthCredentialsMissing: false)
-        {
-            #expect(await !strategy.isAvailable(context))
-        }
-    }
-
-    @Test
     func `background Auto availability does not cross active account changes`() async throws {
         let strategy = self.makeStrategy()
         let profile = try self.makeProfile(accountID: "account-a")
@@ -327,6 +255,116 @@ struct ClaudeCLIBackgroundAvailabilityTests {
         }
     }
 
+    @Test
+    func `disabled Keychain background Auto retries a failed attempt without waiting for a foreground refresh`()
+        async throws
+    {
+        let strategy = self.makeStrategy()
+        let profile = try self.makeProfile(accountID: "account-a")
+        defer { try? FileManager.default.removeItem(at: profile.root) }
+        let context = self.makeContext(environment: profile.environment)
+        let clock = TestClock(Date(timeIntervalSince1970: 1_000_000))
+        let retryDelay = ClaudeCLIBackgroundAvailability.initialBackgroundRetryDelay
+
+        await self.withBackgroundGates(keychainDisabled: true, promptMode: .never, oauthCredentialsMissing: false) {
+            await self.withClock(clock) {
+                // Background refreshes work, then one attempt fails while the Mac briefly wakes from sleep
+                // without a network connection.
+                #expect(await self.fetchUsage(strategy, context: context))
+                clock.advance(by: ClaudeCLIUsageSpawnThrottle.minimumBackgroundSpawnInterval + 1)
+                #expect(await !self.fetchUsage(strategy, context: context, failure: Self.offlineFailure))
+
+                #expect(await !strategy.isAvailable(context))
+                clock.advance(by: retryDelay - 1)
+                #expect(await !strategy.isAvailable(context))
+                clock.advance(by: 1)
+                #expect(await strategy.isAvailable(context))
+                #expect(await self.fetchUsage(strategy, context: context))
+
+                clock.advance(by: ClaudeCLIUsageSpawnThrottle.minimumBackgroundSpawnInterval + 1)
+                #expect(await !self.fetchUsage(strategy, context: context, failure: Self.offlineFailure))
+                clock.advance(by: retryDelay)
+                #expect(await strategy.isAvailable(context))
+            }
+        }
+    }
+
+    @Test
+    func `repeated disabled Keychain background failures double the retry delay up to its cap`() async throws {
+        let strategy = self.makeStrategy()
+        let profile = try self.makeProfile(accountID: "account-a")
+        defer { try? FileManager.default.removeItem(at: profile.root) }
+        let context = self.makeContext(environment: profile.environment)
+        let clock = TestClock(Date(timeIntervalSince1970: 1_000_000))
+
+        await self.withBackgroundGates(keychainDisabled: true, promptMode: .never, oauthCredentialsMissing: false) {
+            await self.withClock(clock) {
+                var expectedDelay = ClaudeCLIBackgroundAvailability.initialBackgroundRetryDelay
+                for _ in 0..<8 {
+                    #expect(await !self.fetchUsage(strategy, context: context, failure: Self.offlineFailure))
+                    clock.advance(by: expectedDelay - 1)
+                    #expect(await !strategy.isAvailable(context))
+                    clock.advance(by: 1)
+                    #expect(await strategy.isAvailable(context))
+                    expectedDelay = min(
+                        expectedDelay * 2,
+                        ClaudeCLIBackgroundAvailability.maximumBackgroundRetryDelay)
+                }
+            }
+        }
+    }
+
+    @Test
+    func `disabled Keychain background authentication failures still wait for a foreground refresh`() async throws {
+        let strategy = self.makeStrategy()
+        let profile = try self.makeProfile(accountID: "account-a")
+        defer { try? FileManager.default.removeItem(at: profile.root) }
+        let context = self.makeContext(environment: profile.environment)
+        let clock = TestClock(Date(timeIntervalSince1970: 1_000_000))
+        let signedOut = ClaudeStatusProbeError.authenticationFailed(
+            "Claude CLI token expired. Run `claude login` to refresh.")
+
+        await self.withBackgroundGates(keychainDisabled: true, promptMode: .never, oauthCredentialsMissing: false) {
+            await self.withClock(clock) {
+                #expect(await !self.fetchUsage(strategy, context: context, failure: signedOut))
+                clock.advance(by: 7 * 24 * 60 * 60)
+                #expect(await !strategy.isAvailable(context))
+
+                let recovered = await ProviderInteractionContext.$current.withValue(.userInitiated) {
+                    await self.fetchUsage(strategy, context: context)
+                }
+                #expect(recovered)
+                clock.advance(by: ClaudeCLIUsageSpawnThrottle.minimumBackgroundSpawnInterval + 1)
+                #expect(await strategy.isAvailable(context))
+            }
+        }
+    }
+
+    @Test
+    func `an authentication lockout survives a later non-authentication failure`() async throws {
+        let strategy = self.makeStrategy()
+        let profile = try self.makeProfile(accountID: "account-a")
+        defer { try? FileManager.default.removeItem(at: profile.root) }
+        let context = self.makeContext(environment: profile.environment)
+        let clock = TestClock(Date(timeIntervalSince1970: 1_000_000))
+        let signedOut = ClaudeStatusProbeError.authenticationFailed(
+            "Claude CLI token expired. Run `claude login` to refresh.")
+
+        await self.withBackgroundGates(keychainDisabled: true, promptMode: .never, oauthCredentialsMissing: false) {
+            await self.withClock(clock) {
+                #expect(await !self.fetchUsage(strategy, context: context, failure: signedOut))
+
+                // The user clicks Refresh while offline, so the foreground attempt fails for another reason.
+                let refreshed = await ProviderInteractionContext.$current.withValue(.userInitiated) {
+                    await self.fetchUsage(strategy, context: context, failure: Self.offlineFailure)
+                }
+                #expect(!refreshed)
+                clock.advance(by: 7 * 24 * 60 * 60)
+                #expect(await !strategy.isAvailable(context))
+            }
+        }
+    }
+
     private func makeStrategy() -> ClaudeCLIFetchStrategy {
         ClaudeCLIFetchStrategy(
             useWebExtras: false,
@@ -338,6 +376,70 @@ struct ClaudeCLIBackgroundAvailabilityTests {
 
     private enum ExpectedFetchError: Error {
         case failed
+    }
+
+    private final class TestClock: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value: Date
+
+        init(_ value: Date) {
+            self.value = value
+        }
+
+        func now() -> Date {
+            self.lock.withLock { self.value }
+        }
+
+        func advance(by interval: TimeInterval) {
+            self.lock.withLock {
+                self.value = self.value.addingTimeInterval(interval)
+            }
+        }
+    }
+
+    /// What the probe reports when `claude` renders "Failed to load usage data" because it has no network.
+    private static let offlineFailure = ClaudeStatusProbeError.parseFailed(
+        "Claude CLI could not load usage data. Open the CLI and retry `/usage`.")
+
+    /// Runs one CLI usage fetch in the current interaction context and reports whether it succeeded.
+    private func fetchUsage(
+        _ strategy: ClaudeCLIFetchStrategy,
+        context: ProviderFetchContext,
+        failure: ClaudeStatusProbeError? = nil) async -> Bool
+    {
+        let fetchOverride: ClaudeStatusProbe.FetchOverride = { _, _, _ in
+            if let failure { throw failure }
+            return ClaudeStatusSnapshot(
+                sessionPercentLeft: 90,
+                weeklyPercentLeft: 80,
+                opusPercentLeft: nil,
+                accountEmail: "cli@example.com",
+                accountOrganization: nil,
+                loginMethod: "cli",
+                primaryResetDescription: nil,
+                secondaryResetDescription: nil,
+                opusResetDescription: nil,
+                rawText: "probe raw")
+        }
+        do {
+            _ = try await ClaudeStatusProbe.$fetchOverride.withValue(fetchOverride) {
+                try await strategy.fetch(context)
+            }
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    /// Drives both the availability store and the CLI spawn throttle from one test clock.
+    private func withClock<T>(_ clock: TestClock, operation: () async throws -> T) async rethrows -> T {
+        try await ClaudeCLIUsageSpawnThrottle.withIsolatedStoreForTesting {
+            try await ClaudeCLIUsageSpawnThrottle.withNowOverrideForTesting(clock.now) {
+                try await ClaudeCLIBackgroundAvailability.withNowOverrideForTesting(clock.now) {
+                    try await operation()
+                }
+            }
+        }
     }
 
     private func makeContext(

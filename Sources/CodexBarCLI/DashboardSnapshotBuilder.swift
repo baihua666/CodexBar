@@ -1,7 +1,7 @@
 import CodexBarCore
 import Foundation
 
-struct DashboardClaudeSwapInput {
+struct DashboardAccountsInput: Sendable {
     let accounts: [ProviderAccountUsageSnapshot]?
     let adapterError: String?
     let weeklyWorkDays: Int?
@@ -26,20 +26,21 @@ enum DashboardSnapshotBuilder {
         generatedAt: Date,
         refreshInterval: TimeInterval,
         codexBarVersion: String?,
-        claudeSwap: DashboardClaudeSwapInput? = nil,
-        usageBarsShowUsed: Bool = false) -> DashboardSnapshotPayload
+        accountCollections: [UsageProvider: DashboardAccountsInput] = [:],
+        usageBarsShowUsed: Bool = false,
+        allAccounts: Bool = false) -> DashboardSnapshotPayload
     {
         var costByProvider: [String: CostPayload] = [:]
         for cost in costPayloads {
             costByProvider[cost.provider] = cost
         }
-        var attachedClaudeSwap = false
-        let providers = usagePayloads.enumerated().map { index, payload in
-            var rowClaudeSwap: DashboardClaudeSwapInput?
-            // Provider-specific by design: claude-swap account data belongs only on the first Claude row.
-            if !attachedClaudeSwap, UsageProvider(rawValue: payload.provider) == .claude {
-                rowClaudeSwap = claudeSwap
-                attachedClaudeSwap = true
+        var attachedProviders: Set<UsageProvider> = []
+        let grouped = allAccounts ? Dictionary(grouping: usagePayloads, by: \.provider) : [:]
+        let selectedPayloads = allAccounts ? self.selectedPayloads(usagePayloads, groups: grouped) : usagePayloads
+        let providers = selectedPayloads.enumerated().map { index, payload in
+            var rowAccounts: DashboardAccountsInput?
+            if let provider = UsageProvider(rawValue: payload.provider), attachedProviders.insert(provider).inserted {
+                rowAccounts = accountCollections[provider]
             }
             let presentation = self.providerPresentation(
                 id: payload.provider,
@@ -51,7 +52,10 @@ enum DashboardSnapshotBuilder {
                 presentation: presentation,
                 identityMode: identityMode,
                 generatedAt: generatedAt,
-                claudeSwap: rowClaudeSwap)
+                accountCollection: rowAccounts,
+                accountCollectionIncomplete: allAccounts && self.accountCollectionIncomplete(
+                    provider: payload.provider, payloads: grouped[payload.provider] ?? [], config: config),
+                accountPayloads: allAccounts ? grouped[payload.provider] : nil)
         }
 
         let refreshSeconds = self.dashboardRefreshSeconds(refreshInterval)
@@ -117,20 +121,29 @@ enum DashboardSnapshotBuilder {
         presentation: ProviderPresentation,
         identityMode: DashboardIdentityMode,
         generatedAt: Date,
-        claudeSwap: DashboardClaudeSwapInput?) -> DashboardProviderPayload
+        accountCollection: DashboardAccountsInput?,
+        accountCollectionIncomplete: Bool,
+        accountPayloads: [ProviderPayload]?) -> DashboardProviderPayload
     {
         let provider = UsageProvider(rawValue: payload.provider)
-        let descriptor = provider.map { ProviderDescriptorRegistry.descriptor(for: $0) }
-        let metadata = descriptor?.metadata
 
-        let error = payload.error ?? cost?.error
-        let accounts = claudeSwap?.adapterError == nil
-            ? claudeSwap?.accounts?.map { account in
-                self.makeClaudeSwapAccount(
+        let error = (payload.error ?? cost?.error).map {
+            ProviderErrorPayload(
+                code: $0.code,
+                message: accountPayloads != nil && identityMode != .full ? "Account usage unavailable" : $0.message,
+                kind: $0.kind)
+        }
+        let collectedAccounts = accountPayloads?.enumerated().compactMap { index, payload in
+            self.makeUsageAccount(payload, identityMode: identityMode, number: index + 1)
+        }
+        let accounts = accountCollection?.adapterError == nil
+            ? accountCollection?.accounts?.filter { $0.provider == provider }.enumerated().map { index, account in
+                self.makeAccount(
                     account,
                     identityMode: identityMode,
-                    weeklyWorkDays: claudeSwap?.weeklyWorkDays,
-                    generatedAt: generatedAt)
+                    weeklyWorkDays: accountCollection?.weeklyWorkDays,
+                    generatedAt: generatedAt,
+                    privateLabel: accountPayloads != nil && identityMode != .full ? "Account \(index + 1)" : nil)
             }
             : nil
         return DashboardProviderPayload(
@@ -140,9 +153,11 @@ enum DashboardSnapshotBuilder {
             source: self.dashboardSource(from: payload.source),
             status: self.makeStatus(payload.status),
             identity: self.makeIdentity(provider: provider, usage: payload.usage, mode: identityMode),
-            windows: self.makeWindows(provider: provider, metadata: metadata, usage: payload.usage),
+            windows: self.makeWindows(provider: provider, usage: payload.usage),
             credits: self.makeCredits(payload.credits),
-            cost: self.makeCost(cost, referenceDate: generatedAt),
+            cost: cost != nil
+                ? self.makeCost(cost, referenceDate: generatedAt)
+                : self.makeReportedCost(payload.usage?.costUsage),
             display: presentation.display,
             error: error,
             updatedAt: self.updatedAt(
@@ -150,8 +165,75 @@ enum DashboardSnapshotBuilder {
                 cost: cost,
                 error: error,
                 generatedAt: generatedAt),
-            accounts: accounts,
-            accountsError: claudeSwap?.adapterError)
+            accounts: accountCollection != nil ? accounts :
+                (collectedAccounts?.isEmpty == false ? collectedAccounts : nil),
+            accountsError: accountCollection != nil
+                ? accountCollection?.adapterError.map {
+                    accountPayloads != nil && identityMode != .full ? "Account list unavailable" : $0
+                }
+                : accountCollectionIncomplete ? "Account list incomplete" : nil,
+            warnings: self.makeWarnings(provider: provider, usage: payload.usage))
+    }
+
+    /// Surfaces partial data without forwarding provider-controlled text.
+    static func makeWarnings(provider: UsageProvider?, usage: UsageSnapshot?) -> [DashboardWarningCode] {
+        // Provider-specific by design: only Claude emits this unavailable-model-breakdown detail row.
+        guard provider == .claude,
+              usage?.details.contains(where: { section in
+                  section.rows.contains { $0.id == ClaudeStatusProbe.modelBreakdownDetailRowID }
+              }) == true
+        else { return [] }
+        return [.modelBreakdownUnavailable]
+    }
+
+    private static func accountCollectionIncomplete(
+        provider: String, payloads: [ProviderPayload], config: CodexBarConfig) -> Bool
+    {
+        if payloads.contains(where: \.dashboardAccountsIncomplete) { return true }
+        guard let provider = UsageProvider(rawValue: provider),
+              TokenAccountSupportCatalog.support(for: provider) != nil,
+              let accounts = config.providerConfig(for: provider.instanceID)?.tokenAccounts?.accounts
+        else { return false }
+        let collectedIDs = Set(payloads.compactMap { $0.dashboardAccount?.id })
+        return accounts.contains { !collectedIDs.contains(DashboardUsageAccount.token($0, active: false).id) }
+    }
+
+    /// Keep provider ordering, but use the selected account rather than discovery order.
+    static func selectedPayloads(_ payloads: [ProviderPayload], allAccounts: Bool) -> [ProviderPayload] {
+        guard allAccounts else { return payloads }
+        return self.selectedPayloads(payloads, groups: Dictionary(grouping: payloads, by: \.provider))
+    }
+
+    private static func selectedPayloads(
+        _ payloads: [ProviderPayload],
+        groups: [String: [ProviderPayload]]) -> [ProviderPayload]
+    {
+        var seen = Set<String>()
+        return payloads.compactMap { payload in
+            guard seen.insert(payload.provider).inserted else { return nil }
+            return groups[payload.provider]?.first { $0.dashboardAccount?.active == true } ?? payload
+        }
+    }
+
+    private static func makeUsageAccount(
+        _ payload: ProviderPayload,
+        identityMode: DashboardIdentityMode,
+        number: Int) -> DashboardAccountPayload?
+    {
+        guard let account = payload.dashboardAccount else { return nil }
+        let provider = UsageProvider(rawValue: payload.provider)
+        let label = identityMode == .full ? account.label : "Account \(number)"
+        return DashboardAccountPayload(
+            id: account.id,
+            label: label.isEmpty ? "Account" : label,
+            active: account.active,
+            identity: self.makeIdentity(provider: provider, usage: payload.usage, mode: identityMode),
+            windows: self.makeWindows(provider: provider, usage: payload.usage),
+            pace: payload.pace,
+            error: payload.error.map {
+                identityMode == .full ? $0.message : "Account usage unavailable"
+            },
+            updatedAt: payload.usage?.updatedAt)
     }
 
     private static func providerPresentation(
@@ -177,51 +259,53 @@ enum DashboardSnapshotBuilder {
                 priority: "normal"))
     }
 
-    private static func makeClaudeSwapAccount(
+    private static func makeAccount(
         _ account: ProviderAccountUsageSnapshot,
         identityMode: DashboardIdentityMode,
         weeklyWorkDays: Int?,
-        generatedAt: Date) -> DashboardAccountPayload
+        generatedAt: Date,
+        privateLabel: String? = nil) -> DashboardAccountPayload
     {
-        // Provider-specific by design: identity stays the source email; the card label may be an alias
-        // or an "email · org" disambiguation, and redaction rewrites only the email prefix.
+        // Source identity stays separate from aliases and disambiguated workspace labels.
         let sourceEmail: String? = {
             if let email = account.accountEmail, email.contains("@") { return email }
-            if let email = account.snapshot?.identity?.accountEmail, email.contains("@") { return email }
+            if let email = account.snapshot?.identity(for: account.provider.instanceID)?.accountEmail,
+               email.contains("@") { return email }
             return nil
         }()
         let presentedEmail = identityMode != .none && sourceEmail?.contains("@") == true
             ? self.dashboardEmail(sourceEmail, mode: identityMode)
             : nil
-        let identity = presentedEmail.map { DashboardIdentityPayload(accountEmail: $0, plan: nil) }
+        // Provider-specific by design: claude-swap has no plan; Codex retains its saved account plan.
+        let plan = account.provider == .codex
+            ? self.makeIdentity(provider: account.provider, usage: account.snapshot, mode: identityMode)?.plan : nil
+        let identity = presentedEmail.map { DashboardIdentityPayload(accountEmail: $0, plan: plan) }
         let trimmedLabel = account.displayLabel.trimmingCharacters(in: .whitespacesAndNewlines)
         let fallbackLabel = trimmedLabel.isEmpty ? "Account \(account.id.opaqueID)" : trimmedLabel
-        let label = self.claudeSwapDashboardLabel(
+        let label = self.dashboardAccountLabel(
             displayLabel: fallbackLabel,
             sourceEmail: sourceEmail,
             presentedEmail: presentedEmail,
             accountID: account.id.opaqueID,
             identityMode: identityMode)
-        // Provider-specific by design: claude-swap account windows and pace use Claude's presentation semantics.
-        let metadata = ProviderDescriptorRegistry.descriptor(for: UsageProvider.claude).metadata
         return DashboardAccountPayload(
             id: "\(account.id.source):\(account.id.opaqueID)",
-            label: label,
+            label: privateLabel ?? label,
             active: account.isActive,
             identity: identity,
-            windows: self.makeWindows(provider: .claude, metadata: metadata, usage: account.snapshot),
+            windows: self.makeWindows(provider: account.provider, usage: account.snapshot),
             pace: account.snapshot.flatMap {
                 CLIRenderer.providerPacePayload(
-                    provider: .claude,
+                    provider: account.provider,
                     snapshot: $0,
                     weeklyWorkDays: weeklyWorkDays,
                     now: generatedAt)
             },
-            error: account.error,
+            error: account.error.map { privateLabel != nil ? "Account usage unavailable" : $0 },
             updatedAt: account.snapshot?.updatedAt)
     }
 
-    private static func claudeSwapDashboardLabel(
+    private static func dashboardAccountLabel(
         displayLabel: String,
         sourceEmail: String?,
         presentedEmail: String?,
@@ -285,7 +369,7 @@ enum DashboardSnapshotBuilder {
         return DashboardIdentityPayload(accountEmail: email, plan: plan)
     }
 
-    private static func dashboardEmail(_ email: String?, mode: DashboardIdentityMode) -> String? {
+    static func dashboardEmail(_ email: String?, mode: DashboardIdentityMode) -> String? {
         guard let email = email?.trimmingCharacters(in: .whitespacesAndNewlines),
               !email.isEmpty
         else {
@@ -380,7 +464,6 @@ enum DashboardSnapshotBuilder {
 
     private static func makeWindows(
         provider: UsageProvider?,
-        metadata: ProviderMetadata?,
         usage: UsageSnapshot?) -> [DashboardWindowPayload]
     {
         guard let usage else { return [] }
@@ -391,7 +474,7 @@ enum DashboardSnapshotBuilder {
         if provider == .antigravity, let windows = self.antigravityQuotaSummaryWindows(usage) {
             return windows
         }
-        let labels = self.rateWindowLabels(provider: provider, metadata: metadata, usage: usage)
+        let labels = self.rateWindowLabels(provider: provider, usage: usage)
         var windows: [DashboardWindowPayload] = []
         // Provider-specific by design: Amp subscription payloads model balance and orb as non-time-window kinds.
         let isAmpSubscription = provider == .amp && usage.secondary != nil
@@ -434,35 +517,20 @@ enum DashboardSnapshotBuilder {
         }
     }
 
-    private struct RateWindowLabels {
-        let primary: String
-        let secondary: String
-        let tertiary: String
-    }
-
-    private static func rateWindowLabels(
-        provider: UsageProvider?,
-        metadata: ProviderMetadata?,
-        usage: UsageSnapshot) -> RateWindowLabels
-    {
+    private static func rateWindowLabels(provider: UsageProvider?, usage: UsageSnapshot) -> ProviderRateWindowLabels {
         guard let provider else {
-            return RateWindowLabels(
-                primary: metadata?.sessionLabel ?? "Session",
-                secondary: metadata?.weeklyLabel ?? "Weekly",
-                tertiary: metadata?.opusLabel ?? "Tertiary")
+            return ProviderRateWindowLabels(
+                primary: "Session", secondary: "Weekly", tertiary: "Tertiary", showsTertiary: true)
         }
         let descriptor = ProviderDescriptorRegistry.descriptor(for: provider)
-        let labels = descriptor.presentation.rateWindowLabels(metadata: descriptor.metadata, snapshot: usage)
-        return RateWindowLabels(
-            primary: labels.primary,
-            secondary: labels.secondary,
-            tertiary: labels.tertiary)
+        return descriptor.presentation.rateWindowLabels(metadata: descriptor.metadata, snapshot: usage)
     }
 
-    private static func makeWindow(
+    static func makeWindow(
         kind: String,
         label: String,
         window: RateWindow,
+        usageKnown: Bool = true,
         idle: Bool = false) -> DashboardWindowPayload
     {
         let used = self.clampedPercent(window.usedPercent)
@@ -470,8 +538,8 @@ enum DashboardSnapshotBuilder {
         return DashboardWindowPayload(
             kind: kind,
             label: label,
-            usedPercent: used,
-            remainingPercent: remaining,
+            usedPercent: usageKnown ? used : nil,
+            remainingPercent: usageKnown ? remaining : nil,
             resetAt: window.resetsAt,
             idle: idle)
     }
@@ -483,6 +551,18 @@ enum DashboardSnapshotBuilder {
     private static func makeCredits(_ credits: CreditsSnapshot?) -> DashboardCreditsPayload? {
         guard let credits, credits.balanceReadSucceeded else { return nil }
         return DashboardCreditsPayload(remaining: credits.remaining, unit: "credits")
+    }
+
+    private static func makeReportedCost(_ snapshot: CostUsageTokenSnapshot?) -> DashboardCostPayload? {
+        guard let snapshot, snapshot.currencyCode == "USD", snapshot.historyDays == 30 else { return nil }
+        let incompleteCount = CostUsageIncompleteRequests.sum(snapshot.daily.map(\.incompleteRequestCount))
+        guard snapshot.last30DaysCostUSD != nil || incompleteCount > 0 else { return nil }
+        // Provider history can use completed UTC days; a matching date key does not establish local Today.
+        return DashboardCostPayload(
+            todayUSD: nil,
+            last30DaysUSD: snapshot.last30DaysCostUSD,
+            todayIncompleteRequestCount: nil,
+            last30DaysIncompleteRequestCount: incompleteCount > 0 ? incompleteCount : nil)
     }
 
     private static func makeCost(_ cost: CostPayload?, referenceDate: Date) -> DashboardCostPayload? {

@@ -2,9 +2,9 @@
 # Reproducibly stages the minimal embeddable quickjs-ng engine in Sources/CQuickJS.
 set -eu
 
-QUICKJS_VERSION="0.15.1"
+QUICKJS_VERSION="0.18.0"
 QUICKJS_TAG="v${QUICKJS_VERSION}"
-EXPECTED_SHA256="c4e813951b7c46845096a948e978c620b11ab4cf5fd622ca09c727ec31f42623"
+EXPECTED_SHA256="28bcd89aa3683fd2a946537e5ce3f11cc46b5cbf3383c7561aaef3df5ff9f1dd"
 ARCHIVE_URL="https://github.com/quickjs-ng/quickjs/archive/refs/tags/${QUICKJS_TAG}.tar.gz"
 
 ROOT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)

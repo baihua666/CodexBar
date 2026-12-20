@@ -23,6 +23,8 @@ enum ProviderChoice: String, AppEnum {
     case kimi
     case deepseek
     case openrouter
+    case pi
+    case claudeplatform
 
     static let typeDisplayRepresentation = TypeDisplayRepresentation(name: "Provider")
 
@@ -37,7 +39,7 @@ enum ProviderChoice: String, AppEnum {
         .alibabatokenplan: DisplayRepresentation(title: "Alibaba Token Plan"),
         .qwencloud: DisplayRepresentation(title: "Qwen Cloud"),
         .antigravity: DisplayRepresentation(title: "Antigravity"),
-        .cursor: DisplayRepresentation(title: "Cursor"),
+        .cursor: DisplayRepresentation(title: "Grok Build"),
         .zai: DisplayRepresentation(title: "z.ai / GLM"),
         .copilot: DisplayRepresentation(title: "Copilot"),
         .devin: DisplayRepresentation(title: "Devin"),
@@ -49,6 +51,8 @@ enum ProviderChoice: String, AppEnum {
         .kimi: DisplayRepresentation(title: "Kimi Code"),
         .deepseek: DisplayRepresentation(title: "DeepSeek"),
         .openrouter: DisplayRepresentation(title: "OpenRouter"),
+        .pi: DisplayRepresentation(title: "Pi"),
+        .claudeplatform: DisplayRepresentation(title: "Claude Platform"),
     ]
 
     var provider: UsageProvider {
@@ -71,7 +75,7 @@ enum CompactMetric: String, AppEnum {
     static let caseDisplayRepresentations: [CompactMetric: DisplayRepresentation] = [
         .credits: DisplayRepresentation(title: "Credits left"),
         .todayCost: DisplayRepresentation(title: "Today cost"),
-        .last30DaysCost: DisplayRepresentation(title: "30d cost"),
+        .last30DaysCost: DisplayRepresentation(title: "Cost"),
     ]
 }
 
@@ -101,9 +105,15 @@ struct SwitchWidgetProviderIntent: AppIntent {
     }
 
     func perform() async throws -> some IntentResult {
-        WidgetSelectionStore.saveSelectedProvider(self.provider.provider)
-        WidgetCenter.shared.reloadAllTimelines()
+        self.switchProvider(
+            saveSelection: { WidgetSelectionStore.saveSelectedProvider($0) },
+            reloadTimelines: { WidgetCenter.shared.reloadTimelines(ofKind: $0) })
         return .result()
+    }
+
+    func switchProvider(saveSelection: (UsageProvider) -> Void, reloadTimelines: (String) -> Void) {
+        saveSelection(self.provider.provider)
+        reloadTimelines(CodexBarSwitcherWidget.kind)
     }
 }
 
@@ -156,7 +166,7 @@ struct CodexBarTimelineProvider: AppIntentTimelineProvider {
         return CodexBarWidgetEntry(
             date: Date(),
             provider: provider,
-            snapshot: WidgetSnapshotStore.load() ?? WidgetPreviewData.snapshot())
+            snapshot: WidgetSnapshotStore.load(provider: provider) ?? WidgetPreviewData.snapshot())
     }
 
     func timeline(
@@ -164,7 +174,7 @@ struct CodexBarTimelineProvider: AppIntentTimelineProvider {
         in context: Context) async -> Timeline<CodexBarWidgetEntry>
     {
         let provider = configuration.provider.provider
-        let snapshot = WidgetSnapshotStore.load() ?? WidgetPreviewData.emptySnapshot()
+        let snapshot = WidgetSnapshotStore.load(provider: provider) ?? WidgetPreviewData.emptySnapshot()
         let now = Date()
         let entry = CodexBarWidgetEntry(date: now, provider: provider, snapshot: snapshot)
         let refresh = BurnDownRefreshSchedule.nextRefresh(snapshot: snapshot, provider: provider, now: now)
@@ -175,7 +185,7 @@ struct CodexBarTimelineProvider: AppIntentTimelineProvider {
 struct CodexBarSwitcherTimelineProvider: TimelineProvider {
     func placeholder(in context: Context) -> CodexBarSwitcherEntry {
         let snapshot = WidgetPreviewData.snapshot()
-        let providers = self.availableProviders(from: snapshot)
+        let providers = Self.supportedProviders(from: snapshot)
         return CodexBarSwitcherEntry(
             date: Date(),
             provider: providers.first ?? .codex,
@@ -198,7 +208,7 @@ struct CodexBarSwitcherTimelineProvider: TimelineProvider {
 
     private func makeEntry() -> CodexBarSwitcherEntry {
         let snapshot = WidgetSnapshotStore.load() ?? WidgetPreviewData.emptySnapshot()
-        let providers = self.availableProviders(from: snapshot)
+        let providers = Self.supportedProviders(from: snapshot)
         let stored = WidgetSelectionStore.loadSelectedProvider()
         let selected = providers.first { $0.instanceID == stored } ?? providers.first ?? .codex
         if selected.instanceID != stored {
@@ -209,10 +219,6 @@ struct CodexBarSwitcherTimelineProvider: TimelineProvider {
             provider: selected,
             availableProviders: providers,
             snapshot: snapshot)
-    }
-
-    private func availableProviders(from snapshot: WidgetSnapshot) -> [UsageProvider] {
-        Self.supportedProviders(from: snapshot)
     }
 
     static func supportedProviders(from snapshot: WidgetSnapshot) -> [UsageProvider] {
@@ -244,7 +250,7 @@ struct CodexBarCompactTimelineProvider: AppIntentTimelineProvider {
             date: Date(),
             provider: provider,
             metric: metric,
-            snapshot: WidgetSnapshotStore.load() ?? WidgetPreviewData.snapshot())
+            snapshot: WidgetSnapshotStore.load(provider: provider) ?? WidgetPreviewData.snapshot())
     }
 
     func timeline(
@@ -253,7 +259,7 @@ struct CodexBarCompactTimelineProvider: AppIntentTimelineProvider {
     {
         let provider = configuration.provider.provider
         let metric = configuration.metric
-        let snapshot = WidgetSnapshotStore.load() ?? WidgetPreviewData.emptySnapshot()
+        let snapshot = WidgetSnapshotStore.load(provider: provider) ?? WidgetPreviewData.emptySnapshot()
         let entry = CodexBarCompactEntry(
             date: Date(),
             provider: provider,
@@ -270,15 +276,20 @@ enum WidgetPreviewData {
     }
 
     static func snapshot() -> WidgetSnapshot {
-        let primary = RateWindow(usedPercent: 35, windowMinutes: 300, resetsAt: nil, resetDescription: "Resets in 4h")
+        let now = Date()
+        let primary = RateWindow(
+            usedPercent: 35,
+            windowMinutes: 300,
+            resetsAt: now.addingTimeInterval(4 * 3600),
+            resetDescription: "Resets in 4h")
         let secondary = RateWindow(
             usedPercent: 60,
             windowMinutes: 10080,
-            resetsAt: nil,
+            resetsAt: now.addingTimeInterval(3 * 86400),
             resetDescription: "Resets in 3d")
         let entry = WidgetSnapshot.ProviderEntry(
             provider: .codex,
-            updatedAt: Date(),
+            updatedAt: now,
             primary: primary,
             secondary: secondary,
             tertiary: nil,
@@ -298,6 +309,6 @@ enum WidgetPreviewData {
                 WidgetSnapshot.DailyUsagePoint(dayKey: "2025-12-06", totalTokens: 70000, costUSD: 8.9),
                 WidgetSnapshot.DailyUsagePoint(dayKey: "2025-12-07", totalTokens: 110_000, costUSD: 13.7),
             ])
-        return WidgetSnapshot(entries: [entry], generatedAt: Date())
+        return WidgetSnapshot(entries: [entry], generatedAt: now)
     }
 }

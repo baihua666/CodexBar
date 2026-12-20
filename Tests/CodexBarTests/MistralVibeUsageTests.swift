@@ -1,9 +1,9 @@
 import Foundation
+import Testing
+@testable import CodexBarCore
 #if canImport(FoundationNetworking)
 import FoundationNetworking
 #endif
-import Testing
-@testable import CodexBarCore
 
 private final class MistralRequestCapture: @unchecked Sendable {
     private let lock = NSLock()
@@ -104,6 +104,39 @@ struct MistralVibeUsageTests {
             "ory_session_safari=valid",
         ])
     }
+
+    @Test
+    func `tries later browser sessions after a login redirect`() async throws {
+        let headerLog = MistralCookieHeaderLog()
+        let usageData = Data(Self.billingUsageResponseJSON.utf8)
+        let sessions = try [
+            Self.session(cookieName: "ory_session_cached", value: "expired", sourceLabel: "Chrome"),
+            Self.session(cookieName: "ory_session_firefox", value: "valid", sourceLabel: "Firefox"),
+        ]
+        let transport = ProviderHTTPTransportHandler { request in
+            guard let url = request.url else { throw URLError(.badURL) }
+            if url.host == "admin.mistral.ai", url.path == "/api/billing/v2/usage" {
+                headerLog.record(request)
+                let cookieHeader = request.value(forHTTPHeaderField: "Cookie") ?? ""
+                if cookieHeader.contains("ory_session_firefox=valid") {
+                    return try (usageData, Self.response(url: url, statusCode: 200))
+                }
+                return try (Data(), Self.response(url: url, statusCode: 302, location: Self.loginLocation))
+            }
+            return try (Data(), Self.response(url: url, statusCode: 404))
+        }
+
+        let (_, session) = try await MistralWebFetchStrategy.fetchUsageFromSessions(
+            sessions,
+            timeout: 2,
+            transport: transport)
+
+        #expect(session.sourceLabel == "Firefox")
+        #expect(headerLog.headers == [
+            "ory_session_cached=expired",
+            "ory_session_firefox=valid",
+        ])
+    }
     #endif
 
     @Test
@@ -158,53 +191,136 @@ struct MistralVibeUsageTests {
         #expect(request.allHTTPHeaderFields?.values.contains { $0.contains("ory_session") } != true)
     }
 
-    @Test
-    func `rejects csrf values that could add cookies or headers`() {
-        #expect(throws: MistralUsageError.self) {
-            try MistralUsageFetcher.vibeCookieHeader(csrfToken: "csrf; ory_session_secret=leak")
+    @Test(arguments: ["csrf; ory_session_secret=leak", "csrf\r\nX-Leak: value"])
+    func `rejects csrf values that could add cookies or headers`(token: String) async {
+        let transport = ProviderHTTPTransportHandler { _ in
+            Issue.record("Invalid CSRF token reached the console")
+            throw URLError(.badURL)
         }
-        #expect(throws: MistralUsageError.self) {
-            try MistralUsageFetcher.vibeCookieHeader(csrfToken: "csrf\r\nX-Leak: value")
+        await #expect(throws: MistralUsageError.self) {
+            try await MistralUsageFetcher.fetchVibeUsage(csrfToken: token, transport: transport)
         }
     }
 
-    @Test
-    func `optional subscription request propagates in flight cancellation`() async throws {
-        let started = AsyncStream<Void>.makeStream(of: Void.self)
-        let transport = ProviderHTTPTransportHandler { _ in
-            started.continuation.yield(())
-            try await Task.sleep(for: .seconds(30))
-            throw URLError(.timedOut)
+    private static func fetchWithOptionalFailure(
+        failure: @escaping @Sendable (URL) async throws -> (Data, URLResponse)) async throws -> UsageSnapshot
+    {
+        let transport = ProviderHTTPTransportHandler { request in
+            let url = try #require(request.url)
+            if url.path == "/api/billing/v2/usage" {
+                return try (Data(Self.billingUsageResponseJSON.utf8), Self.response(url: url, statusCode: 200))
+            }
+            return try await failure(url)
         }
+        return try await MistralWebFetchStrategy.fetchUsageWithVibe(
+            cookieHeader: "ory_session_fixture=test", csrfToken: "csrf-value", timeout: 30, transport: transport)
+    }
+
+    @Test
+    func `optional subscription request propagates in flight cancellation`() async {
+        let started = AsyncStream<Void>.makeStream(of: Void.self)
         let task = Task {
-            try await MistralWebFetchStrategy.fetchOptionalVibeUsage(
-                csrfToken: "csrf-value",
-                timeout: 30,
-                transport: transport)
+            defer { started.continuation.finish() }
+            return try await Self.fetchWithOptionalFailure { url in
+                guard url.host == "console.mistral.ai" else { throw URLError(.cannotConnectToHost) }
+                started.continuation.yield(())
+                try await Task.sleep(for: .seconds(30))
+                throw URLError(.timedOut)
+            }
         }
 
         var iterator = started.stream.makeAsyncIterator()
-        _ = await iterator.next()
+        let reachedConsole: Void? = await iterator.next()
+        #expect(reachedConsole != nil)
         task.cancel()
 
         await #expect(throws: CancellationError.self) {
             try await task.value
         }
-        started.continuation.finish()
     }
 
     @Test
     func `optional subscription request ignores ordinary endpoint failures`() async throws {
-        let transport = ProviderHTTPTransportHandler { _ in
-            throw URLError(.cannotConnectToHost)
+        let result = try await Self.fetchWithOptionalFailure { _ in throw URLError(.cannotConnectToHost) }
+        #expect(result.mistralUsage != nil)
+        #expect(result.extraRateWindows == nil)
+    }
+
+    @Test(arguments: [301, 302, 303, 307, 308])
+    func `login redirect from billing usage is invalid credentials`(statusCode: Int) async {
+        let transport = ProviderHTTPTransportHandler { request in
+            let url = try #require(request.url)
+            return try (Data(), Self.response(url: url, statusCode: statusCode, location: Self.loginLocation))
         }
 
-        let result = try await MistralWebFetchStrategy.fetchOptionalVibeUsage(
-            csrfToken: "csrf-value",
-            timeout: 2,
-            transport: transport)
+        await #expect {
+            _ = try await MistralUsageFetcher.fetchUsage(
+                cookieHeader: "ory_session_x=expired",
+                csrfToken: nil,
+                timeout: 2,
+                transport: transport)
+        } throws: { error in
+            guard case MistralUsageError.invalidCredentials = error else { return false }
+            return true
+        }
+    }
 
-        #expect(result == nil)
+    @Test(arguments: [
+        nil,
+        "",
+        "not a url \u{0}",
+        "/organization/usage",
+        "https://admin.mistral.ai/self-service/login/browser",
+        "https://auth.mistral.ai/self-service/registration/browser",
+        "https://auth.mistral.ai/self-service/loginx",
+        "http://auth.mistral.ai/self-service/login/browser",
+        "https://auth.mistral.ai.example.com/self-service/login/browser",
+    ])
+    func `other redirects stay API errors`(location: String?) async {
+        let transport = ProviderHTTPTransportHandler { request in
+            let url = try #require(request.url)
+            return try (Data(), Self.response(url: url, statusCode: 302, location: location))
+        }
+
+        await #expect {
+            _ = try await MistralUsageFetcher.fetchUsage(
+                cookieHeader: "ory_session_x=expired",
+                csrfToken: nil,
+                timeout: 2,
+                transport: transport)
+        } throws: { error in
+            if case MistralUsageError.httpStatus(302) = error { return true }
+            return false
+        }
+    }
+
+    @Test
+    func `login redirect on the console Vibe request is invalid credentials`() async {
+        let transport = ProviderHTTPTransportHandler { request in
+            let url = try #require(request.url)
+            return try (Data(), Self.response(url: url, statusCode: 302, location: Self.loginLocation))
+        }
+
+        await #expect {
+            _ = try await MistralUsageFetcher.fetchVibeUsage(
+                csrfToken: "csrf-value",
+                timeout: 2,
+                transport: transport)
+        } throws: { error in
+            guard case MistralUsageError.invalidCredentials = error else { return false }
+            return true
+        }
+    }
+
+    @Test
+    func `optional requests stay best effort after a login redirect`() async throws {
+        let result = try await Self.fetchWithOptionalFailure { url in
+            try (Data(), Self.response(url: url, statusCode: 302, location: Self.loginLocation))
+        }
+        #expect(result.mistralUsage != nil)
+        #expect(result.mistralUsage?.credits == nil)
+        #expect(result.primary == nil)
+        #expect(result.extraRateWindows == nil)
     }
 
     @Test
@@ -383,11 +499,14 @@ struct MistralVibeUsageTests {
         """
     }
 
-    private static func response(url: URL, statusCode: Int) throws -> HTTPURLResponse {
+    private static let loginLocation =
+        "https://auth.mistral.ai/self-service/login/browser?return_to=https%3A%2F%2Fadmin.mistral.ai%2Fapi"
+
+    private static func response(url: URL, statusCode: Int, location: String? = nil) throws -> HTTPURLResponse {
         try #require(HTTPURLResponse(
             url: url,
             statusCode: statusCode,
             httpVersion: nil,
-            headerFields: nil))
+            headerFields: location.map { ["Location": $0] }))
     }
 }

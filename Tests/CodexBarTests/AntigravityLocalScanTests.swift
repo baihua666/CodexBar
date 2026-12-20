@@ -26,8 +26,165 @@ struct AntigravityLocalScanTests {
         #expect(report.coverage == (count <= 500 ? .complete : .partial))
         #expect(report.statistics.files == min(count, 500))
         #expect(report.statistics.rows == 0)
-        #expect(report.statistics.sqliteHandlesOpened == min(count, 500))
+        #expect(report.statistics.sqliteHandlesOpened == report.statistics.files)
         #expect(report.statistics.sqliteHandlesClosed == report.statistics.sqliteHandlesOpened)
+    }
+
+    @Test
+    func `cached history leaves the database allowance available for new conversations`() throws {
+        let fixture = try Fixture()
+        try fixture.database("first", blobs: [Fixture.blob()])
+        var limits = AntigravityLocalReader.Limits()
+        limits.databases = 1
+        let exact = try fixture.report(limits: limits)
+        #expect(exact.coverage == .complete)
+        #expect(exact.report.summary?.totalTokens == 187)
+
+        try fixture.database("second", blobs: [Fixture.blob()])
+        let exceeded = try fixture.report(limits: limits)
+        #expect(exceeded.coverage == .complete)
+        #expect(exceeded.report.summary?.totalTokens == 374)
+        #expect(exceeded.statistics.files == 1)
+        #expect(exceeded.statistics.sqliteHandlesOpened == 1)
+    }
+
+    @Test
+    func `history beyond the former row cap produces a complete report`() async throws {
+        let fixture = try Fixture()
+        let blob = Fixture.blob().map { String(format: "%02x", $0) }.joined()
+        for file in 0..<6 {
+            let database = try Fixture.open(fixture.database("session-\(file)"))
+            defer { sqlite3_close(database) }
+            try Fixture.execute(database, """
+            WITH RECURSIVE rows(idx) AS (
+                SELECT 1
+                UNION ALL SELECT idx + 1 FROM rows WHERE idx < 10000
+            )
+            INSERT INTO gen_metadata (idx, data)
+            SELECT idx, X'\(blob)' FROM rows
+            """)
+        }
+
+        let report = try fixture.report()
+        #expect(report.coverage == .complete)
+        #expect(report.statistics.rows == 60000)
+        #expect(report.report.summary?.totalTokens == 60000 * 187)
+        #expect(report.statistics.sqliteHandlesOpened == report.statistics.sqliteHandlesClosed)
+        let snapshot = try await fixture.snapshot()
+        #expect(snapshot.historyCoverageIsEstablished)
+        #expect(snapshot.last30DaysTokens == 60000 * 187)
+    }
+
+    @Test
+    func `expanded payload and time allowances still stop at their boundaries`() throws {
+        var elapsed = 0.0
+        let limits = AntigravityLocalReader.Limits()
+        let budget = AntigravityLocalReader.Budget(limits: limits, clock: { elapsed }, cancellation: {})
+        try budget.chargeBytes(256 * 1024 * 1024)
+        elapsed = 10
+        try budget.check()
+        try budget.chargeBytes(limits.bytes - budget.statistics.attemptedBytes)
+        #expect(throws: AntigravityLocalReader.ScanFailure.self) { try budget.chargeBytes(1) }
+        elapsed = limits.duration
+        #expect(throws: AntigravityLocalReader.ScanFailure.self) { try budget.check() }
+    }
+
+    @Test
+    func `the schema byte allowance applies to each database rather than the whole history`() throws {
+        let fixture = try Fixture()
+        try fixture.database("session-1", blobs: [Fixture.blob()])
+        let initial = try fixture.report(clock: { 0 })
+        #expect(initial.coverage == .complete)
+        #expect(initial.report.summary?.totalTokens == 187)
+
+        // Many small schemas together exceed one database's allowance without truncating the scan.
+        try fixture.database("session-2", blobs: [Fixture.blob()])
+        try fixture.database("session-3", blobs: [Fixture.blob()])
+        var limits = AntigravityLocalReader.Limits()
+        limits.schemaBytes = initial.statistics.schemaBytes
+        let report = try fixture.report(limits: limits, clock: { 0 })
+        #expect(report.coverage == .complete)
+        #expect(report.report.summary?.totalTokens == 561)
+        #expect(report.statistics.files == 3)
+        #expect(report.statistics.schemaBytes > limits.schemaBytes)
+    }
+
+    @Test(arguments: ["session-0", "session-2", "session-4"])
+    func `an oversized schema withholds only its own database and keeps the other rows as partial history`(
+        oversizedSession: String) throws
+    {
+        let fixture = try Fixture()
+        try fixture.database("session-1", blobs: [Fixture.blob()])
+        let initial = try fixture.report(clock: { 0 })
+        #expect(initial.coverage == .complete)
+
+        // Catalogue entries before gen_metadata are inspected, so this schema is larger than session-1's.
+        let url = try fixture.database(oversizedSession)
+        let database = try Fixture.open(url)
+        defer { sqlite3_close(database) }
+        try Fixture.execute(database, """
+        DROP TABLE gen_metadata;
+        CREATE TABLE an_unrelated_table_with_a_long_name (value);
+        CREATE TABLE gen_metadata (idx INTEGER, data BLOB);
+        """)
+        try Fixture.insert(database, row: 0, blob: Fixture.blob())
+        try fixture.database("session-3", blobs: [Fixture.blob()])
+        var limits = AntigravityLocalReader.Limits()
+        limits.schemaBytes = initial.statistics.schemaBytes
+        let partial = try fixture.report(limits: limits, clock: { 0 })
+        #expect(partial.coverage == .partial)
+        #expect(partial.report.summary?.totalTokens == 374)
+        #expect(partial.statistics.files == 3)
+        #expect(partial.statistics.rows == 2)
+        #expect(partial.statistics.sqliteHandlesOpened == partial.statistics.sqliteHandlesClosed)
+    }
+
+    @Test
+    func `generation and step table inspection share one database schema allowance`() throws {
+        let fixture = try Fixture()
+        let stepUUID = "schema-budget-step"
+        try fixture.database(
+            blobs: [Fixture.blobWithRootEnvelope(stepUUID: stepUUID, seconds: nil)],
+            stepBlobs: [Fixture.stepMetadataBlob(stepUUID: stepUUID, seconds: 1_787_832_000)])
+        let complete = try fixture.report(clock: { 0 })
+        #expect(complete.coverage == .complete)
+        #expect(complete.report.summary?.totalTokens == 187)
+
+        var limits = AntigravityLocalReader.Limits()
+        limits.schemaBytes = complete.statistics.schemaBytes - 1
+        let partial = try fixture.report(limits: limits, clock: { 0 })
+        #expect(partial.coverage == .partial)
+        #expect(partial.report.data.isEmpty)
+        #expect(partial.statistics.rows == 1)
+        #expect(partial.statistics.schemaBytes > limits.schemaBytes)
+        #expect(partial.statistics.sqliteHandlesOpened == partial.statistics.sqliteHandlesClosed)
+    }
+
+    @Test
+    func `hard row exhaustion across databases retains completed conversations`() throws {
+        let fixture = try Fixture()
+        try fixture.database("first", blobs: [Fixture.blob()])
+        try fixture.database("second", blobs: [Fixture.blob()])
+        var limits = AntigravityLocalReader.Limits()
+        limits.rows = 1
+        let report = try fixture.report(limits: limits)
+        #expect(report.coverage == .partial)
+        #expect(report.report.summary?.totalTokens == 187)
+        #expect(report.statistics.files == 2)
+    }
+
+    @Test
+    func `hard byte exhaustion across databases retains completed conversations`() throws {
+        let fixture = try Fixture()
+        let blob = Fixture.blob()
+        try fixture.database("first", blobs: [blob])
+        try fixture.database("second", blobs: [blob])
+        var limits = AntigravityLocalReader.Limits()
+        limits.bytes = blob.count
+        let report = try fixture.report(limits: limits)
+        #expect(report.coverage == .partial)
+        #expect(report.report.summary?.totalTokens == 187)
+        #expect(report.statistics.files == 2)
     }
 
     @Test
@@ -215,6 +372,25 @@ struct AntigravityLocalScanTests {
     }
 
     @Test
+    func `secondary byte exhaustion cannot publish primary rows as partial history`() throws {
+        let fixture = try Fixture()
+        let stepUUID = "bounded-secondary-history"
+        let primary = Fixture.blob()
+        let pending = Fixture.blobWithRootEnvelope(stepUUID: stepUUID, seconds: nil)
+        let step = Fixture.stepMetadataBlob(stepUUID: stepUUID, seconds: 1_787_832_000)
+        try fixture.database(blobs: [primary, pending], stepBlobs: [step])
+        #expect(try fixture.report().coverage == .complete)
+
+        var limits = AntigravityLocalReader.Limits()
+        limits.databaseBytes = primary.count + pending.count
+        let report = try fixture.report(limits: limits)
+        #expect(report.coverage == .partial)
+        #expect(report.report.data.isEmpty)
+        #expect(report.report.summary == nil)
+        #expect(report.statistics.sqliteHandlesOpened == report.statistics.sqliteHandlesClosed)
+    }
+
+    @Test
     func `step lookup reaches beyond the primary row cap within the shared budget`() throws {
         let fixture = try Fixture()
         let stepUUID = "sparse-step-uuid"
@@ -303,15 +479,21 @@ struct AntigravityLocalScanTests {
         })
         #expect(report.coverage == .partial)
         #expect(tick == 4)
-        tick = 0
-        limits.duration = 20
-        let parsing = try fixture.report(limits: limits, clock: {
-            defer { tick += 1 }
-            return tick
-        })
-        #expect(parsing.coverage == .partial)
-        #expect(parsing.statistics.rows == 1)
-        #expect(parsing.statistics.sqliteHandlesOpened == parsing.statistics.sqliteHandlesClosed)
+        var budget: AntigravityLocalReader.Budget?
+        defer { budget = nil }
+        // Expire after parsing work starts, independently of the number of discovery checks.
+        budget = AntigravityLocalReader.Budget(
+            limits: limits,
+            clock: { budget?.statistics.rows == 1 ? limits.duration : 0 },
+            cancellation: {})
+        let parsingBudget = try #require(budget)
+        let databases = try AntigravityLocalReader.discover(
+            roots: fixture.context.databaseRoots, extension: "db", budget: parsingBudget)
+        let parsing = try AntigravityLocalReader.readDatabasesIncrementally(
+            databases.paths, context: fixture.context, budget: parsingBudget)
+        #expect(!parsing.isComplete)
+        #expect(parsingBudget.statistics.rows == 1)
+        #expect(parsingBudget.statistics.sqliteHandlesOpened == parsingBudget.statistics.sqliteHandlesClosed)
     }
 
     @Test

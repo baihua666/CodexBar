@@ -6,12 +6,19 @@ import Testing
 @Suite(.serialized)
 @MainActor
 struct StatusItemBalanceDisplayTests {
-    @Test
-    func `menu bar display text uses open router balance`() {
+    @Test(arguments: [
+        (MenuBarDisplayMode.both, MenuBarMetricPreference.automatic, "$12.34"),
+        (.resetTime, .automatic, "$12.34"),
+        (.both, .primary, "25%"),
+    ])
+    func `open router text respects display mode and metric preference`(
+        mode: MenuBarDisplayMode, preference: MenuBarMetricPreference, expected: String)
+    {
         let settings = self.makeSettings(
             suiteName: "StatusItemBalanceDisplayTests-openrouter-balance",
             provider: .openrouter)
-        settings.setMenuBarMetricPreference(.automatic, for: .openrouter)
+        settings.menuBarDisplayMode = mode
+        settings.setMenuBarMetricPreference(preference, for: .openrouter)
         let (store, controller) = self.makeStoreAndController(settings: settings)
         defer { controller.releaseStatusItemsForTesting() }
         let snapshot = Self.openRouterSnapshot()
@@ -21,30 +28,11 @@ struct StatusItemBalanceDisplayTests {
 
         let displayText = controller.menuBarDisplayText(for: .openrouter, snapshot: snapshot)
 
-        #expect(displayText == "$12.34")
+        #expect(displayText == expected)
     }
 
-    @Test
-    func `reset time mode preserves automatic open router balance`() {
-        let settings = self.makeSettings(
-            suiteName: "StatusItemBalanceDisplayTests-openrouter-reset-time",
-            provider: .openrouter)
-        settings.menuBarDisplayMode = .resetTime
-        settings.setMenuBarMetricPreference(.automatic, for: .openrouter)
-        let (store, controller) = self.makeStoreAndController(settings: settings)
-        defer { controller.releaseStatusItemsForTesting() }
-        let snapshot = Self.openRouterSnapshot()
-
-        store._setSnapshotForTesting(snapshot, provider: .openrouter)
-        store._setErrorForTesting(nil, provider: .openrouter)
-
-        let displayText = controller.menuBarDisplayText(for: .openrouter, snapshot: snapshot)
-
-        #expect(displayText == "$12.34")
-    }
-
-    @Test
-    func `menu bar display text uses zen balance when open code has no subscription`() {
+    @Test(arguments: [(23.75, "$23.75"), (-4.25, "-$4.25")])
+    func `open code without a subscription shows signed zen balance`(balance: Double, expected: String) {
         let settings = self.makeSettings(
             suiteName: "StatusItemBalanceDisplayTests-opencodego-zen-only",
             provider: .opencodego)
@@ -54,7 +42,7 @@ struct StatusItemBalanceDisplayTests {
             primary: nil,
             secondary: nil,
             providerCost: ProviderCostSnapshot(
-                used: 23.75,
+                used: balance,
                 limit: 0,
                 currencyCode: "USD",
                 period: "Zen balance",
@@ -66,37 +54,11 @@ struct StatusItemBalanceDisplayTests {
 
         let displayText = controller.menuBarDisplayText(for: .opencodego, snapshot: snapshot)
 
-        #expect(displayText == "$23.75")
+        #expect(displayText == expected)
     }
 
     @Test
-    func `menu bar display text uses negative zen balance when open code is in deficit`() {
-        let settings = self.makeSettings(
-            suiteName: "StatusItemBalanceDisplayTests-opencodego-zen-deficit",
-            provider: .opencodego)
-        let (store, controller) = self.makeStoreAndController(settings: settings)
-        defer { controller.releaseStatusItemsForTesting() }
-        let snapshot = UsageSnapshot(
-            primary: nil,
-            secondary: nil,
-            providerCost: ProviderCostSnapshot(
-                used: -4.25,
-                limit: 0,
-                currencyCode: "USD",
-                period: "Zen balance",
-                updatedAt: Date()),
-            updatedAt: Date())
-
-        store._setSnapshotForTesting(snapshot, provider: .opencodego)
-        store._setErrorForTesting(nil, provider: .opencodego)
-
-        let displayText = controller.menuBarDisplayText(for: .opencodego, snapshot: snapshot)
-
-        #expect(displayText == "-$4.25")
-    }
-
-    @Test
-    func `menu bar display text keeps open code subscription percentage`() {
+    func `menu bar display text prefers the most constrained open code subscription quota to zen balance`() {
         let settings = self.makeSettings(
             suiteName: "StatusItemBalanceDisplayTests-opencodego-subscription",
             provider: .opencodego)
@@ -118,7 +80,7 @@ struct StatusItemBalanceDisplayTests {
 
         let displayText = controller.menuBarDisplayText(for: .opencodego, snapshot: snapshot)
 
-        #expect(displayText == "12%")
+        #expect(displayText == "34%")
     }
 
     @Test
@@ -145,24 +107,6 @@ struct StatusItemBalanceDisplayTests {
         let displayText = controller.menuBarDisplayText(for: .moonshot, snapshot: snapshot)
 
         #expect(displayText == "$49.58")
-    }
-
-    @Test
-    func `menu bar display text respects open router primary metric preference`() {
-        let settings = self.makeSettings(
-            suiteName: "StatusItemBalanceDisplayTests-openrouter-primary-metric",
-            provider: .openrouter)
-        settings.setMenuBarMetricPreference(.primary, for: .openrouter)
-        let (store, controller) = self.makeStoreAndController(settings: settings)
-        defer { controller.releaseStatusItemsForTesting() }
-        let snapshot = Self.openRouterSnapshot()
-
-        store._setSnapshotForTesting(snapshot, provider: .openrouter)
-        store._setErrorForTesting(nil, provider: .openrouter)
-
-        let displayText = controller.menuBarDisplayText(for: .openrouter, snapshot: snapshot)
-
-        #expect(displayText == "25%")
     }
 
     @Test
@@ -239,30 +183,11 @@ struct StatusItemBalanceDisplayTests {
         store._setSnapshotForTesting(snapshot, provider: .deepseek)
         store._setErrorForTesting(nil, provider: .deepseek)
 
-        let statusItemData = controller.menuBarLayoutRenderData(
-            provider: .deepseek,
-            snapshot: snapshot,
-            warningFlash: false)
-        let previewData = MenuBarLayoutPreview(
-            layout: layout,
-            provider: .deepseek,
-            settings: settings,
-            store: store)
-            .liveData(provider: .deepseek, snapshot: snapshot)
-
-        for data in [statusItemData, previewData] {
-            let rendered = MenuBarLayoutRenderer().render(
-                layout: layout,
-                data: data,
-                icon: nil,
-                options: MenuBarLayoutRenderOptions(
-                    size: .regular,
-                    highContrast: false,
-                    showUsed: true,
-                    conditionals: [],
-                    appearanceName: "aqua",
-                    isDebugApp: false,
-                    now: Date()))
+        for data in self.layoutData(
+            provider: .deepseek, snapshot: snapshot, layout: layout, controller: controller)
+        {
+            let rendered = self.render(
+                layout: layout, data: data, icon: nil, showUsed: true)
 
             #expect(data.automatic?.resetDescription == "¥2.23")
             #expect(rendered.attributedTitle.string == "¥2.23")
@@ -342,16 +267,16 @@ struct StatusItemBalanceDisplayTests {
             provider: .deepinfra)
         let (store, controller) = self.makeStoreAndController(settings: settings)
         defer { controller.releaseStatusItemsForTesting() }
-        let snapshot = DeepInfraUsageSnapshot(
-            availableBalanceUSD: 12.34,
-            amountOwedUSD: 0,
-            currentMonthCostUSD: 1.25,
-            recentCostUSD: 1.25,
-            spendingLimitUSD: nil,
-            suspended: false,
-            suspendReason: nil,
-            updatedAt: Date())
-            .toUsageSnapshot()
+        let snapshot = UsageSnapshot(
+            primary: .init(
+                usedPercent: 0,
+                windowMinutes: nil,
+                resetsAt: nil,
+                resetDescription: "$12.34 available · $1.25 spent this month"),
+            secondary: nil,
+            updatedAt: Date(),
+            identity: .init(providerID: .deepinfra, accountEmail: nil, accountOrganization: nil, loginMethod: nil),
+            dataConfidence: .exact)
 
         store._setSnapshotForTesting(snapshot, provider: .deepinfra)
         store._setErrorForTesting(nil, provider: .deepinfra)
@@ -362,16 +287,16 @@ struct StatusItemBalanceDisplayTests {
     @Test
     func `DeepInfra card shows balance text without an inferred percentage bar`() throws {
         let now = Date()
-        let snapshot = DeepInfraUsageSnapshot(
-            availableBalanceUSD: 95.81,
-            amountOwedUSD: 0,
-            currentMonthCostUSD: 3.94,
-            recentCostUSD: 3.94,
-            spendingLimitUSD: nil,
-            suspended: false,
-            suspendReason: nil,
-            updatedAt: now)
-            .toUsageSnapshot()
+        let snapshot = UsageSnapshot(
+            primary: .init(
+                usedPercent: 0,
+                windowMinutes: nil,
+                resetsAt: nil,
+                resetDescription: "$95.81 available · $3.94 spent this month"),
+            secondary: nil,
+            updatedAt: now,
+            identity: .init(providerID: .deepinfra, accountEmail: nil, accountOrganization: nil, loginMethod: nil),
+            dataConfidence: .exact)
         let metadata = try #require(ProviderDefaults.metadata[.deepinfra])
 
         let model = UsageMenuCardView.Model.make(.init(
@@ -400,36 +325,23 @@ struct StatusItemBalanceDisplayTests {
         #expect(balance.resetText == nil)
     }
 
-    @Test
-    func `menu bar display text marks DeepInfra amount owed`() {
-        let snapshot = DeepInfraUsageSnapshot(
-            availableBalanceUSD: 0,
-            amountOwedUSD: 2.75,
-            currentMonthCostUSD: 3,
-            recentCostUSD: 3,
-            spendingLimitUSD: nil,
-            suspended: false,
-            suspendReason: nil,
-            updatedAt: Date())
-            .toUsageSnapshot()
+    @Test(arguments: [
+        ("$2.75 owed · $3.00 spent this month", "-$2.75"),
+        ("Suspended: Payment review · $4.00 available · $3.00 spent this month", "$4.00"),
+    ])
+    func `DeepInfra balance preserves debt and suspended account amounts`(detail: String, expected: String) {
+        let snapshot = UsageSnapshot(
+            primary: .init(
+                usedPercent: 100,
+                windowMinutes: nil,
+                resetsAt: nil,
+                resetDescription: detail),
+            secondary: nil,
+            updatedAt: Date(),
+            identity: .init(providerID: .deepinfra, accountEmail: nil, accountOrganization: nil, loginMethod: nil),
+            dataConfidence: .exact)
 
-        #expect(StatusItemController.menuBarBalanceDisplayText(provider: .deepinfra, snapshot: snapshot) == "-$2.75")
-    }
-
-    @Test
-    func `menu bar display text keeps DeepInfra balance when suspended`() {
-        let snapshot = DeepInfraUsageSnapshot(
-            availableBalanceUSD: 4,
-            amountOwedUSD: 0,
-            currentMonthCostUSD: 3,
-            recentCostUSD: 3,
-            spendingLimitUSD: nil,
-            suspended: true,
-            suspendReason: "Payment review",
-            updatedAt: Date())
-            .toUsageSnapshot()
-
-        #expect(StatusItemController.menuBarBalanceDisplayText(provider: .deepinfra, snapshot: snapshot) == "$4.00")
+        #expect(MenuBarLayoutBalanceResolver.balance(provider: .deepinfra, snapshot: snapshot) == expected)
     }
 
     @Test
@@ -514,17 +426,7 @@ struct StatusItemBalanceDisplayTests {
             provider: .mistral)
         let (store, controller) = self.makeStoreAndController(settings: settings)
         defer { controller.releaseStatusItemsForTesting() }
-        let snapshot = MistralUsageSnapshot(
-            totalCost: 1.2345,
-            currency: "EUR",
-            currencySymbol: "€",
-            totalInputTokens: 10000,
-            totalOutputTokens: 5000,
-            totalCachedTokens: 0,
-            modelCount: 2,
-            startDate: nil,
-            endDate: nil,
-            updatedAt: Date()).toUsageSnapshot()
+        let snapshot = Self.mistralSnapshot()
 
         store._setSnapshotForTesting(snapshot, provider: .mistral)
         store._setErrorForTesting(nil, provider: .mistral)
@@ -544,18 +446,7 @@ struct StatusItemBalanceDisplayTests {
         settings.setMenuBarMetricPreference(.monthlyPlan, for: .mistral)
         let (store, controller) = self.makeStoreAndController(settings: settings)
         defer { controller.releaseStatusItemsForTesting() }
-        let snapshot = MistralUsageSnapshot(
-            totalCost: 1.2345,
-            currency: "EUR",
-            currencySymbol: "€",
-            totalInputTokens: 10000,
-            totalOutputTokens: 5000,
-            totalCachedTokens: 0,
-            modelCount: 2,
-            startDate: nil,
-            endDate: nil,
-            updatedAt: Date())
-            .toUsageSnapshot()
+        let snapshot = Self.mistralSnapshot()
             .with(extraRateWindows: [
                 NamedRateWindow(
                     id: "mistral-monthly-plan",
@@ -584,18 +475,7 @@ struct StatusItemBalanceDisplayTests {
         settings.setMenuBarMetricPreference(.monthlyPlan, for: .mistral)
         let (store, controller) = self.makeStoreAndController(settings: settings)
         defer { controller.releaseStatusItemsForTesting() }
-        let snapshot = MistralUsageSnapshot(
-            totalCost: 1.2345,
-            currency: "EUR",
-            currencySymbol: "€",
-            totalInputTokens: 10000,
-            totalOutputTokens: 5000,
-            totalCachedTokens: 0,
-            modelCount: 2,
-            startDate: nil,
-            endDate: nil,
-            updatedAt: Date())
-            .toUsageSnapshot()
+        let snapshot = Self.mistralSnapshot()
 
         store._setSnapshotForTesting(snapshot, provider: .mistral)
         store._setErrorForTesting(nil, provider: .mistral)
@@ -606,166 +486,30 @@ struct StatusItemBalanceDisplayTests {
         #expect(displayText == "€1.2345")
     }
 
-    @Test
-    func `kiro menu bar automatic uses credits left`() {
-        let settings = self.makeSettings(
-            suiteName: "StatusItemBalanceDisplayTests-kiro-automatic",
-            provider: .kiro)
-        settings.kiroMenuBarDisplayMode = .automatic
+    @Test(arguments: [
+        (KiroMenuBarDisplayMode.automatic, "available", "49.83"),
+        (KiroMenuBarDisplayMode.creditsAndPercent, "available", "49.83 · 0%"),
+        (KiroMenuBarDisplayMode.hidden, "available", nil),
+        (KiroMenuBarDisplayMode.usedAndTotal, "available", "0.17 / 50"),
+        (KiroMenuBarDisplayMode.overageCreditsWhenExhausted, "exhausted", "40.29 over"),
+        (KiroMenuBarDisplayMode.overageCostWhenExhausted, "exhausted", "$1.61 over"),
+        (KiroMenuBarDisplayMode.overageCreditsAndCostWhenExhausted, "exhausted", "40.29 · $1.61"),
+        (KiroMenuBarDisplayMode.overageCreditsAndCostWhenExhausted, "available", "49.83"),
+        (KiroMenuBarDisplayMode.overageCreditsAndCostWhenExhausted, "disabled", "0"),
+    ] as [(KiroMenuBarDisplayMode, String, String?)])
+    func `kiro menu bar formats credits and overage modes`(
+        mode: KiroMenuBarDisplayMode, state: String, expected: String?)
+    {
+        let settings = self.makeSettings(suiteName: #function, provider: .kiro)
+        settings.kiroMenuBarDisplayMode = mode
         let (store, controller) = self.makeStoreAndController(settings: settings)
         defer { controller.releaseStatusItemsForTesting() }
-        let snapshot = Self.kiroSnapshot()
-
+        let snapshot = state == "available" ? Self.kiroSnapshot() : Self.exhaustedKiroSnapshot(
+            overagesStatus: state == "disabled" ? "Disabled" : "Enabled billed at $0.04 per request")
         store._setSnapshotForTesting(snapshot, provider: .kiro)
         store._setErrorForTesting(nil, provider: .kiro)
 
-        let displayText = controller.menuBarDisplayText(for: .kiro, snapshot: snapshot)
-
-        #expect(displayText == "49.83")
-    }
-
-    @Test
-    func `kiro menu bar credits and percent combines values`() {
-        let settings = self.makeSettings(
-            suiteName: "StatusItemBalanceDisplayTests-kiro-both",
-            provider: .kiro)
-        settings.kiroMenuBarDisplayMode = .creditsAndPercent
-        let (store, controller) = self.makeStoreAndController(settings: settings)
-        defer { controller.releaseStatusItemsForTesting() }
-        let snapshot = Self.kiroSnapshot()
-
-        store._setSnapshotForTesting(snapshot, provider: .kiro)
-        store._setErrorForTesting(nil, provider: .kiro)
-
-        let displayText = controller.menuBarDisplayText(for: .kiro, snapshot: snapshot)
-
-        #expect(displayText == "49.83 · 0%")
-    }
-
-    @Test
-    func `kiro menu bar hidden suppresses text value`() {
-        let settings = self.makeSettings(
-            suiteName: "StatusItemBalanceDisplayTests-kiro-hidden",
-            provider: .kiro)
-        settings.kiroMenuBarDisplayMode = .hidden
-        let (store, controller) = self.makeStoreAndController(settings: settings)
-        defer { controller.releaseStatusItemsForTesting() }
-        let snapshot = Self.kiroSnapshot()
-
-        store._setSnapshotForTesting(snapshot, provider: .kiro)
-        store._setErrorForTesting(nil, provider: .kiro)
-
-        let displayText = controller.menuBarDisplayText(for: .kiro, snapshot: snapshot)
-
-        #expect(displayText == nil)
-    }
-
-    @Test
-    func `kiro menu bar used and total formats credits`() {
-        let settings = self.makeSettings(
-            suiteName: "StatusItemBalanceDisplayTests-kiro-used-total",
-            provider: .kiro)
-        settings.kiroMenuBarDisplayMode = .usedAndTotal
-        let (store, controller) = self.makeStoreAndController(settings: settings)
-        defer { controller.releaseStatusItemsForTesting() }
-        let snapshot = Self.kiroSnapshot()
-
-        store._setSnapshotForTesting(snapshot, provider: .kiro)
-        store._setErrorForTesting(nil, provider: .kiro)
-
-        let displayText = controller.menuBarDisplayText(for: .kiro, snapshot: snapshot)
-
-        #expect(displayText == "0.17 / 50")
-    }
-
-    @Test
-    func `kiro menu bar overage credits mode shows overage credits when exhausted`() {
-        let settings = self.makeSettings(
-            suiteName: "StatusItemBalanceDisplayTests-kiro-overage-credits",
-            provider: .kiro)
-        settings.kiroMenuBarDisplayMode = .overageCreditsWhenExhausted
-        let (store, controller) = self.makeStoreAndController(settings: settings)
-        defer { controller.releaseStatusItemsForTesting() }
-        let snapshot = Self.exhaustedKiroSnapshot()
-
-        store._setSnapshotForTesting(snapshot, provider: .kiro)
-        store._setErrorForTesting(nil, provider: .kiro)
-
-        let displayText = controller.menuBarDisplayText(for: .kiro, snapshot: snapshot)
-
-        #expect(displayText == "40.29 over")
-    }
-
-    @Test
-    func `kiro menu bar overage cost mode shows cost when exhausted`() {
-        let settings = self.makeSettings(
-            suiteName: "StatusItemBalanceDisplayTests-kiro-overage-cost",
-            provider: .kiro)
-        settings.kiroMenuBarDisplayMode = .overageCostWhenExhausted
-        let (store, controller) = self.makeStoreAndController(settings: settings)
-        defer { controller.releaseStatusItemsForTesting() }
-        let snapshot = Self.exhaustedKiroSnapshot()
-
-        store._setSnapshotForTesting(snapshot, provider: .kiro)
-        store._setErrorForTesting(nil, provider: .kiro)
-
-        let displayText = controller.menuBarDisplayText(for: .kiro, snapshot: snapshot)
-
-        #expect(displayText == "$1.61 over")
-    }
-
-    @Test
-    func `kiro menu bar overage credits and cost mode shows both when exhausted`() {
-        let settings = self.makeSettings(
-            suiteName: "StatusItemBalanceDisplayTests-kiro-overage-both",
-            provider: .kiro)
-        settings.kiroMenuBarDisplayMode = .overageCreditsAndCostWhenExhausted
-        let (store, controller) = self.makeStoreAndController(settings: settings)
-        defer { controller.releaseStatusItemsForTesting() }
-        let snapshot = Self.exhaustedKiroSnapshot()
-
-        store._setSnapshotForTesting(snapshot, provider: .kiro)
-        store._setErrorForTesting(nil, provider: .kiro)
-
-        let displayText = controller.menuBarDisplayText(for: .kiro, snapshot: snapshot)
-
-        #expect(displayText == "40.29 · $1.61")
-    }
-
-    @Test
-    func `kiro menu bar overage mode keeps credits left before exhaustion`() {
-        let settings = self.makeSettings(
-            suiteName: "StatusItemBalanceDisplayTests-kiro-overage-not-exhausted",
-            provider: .kiro)
-        settings.kiroMenuBarDisplayMode = .overageCreditsAndCostWhenExhausted
-        let (store, controller) = self.makeStoreAndController(settings: settings)
-        defer { controller.releaseStatusItemsForTesting() }
-        let snapshot = Self.kiroSnapshot()
-
-        store._setSnapshotForTesting(snapshot, provider: .kiro)
-        store._setErrorForTesting(nil, provider: .kiro)
-
-        let displayText = controller.menuBarDisplayText(for: .kiro, snapshot: snapshot)
-
-        #expect(displayText == "49.83")
-    }
-
-    @Test
-    func `kiro menu bar overage mode ignores disabled overage values`() {
-        let settings = self.makeSettings(
-            suiteName: "StatusItemBalanceDisplayTests-kiro-overage-disabled",
-            provider: .kiro)
-        settings.kiroMenuBarDisplayMode = .overageCreditsAndCostWhenExhausted
-        let (store, controller) = self.makeStoreAndController(settings: settings)
-        defer { controller.releaseStatusItemsForTesting() }
-        let snapshot = Self.exhaustedKiroSnapshot(overagesStatus: "Disabled")
-
-        store._setSnapshotForTesting(snapshot, provider: .kiro)
-        store._setErrorForTesting(nil, provider: .kiro)
-
-        let displayText = controller.menuBarDisplayText(for: .kiro, snapshot: snapshot)
-
-        #expect(displayText == "0")
+        #expect(controller.menuBarDisplayText(for: .kiro, snapshot: snapshot) == expected)
     }
 
     @Test
@@ -855,7 +599,7 @@ struct StatusItemBalanceDisplayTests {
         #expect(StatusItemController.statusItemAccessibilityTitle(isDebugApp: false) == "CodexBar")
     }
 
-    private func makeSettings(suiteName: String, provider: UsageProvider) -> SettingsStore {
+    func makeSettings(suiteName: String, provider: UsageProvider) -> SettingsStore {
         let settings = testSettingsStore(suiteName: suiteName, userDefaults: InMemoryUserDefaults())
         settings.statusChecksEnabled = false
         settings.refreshFrequency = .manual
@@ -871,7 +615,7 @@ struct StatusItemBalanceDisplayTests {
         return settings
     }
 
-    private func makeStoreAndController(settings: SettingsStore) -> (UsageStore, StatusItemController) {
+    func makeStoreAndController(settings: SettingsStore) -> (UsageStore, StatusItemController) {
         let fetcher = UsageFetcher()
         let store = UsageStore(fetcher: fetcher, browserDetection: BrowserDetection(cacheTTL: 0), settings: settings)
         let controller = StatusItemController(
@@ -938,9 +682,74 @@ struct StatusItemBalanceDisplayTests {
             resetsAt: Date(),
             updatedAt: Date()).toUsageSnapshot()
     }
+
+    private static func mistralSnapshot() -> UsageSnapshot {
+        MistralUsageSnapshot(
+            totalCost: 1.2345,
+            currency: "EUR",
+            currencySymbol: "€",
+            totalInputTokens: 10000,
+            totalOutputTokens: 5000,
+            totalCachedTokens: 0,
+            modelCount: 2,
+            startDate: nil,
+            endDate: nil,
+            updatedAt: Date()).toUsageSnapshot()
+    }
+
+    private func layoutData(
+        provider: UsageProvider, snapshot: UsageSnapshot, layout: MenuBarLayout, controller: StatusItemController)
+        -> [MenuBarLayoutRenderData]
+    {
+        [
+            controller.menuBarLayoutRenderData(provider: provider, snapshot: snapshot, warningFlash: false),
+            MenuBarLayoutPreview(
+                layout: layout, provider: provider, settings: controller.settings, store: controller.store)
+                .liveData(provider: provider, snapshot: snapshot),
+        ]
+    }
+
+    private func render(
+        layout: MenuBarLayout, data: MenuBarLayoutRenderData, icon: NSImage?, showUsed: Bool)
+        -> MenuBarLayoutRenderedTitle
+    {
+        MenuBarLayoutRenderer().render(
+            layout: layout,
+            data: data,
+            icon: icon,
+            options: MenuBarLayoutRenderOptions(
+                size: .regular,
+                highContrast: false,
+                showUsed: showUsed,
+                conditionals: [],
+                appearanceName: "aqua",
+                isDebugApp: false,
+                now: Date()))
+    }
 }
 
 extension StatusItemBalanceDisplayTests {
+    @Test
+    func `merged selection shows the balance only plugin in legacy and stored layouts`() throws {
+        let settings = self.makeSettings(suiteName: #function, provider: .lithosai)
+        settings.menuBarDisplayMode = .percent
+        let (store, controller) = self.makeStoreAndController(settings: settings)
+        defer { controller.releaseStatusItemsForTesting() }
+        let snapshot = try UsageSnapshot(
+            primary: nil,
+            secondary: nil,
+            details: [ProviderDetailSection(title: "Billing", rows: [.init(label: "Balance", value: "$2.57")])],
+            updatedAt: Date())
+        store._setSnapshotForTesting(snapshot, provider: .lithosai)
+        let selected = try #require(controller.primaryProviderForUnifiedIcon().firstPartyProvider)
+        #expect(selected == .lithosai)
+        #expect(controller.menuBarDisplayText(for: selected, snapshot: snapshot) == "$2.57")
+        let data = controller.menuBarLayoutRenderData(provider: selected, snapshot: snapshot, warningFlash: false)
+        #expect(data.balance == "$2.57")
+        #expect(data.automaticText == "$2.57")
+        #expect(data.automatic == nil)
+    }
+
     @Test
     func `Codex direct layout lanes suppress exhausted windows after reset in status item and preview`() {
         let settings = self.makeSettings(
@@ -965,18 +774,9 @@ extension StatusItemBalanceDisplayTests {
         store._setSnapshotForTesting(snapshot, provider: .codex)
         store._setErrorForTesting(nil, provider: .codex)
 
-        let statusItemData = controller.menuBarLayoutRenderData(
-            provider: .codex,
-            snapshot: snapshot,
-            warningFlash: false)
-        let previewData = MenuBarLayoutPreview(
-            layout: layout,
-            provider: .codex,
-            settings: settings,
-            store: store)
-            .liveData(provider: .codex, snapshot: snapshot)
-
-        for data in [statusItemData, previewData] {
+        for data in self.layoutData(
+            provider: .codex, snapshot: snapshot, layout: layout, controller: controller)
+        {
             #expect(data.primary == nil)
             #expect(data.secondary?.usedPercent == 40)
         }
@@ -1037,18 +837,7 @@ extension StatusItemBalanceDisplayTests {
         settings.setMenuBarLayout(layout, for: nil)
         let (store, controller) = self.makeStoreAndController(settings: settings)
         defer { controller.releaseStatusItemsForTesting() }
-        let snapshot = MistralUsageSnapshot(
-            totalCost: 1.2345,
-            currency: "EUR",
-            currencySymbol: "€",
-            totalInputTokens: 10000,
-            totalOutputTokens: 5000,
-            totalCachedTokens: 0,
-            modelCount: 2,
-            startDate: nil,
-            endDate: nil,
-            updatedAt: Date())
-            .toUsageSnapshot()
+        let snapshot = Self.mistralSnapshot()
             .with(extraRateWindows: [
                 NamedRateWindow(
                     id: "mistral-monthly-plan",
@@ -1063,30 +852,11 @@ extension StatusItemBalanceDisplayTests {
         store._setSnapshotForTesting(snapshot, provider: .mistral)
         store._setErrorForTesting(nil, provider: .mistral)
 
-        let statusItemData = controller.menuBarLayoutRenderData(
-            provider: .mistral,
-            snapshot: snapshot,
-            warningFlash: false)
-        let previewData = MenuBarLayoutPreview(
-            layout: layout,
-            provider: .mistral,
-            settings: settings,
-            store: store)
-            .liveData(provider: .mistral, snapshot: snapshot)
-
-        for data in [statusItemData, previewData] {
-            let rendered = MenuBarLayoutRenderer().render(
-                layout: layout,
-                data: data,
-                icon: NSImage(size: NSSize(width: 16, height: 16)),
-                options: MenuBarLayoutRenderOptions(
-                    size: .regular,
-                    highContrast: false,
-                    showUsed: true,
-                    conditionals: [],
-                    appearanceName: "aqua",
-                    isDebugApp: false,
-                    now: Date()))
+        for data in self.layoutData(
+            provider: .mistral, snapshot: snapshot, layout: layout, controller: controller)
+        {
+            let rendered = self.render(
+                layout: layout, data: data, icon: NSImage(size: NSSize(width: 16, height: 16)), showUsed: true)
 
             #expect(data.automatic?.usedPercent == 42)
             #expect(data.automaticText == nil)
@@ -1104,45 +874,16 @@ extension StatusItemBalanceDisplayTests {
         settings.setMenuBarLayout(layout, for: nil)
         let (store, controller) = self.makeStoreAndController(settings: settings)
         defer { controller.releaseStatusItemsForTesting() }
-        let snapshot = MistralUsageSnapshot(
-            totalCost: 1.2345,
-            currency: "EUR",
-            currencySymbol: "€",
-            totalInputTokens: 10000,
-            totalOutputTokens: 5000,
-            totalCachedTokens: 0,
-            modelCount: 2,
-            startDate: nil,
-            endDate: nil,
-            updatedAt: Date()).toUsageSnapshot()
+        let snapshot = Self.mistralSnapshot()
 
         store._setSnapshotForTesting(snapshot, provider: .mistral)
         store._setErrorForTesting(nil, provider: .mistral)
 
-        let statusItemData = controller.menuBarLayoutRenderData(
-            provider: .mistral,
-            snapshot: snapshot,
-            warningFlash: false)
-        let previewData = MenuBarLayoutPreview(
-            layout: layout,
-            provider: .mistral,
-            settings: settings,
-            store: store)
-            .liveData(provider: .mistral, snapshot: snapshot)
-
-        for data in [statusItemData, previewData] {
-            let rendered = MenuBarLayoutRenderer().render(
-                layout: layout,
-                data: data,
-                icon: NSImage(size: NSSize(width: 16, height: 16)),
-                options: MenuBarLayoutRenderOptions(
-                    size: .regular,
-                    highContrast: false,
-                    showUsed: true,
-                    conditionals: [],
-                    appearanceName: "aqua",
-                    isDebugApp: false,
-                    now: Date()))
+        for data in self.layoutData(
+            provider: .mistral, snapshot: snapshot, layout: layout, controller: controller)
+        {
+            let rendered = self.render(
+                layout: layout, data: data, icon: NSImage(size: NSSize(width: 16, height: 16)), showUsed: true)
 
             #expect(data.automatic == nil)
             #expect(rendered.attributedTitle.string.hasSuffix("€1.2345"))
@@ -1170,30 +911,11 @@ extension StatusItemBalanceDisplayTests {
         store._setSnapshotForTesting(snapshot, provider: .deepseek)
         store._setErrorForTesting(nil, provider: .deepseek)
 
-        let statusItemData = controller.menuBarLayoutRenderData(
-            provider: .deepseek,
-            snapshot: snapshot,
-            warningFlash: false)
-        let previewData = MenuBarLayoutPreview(
-            layout: layout,
-            provider: .deepseek,
-            settings: settings,
-            store: store)
-            .liveData(provider: .deepseek, snapshot: snapshot)
-
-        for data in [statusItemData, previewData] {
-            let rendered = MenuBarLayoutRenderer().render(
-                layout: layout,
-                data: data,
-                icon: NSImage(size: NSSize(width: 16, height: 16)),
-                options: MenuBarLayoutRenderOptions(
-                    size: .regular,
-                    highContrast: false,
-                    showUsed: showUsed,
-                    conditionals: [],
-                    appearanceName: "aqua",
-                    isDebugApp: false,
-                    now: Date()))
+        for data in self.layoutData(
+            provider: .deepseek, snapshot: snapshot, layout: layout, controller: controller)
+        {
+            let rendered = self.render(
+                layout: layout, data: data, icon: NSImage(size: NSSize(width: 16, height: 16)), showUsed: showUsed)
 
             #expect(data.automaticText == "¥100.00")
             #expect(rendered.attributedTitle.string.hasSuffix("¥100.00"))
@@ -1229,18 +951,8 @@ extension StatusItemBalanceDisplayTests {
                 layout: layout, provider: .deepseek, settings: settings, store: store)
                 .liveData(provider: .deepseek, snapshot: snapshot)
             for data in [statusData, previewData] {
-                let rendered = MenuBarLayoutRenderer().render(
-                    layout: layout,
-                    data: data,
-                    icon: nil,
-                    options: MenuBarLayoutRenderOptions(
-                        size: .regular,
-                        highContrast: false,
-                        showUsed: false,
-                        conditionals: [],
-                        appearanceName: "aqua",
-                        isDebugApp: false,
-                        now: Date()))
+                let rendered = self.render(
+                    layout: layout, data: data, icon: nil, showUsed: false)
                 #expect(rendered.attributedTitle.string == "¥100.00")
                 #expect(rendered.accessibilityLabel.components(separatedBy: "¥100.00").count == 2)
             }
@@ -1272,18 +984,8 @@ extension StatusItemBalanceDisplayTests {
             snapshot: snapshot,
             warningFlash: false)
 
-        let rendered = MenuBarLayoutRenderer().render(
-            layout: layout,
-            data: statusItemData,
-            icon: NSImage(size: NSSize(width: 16, height: 16)),
-            options: MenuBarLayoutRenderOptions(
-                size: .regular,
-                highContrast: false,
-                showUsed: true,
-                conditionals: [],
-                appearanceName: "aqua",
-                isDebugApp: false,
-                now: Date()))
+        let rendered = self.render(
+            layout: layout, data: statusItemData, icon: NSImage(size: NSSize(width: 16, height: 16)), showUsed: true)
 
         #expect(statusItemData.automaticText == "$0.00")
         #expect(rendered.attributedTitle.string.hasSuffix("$0.00"))
@@ -1298,43 +1000,25 @@ extension StatusItemBalanceDisplayTests {
         settings.setMenuBarLayout(layout, for: nil)
         let (store, controller) = self.makeStoreAndController(settings: settings)
         defer { controller.releaseStatusItemsForTesting() }
-        let snapshot = DeepInfraUsageSnapshot(
-            availableBalanceUSD: 42,
-            amountOwedUSD: 0,
-            currentMonthCostUSD: 3,
-            recentCostUSD: 3,
-            spendingLimitUSD: nil,
-            suspended: false,
-            suspendReason: nil,
-            updatedAt: Date()).toUsageSnapshot()
+        let snapshot = UsageSnapshot(
+            primary: .init(
+                usedPercent: 0,
+                windowMinutes: nil,
+                resetsAt: nil,
+                resetDescription: "$42.00 available · $3.00 spent this month"),
+            secondary: nil,
+            updatedAt: Date(),
+            identity: .init(providerID: .deepinfra, accountEmail: nil, accountOrganization: nil, loginMethod: nil),
+            dataConfidence: .exact)
 
         store._setSnapshotForTesting(snapshot, provider: .deepinfra)
         store._setErrorForTesting(nil, provider: .deepinfra)
 
-        let statusItemData = controller.menuBarLayoutRenderData(
-            provider: .deepinfra,
-            snapshot: snapshot,
-            warningFlash: false)
-        let previewData = MenuBarLayoutPreview(
-            layout: layout,
-            provider: .deepinfra,
-            settings: settings,
-            store: store)
-            .liveData(provider: .deepinfra, snapshot: snapshot)
-
-        for data in [statusItemData, previewData] {
-            let rendered = MenuBarLayoutRenderer().render(
-                layout: layout,
-                data: data,
-                icon: NSImage(size: NSSize(width: 16, height: 16)),
-                options: MenuBarLayoutRenderOptions(
-                    size: .regular,
-                    highContrast: false,
-                    showUsed: true,
-                    conditionals: [],
-                    appearanceName: "aqua",
-                    isDebugApp: false,
-                    now: Date()))
+        for data in self.layoutData(
+            provider: .deepinfra, snapshot: snapshot, layout: layout, controller: controller)
+        {
+            let rendered = self.render(
+                layout: layout, data: data, icon: NSImage(size: NSSize(width: 16, height: 16)), showUsed: true)
 
             #expect(data.automaticText == "$42.00")
             #expect(rendered.attributedTitle.string.hasSuffix("$42.00"))
@@ -1350,15 +1034,17 @@ extension StatusItemBalanceDisplayTests {
         settings.setMenuBarLayout(layout, for: nil)
         let (store, controller) = self.makeStoreAndController(settings: settings)
         defer { controller.releaseStatusItemsForTesting() }
-        let snapshot = DeepInfraUsageSnapshot(
-            availableBalanceUSD: 42,
-            amountOwedUSD: 0,
-            currentMonthCostUSD: 5,
-            recentCostUSD: 5,
-            spendingLimitUSD: 20,
-            suspended: false,
-            suspendReason: nil,
-            updatedAt: Date()).toUsageSnapshot()
+        let snapshot = UsageSnapshot(
+            primary: .init(
+                usedPercent: 0,
+                windowMinutes: nil,
+                resetsAt: nil,
+                resetDescription: "$42.00 available · $5.00 spent this month"),
+            secondary: nil,
+            providerCost: .init(used: 5, limit: 20, currencyCode: "USD", period: "Billing cycle", updatedAt: Date()),
+            updatedAt: Date(),
+            identity: .init(providerID: .deepinfra, accountEmail: nil, accountOrganization: nil, loginMethod: nil),
+            dataConfidence: .exact)
 
         store._setSnapshotForTesting(snapshot, provider: .deepinfra)
         store._setErrorForTesting(nil, provider: .deepinfra)
@@ -1374,18 +1060,8 @@ extension StatusItemBalanceDisplayTests {
         #expect(previewData.automaticText == nil)
         #expect(previewData.automatic?.usedPercent == 25)
 
-        let rendered = MenuBarLayoutRenderer().render(
-            layout: layout,
-            data: statusItemData,
-            icon: NSImage(size: NSSize(width: 16, height: 16)),
-            options: MenuBarLayoutRenderOptions(
-                size: .regular,
-                highContrast: false,
-                showUsed: true,
-                conditionals: [],
-                appearanceName: "aqua",
-                isDebugApp: false,
-                now: Date()))
+        let rendered = self.render(
+            layout: layout, data: statusItemData, icon: NSImage(size: NSSize(width: 16, height: 16)), showUsed: true)
 
         #expect(statusItemData.automatic?.resetDescription == nil)
         #expect(statusItemData.automaticText == nil)
@@ -1414,30 +1090,11 @@ extension StatusItemBalanceDisplayTests {
         store._setSnapshotForTesting(snapshot, provider: .moonshot)
         store._setErrorForTesting(nil, provider: .moonshot)
 
-        let statusItemData = controller.menuBarLayoutRenderData(
-            provider: .moonshot,
-            snapshot: snapshot,
-            warningFlash: false)
-        let previewData = MenuBarLayoutPreview(
-            layout: layout,
-            provider: .moonshot,
-            settings: settings,
-            store: store)
-            .liveData(provider: .moonshot, snapshot: snapshot)
-
-        for data in [statusItemData, previewData] {
-            let rendered = MenuBarLayoutRenderer().render(
-                layout: layout,
-                data: data,
-                icon: NSImage(size: NSSize(width: 16, height: 16)),
-                options: MenuBarLayoutRenderOptions(
-                    size: .regular,
-                    highContrast: false,
-                    showUsed: true,
-                    conditionals: [],
-                    appearanceName: "aqua",
-                    isDebugApp: false,
-                    now: Date()))
+        for data in self.layoutData(
+            provider: .moonshot, snapshot: snapshot, layout: layout, controller: controller)
+        {
+            let rendered = self.render(
+                layout: layout, data: data, icon: NSImage(size: NSSize(width: 16, height: 16)), showUsed: true)
 
             #expect(data.automatic == nil)
             #expect(data.automaticText == "$49.58")
@@ -1445,11 +1102,18 @@ extension StatusItemBalanceDisplayTests {
         }
     }
 
-    @Test
-    func `stored Poe icon and percent layout shows point balance in status item and preview`() {
+    @Test(arguments: [
+        (UsageProvider.poe, "Balance: 512 points", "512 points"),
+        (UsageProvider.typesafe, "Balance: $4.98", "$4.98"),
+    ])
+    func `stored balance-only icon and percent layout shows balance in status item and preview`(
+        provider: UsageProvider,
+        loginMethod: String,
+        balance: String)
+    {
         let settings = self.makeSettings(
-            suiteName: "StatusItemBalanceDisplayTests-poe-layout-balance",
-            provider: .poe)
+            suiteName: "StatusItemBalanceDisplayTests-\(provider.rawValue)-layout-balance",
+            provider: provider)
         let layout = MenuBarLayout(lines: [[.icon, .percent(window: .automatic)]])
         settings.setMenuBarLayout(layout, for: nil)
         let (store, controller) = self.makeStoreAndController(settings: settings)
@@ -1459,42 +1123,23 @@ extension StatusItemBalanceDisplayTests {
             secondary: nil,
             updatedAt: Date(),
             identity: ProviderIdentitySnapshot(
-                providerID: .poe,
+                providerID: provider.instanceID,
                 accountEmail: nil,
                 accountOrganization: nil,
-                loginMethod: "Balance: 512 points"))
+                loginMethod: loginMethod))
 
-        store._setSnapshotForTesting(snapshot, provider: .poe)
-        store._setErrorForTesting(nil, provider: .poe)
+        store._setSnapshotForTesting(snapshot, provider: provider)
+        store._setErrorForTesting(nil, provider: provider)
 
-        let statusItemData = controller.menuBarLayoutRenderData(
-            provider: .poe,
-            snapshot: snapshot,
-            warningFlash: false)
-        let previewData = MenuBarLayoutPreview(
-            layout: layout,
-            provider: .poe,
-            settings: settings,
-            store: store)
-            .liveData(provider: .poe, snapshot: snapshot)
-
-        for data in [statusItemData, previewData] {
-            let rendered = MenuBarLayoutRenderer().render(
-                layout: layout,
-                data: data,
-                icon: NSImage(size: NSSize(width: 16, height: 16)),
-                options: MenuBarLayoutRenderOptions(
-                    size: .regular,
-                    highContrast: false,
-                    showUsed: true,
-                    conditionals: [],
-                    appearanceName: "aqua",
-                    isDebugApp: false,
-                    now: Date()))
+        for data in self.layoutData(
+            provider: provider, snapshot: snapshot, layout: layout, controller: controller)
+        {
+            let rendered = self.render(
+                layout: layout, data: data, icon: NSImage(size: NSSize(width: 16, height: 16)), showUsed: true)
 
             #expect(data.automatic == nil)
-            #expect(data.automaticText == "512 points")
-            #expect(rendered.attributedTitle.string.hasSuffix("512 points"))
+            #expect(data.automaticText == balance)
+            #expect(rendered.attributedTitle.string.hasSuffix(balance))
         }
     }
 
@@ -1522,30 +1167,11 @@ extension StatusItemBalanceDisplayTests {
         store._setSnapshotForTesting(snapshot, provider: .opencodego)
         store._setErrorForTesting(nil, provider: .opencodego)
 
-        let statusItemData = controller.menuBarLayoutRenderData(
-            provider: .opencodego,
-            snapshot: snapshot,
-            warningFlash: false)
-        let previewData = MenuBarLayoutPreview(
-            layout: layout,
-            provider: .opencodego,
-            settings: settings,
-            store: store)
-            .liveData(provider: .opencodego, snapshot: snapshot)
-
-        for data in [statusItemData, previewData] {
-            let rendered = MenuBarLayoutRenderer().render(
-                layout: layout,
-                data: data,
-                icon: NSImage(size: NSSize(width: 16, height: 16)),
-                options: MenuBarLayoutRenderOptions(
-                    size: .regular,
-                    highContrast: false,
-                    showUsed: true,
-                    conditionals: [],
-                    appearanceName: "aqua",
-                    isDebugApp: false,
-                    now: Date()))
+        for data in self.layoutData(
+            provider: .opencodego, snapshot: snapshot, layout: layout, controller: controller)
+        {
+            let rendered = self.render(
+                layout: layout, data: data, icon: NSImage(size: NSSize(width: 16, height: 16)), showUsed: true)
 
             #expect(data.automatic == nil)
             #expect(data.automaticText == "$25.00")
@@ -1573,30 +1199,11 @@ extension StatusItemBalanceDisplayTests {
         store._setSnapshotForTesting(snapshot, provider: .openrouter)
         store._setErrorForTesting(nil, provider: .openrouter)
 
-        let statusItemData = controller.menuBarLayoutRenderData(
-            provider: .openrouter,
-            snapshot: snapshot,
-            warningFlash: false)
-        let previewData = MenuBarLayoutPreview(
-            layout: layout,
-            provider: .openrouter,
-            settings: settings,
-            store: store)
-            .liveData(provider: .openrouter, snapshot: snapshot)
-
-        for data in [statusItemData, previewData] {
-            let rendered = MenuBarLayoutRenderer().render(
-                layout: layout,
-                data: data,
-                icon: NSImage(size: NSSize(width: 16, height: 16)),
-                options: MenuBarLayoutRenderOptions(
-                    size: .regular,
-                    highContrast: false,
-                    showUsed: true,
-                    conditionals: [],
-                    appearanceName: "aqua",
-                    isDebugApp: false,
-                    now: Date()))
+        for data in self.layoutData(
+            provider: .openrouter, snapshot: snapshot, layout: layout, controller: controller)
+        {
+            let rendered = self.render(
+                layout: layout, data: data, icon: NSImage(size: NSSize(width: 16, height: 16)), showUsed: true)
 
             #expect(data.automatic == nil)
             #expect(data.automaticText == "$12.34")
@@ -1630,21 +1237,33 @@ extension StatusItemBalanceDisplayTests {
             snapshot: snapshot,
             warningFlash: false)
 
-        let rendered = MenuBarLayoutRenderer().render(
-            layout: layout,
-            data: statusItemData,
-            icon: NSImage(size: NSSize(width: 16, height: 16)),
-            options: MenuBarLayoutRenderOptions(
-                size: .regular,
-                highContrast: false,
-                showUsed: true,
-                conditionals: [],
-                appearanceName: "aqua",
-                isDebugApp: false,
-                now: Date()))
+        let rendered = self.render(
+            layout: layout, data: statusItemData, icon: NSImage(size: NSSize(width: 16, height: 16)), showUsed: true)
 
         #expect(statusItemData.automatic != nil)
         #expect(statusItemData.automaticText == nil)
         #expect(rendered.attributedTitle.string.hasSuffix("25%"))
+    }
+}
+
+extension StatusItemBalanceDisplayTests {
+    @Test(arguments: AppLanguage.allCases.filter { $0 != .system })
+    func `kiro overage menu text is localized in every supported language`(language: AppLanguage) {
+        let settings = self.makeSettings(
+            suiteName: "StatusItemBalanceDisplayTests-kiro-overage-localized-\(language.rawValue)",
+            provider: .kiro)
+        settings.kiroMenuBarDisplayMode = .overageCostWhenExhausted
+        let (store, controller) = self.makeStoreAndController(settings: settings)
+        defer { controller.releaseStatusItemsForTesting() }
+        let snapshot = Self.exhaustedKiroSnapshot()
+
+        store._setSnapshotForTesting(snapshot, provider: .kiro)
+        store._setErrorForTesting(nil, provider: .kiro)
+
+        CodexBarLocalizationOverride.$appLanguage.withValue(language.rawValue) {
+            let displayText = controller.menuBarDisplayText(for: .kiro, snapshot: snapshot)
+            #expect(displayText == L("%@ over", "$1.61"))
+            if language != .english { #expect(displayText != "$1.61 over") }
+        }
     }
 }

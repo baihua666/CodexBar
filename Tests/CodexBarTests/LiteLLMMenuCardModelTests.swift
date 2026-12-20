@@ -5,7 +5,7 @@ import Testing
 
 struct LiteLLMMenuCardModelTests {
     @Test
-    func `litellm budget rows show spend detail with reset time`() throws {
+    func `litellm budget rows show spend detail with reset time`() async throws {
         let now = Date(timeIntervalSince1970: 0)
         let metadata = try #require(ProviderDefaults.metadata[.litellm])
         let json = """
@@ -29,35 +29,15 @@ struct LiteLLMMenuCardModelTests {
           ]
         }
         """
-        let snapshot = try LiteLLMUsageFetcher._parseUserInfoForTesting(
-            Data(json.utf8),
-            keyInfo: LiteLLMKeyInfoSnapshot(
-                userID: "user-123",
-                teamID: "team-123",
-                keyName: nil,
-                spendUSD: 403.99,
-                expiresAt: nil),
-            updatedAt: now)
-            .toUsageSnapshot()
+        let snapshot = try await LiteLLMPluginTestSupport.fetch(
+            json, key: #"{"info":{"user_id":"user-123","team_id":"team-123"}}"#, now: now)
 
-        let model = UsageMenuCardView.Model.make(.init(
+        let model = ProviderMenuCardTestFixture.make(
             provider: .litellm,
             metadata: metadata,
             snapshot: snapshot,
-            credits: nil,
-            creditsError: nil,
-            dashboardError: nil,
-            tokenSnapshot: nil,
-            tokenError: nil,
-            account: AccountInfo(email: nil, plan: nil),
-            isRefreshing: false,
-            lastError: nil,
-            usageBarsShowUsed: false,
-            resetTimeDisplayStyle: .countdown,
-            tokenCostUsageEnabled: false,
-            showOptionalCreditsAndExtraUsage: true,
             hidePersonalInfo: false,
-            now: now))
+            now: now)
 
         let personal = try #require(model.metrics.first { $0.id == "primary" })
         #expect(personal.title == "Personal budget")
@@ -75,9 +55,9 @@ struct LiteLLMMenuCardModelTests {
     }
 
     @Test
-    func `litellm budget row details redact team aliases when hiding personal info`() throws {
+    func `litellm budget row details redact team aliases when hiding personal info`() async throws {
         let teamAlias = "Private Workspace"
-        let model = try self.redactedTeamAliasModel(teamAlias)
+        let model = try await self.redactedTeamAliasModel(teamAlias)
 
         let team = try #require(model.metrics.first { $0.id == "secondary" })
         #expect(team.detailText == "Team: $70.00 / $1,000.00")
@@ -85,9 +65,9 @@ struct LiteLLMMenuCardModelTests {
     }
 
     @Test
-    func `litellm budget row details redact email team aliases when hiding personal info`() throws {
+    func `litellm budget row details redact email team aliases when hiding personal info`() async throws {
         let teamAlias = "workspace@example.com"
-        let model = try self.redactedTeamAliasModel(teamAlias)
+        let model = try await self.redactedTeamAliasModel(teamAlias)
 
         let team = try #require(model.metrics.first { $0.id == "secondary" })
         #expect(team.detailText == "Team: $70.00 / $1,000.00")
@@ -114,24 +94,12 @@ struct LiteLLMMenuCardModelTests {
                 updatedAt: now),
             updatedAt: now)
 
-        let model = UsageMenuCardView.Model.make(.init(
+        let model = ProviderMenuCardTestFixture.make(
             provider: .litellm,
             metadata: metadata,
             snapshot: snapshot,
-            credits: nil,
-            creditsError: nil,
-            dashboardError: nil,
-            tokenSnapshot: nil,
-            tokenError: nil,
-            account: AccountInfo(email: nil, plan: nil),
-            isRefreshing: false,
-            lastError: nil,
-            usageBarsShowUsed: false,
-            resetTimeDisplayStyle: .countdown,
-            tokenCostUsageEnabled: false,
-            showOptionalCreditsAndExtraUsage: true,
             hidePersonalInfo: false,
-            now: now))
+            now: now)
 
         #expect(model.metrics.map(\.id) == ["secondary"])
         #expect(model.metrics.first?.detailText == "Team Platform: $250.00 / $1,000.00")
@@ -153,32 +121,20 @@ struct LiteLLMMenuCardModelTests {
                 updatedAt: now),
             updatedAt: now)
 
-        let model = UsageMenuCardView.Model.make(.init(
+        let model = ProviderMenuCardTestFixture.make(
             provider: .litellm,
             metadata: metadata,
             snapshot: snapshot,
-            credits: nil,
-            creditsError: nil,
-            dashboardError: nil,
-            tokenSnapshot: nil,
-            tokenError: nil,
-            account: AccountInfo(email: nil, plan: nil),
-            isRefreshing: false,
-            lastError: nil,
-            usageBarsShowUsed: false,
-            resetTimeDisplayStyle: .countdown,
-            tokenCostUsageEnabled: false,
             costSummaryInlineEnabled: true,
-            showOptionalCreditsAndExtraUsage: true,
             hidePersonalInfo: false,
-            now: now))
+            now: now)
 
         #expect(model.providerCost?.title == "API spend")
         #expect(model.providerCost?.spendLine == "Personal spend: $12.50")
         #expect(model.providerCost?.percentUsed == nil)
     }
 
-    private func redactedTeamAliasModel(_ teamAlias: String) throws -> UsageMenuCardView.Model {
+    private func redactedTeamAliasModel(_ teamAlias: String) async throws -> UsageMenuCardView.Model {
         let now = Date(timeIntervalSince1970: 0)
         let metadata = try #require(ProviderDefaults.metadata[.litellm])
         let json = """
@@ -199,34 +155,13 @@ struct LiteLLMMenuCardModelTests {
           ]
         }
         """
-        let snapshot = try LiteLLMUsageFetcher._parseUserInfoForTesting(
-            Data(json.utf8),
-            keyInfo: LiteLLMKeyInfoSnapshot(
-                userID: "user-123",
-                teamID: "team-123",
-                keyName: nil,
-                spendUSD: 403.99,
-                expiresAt: nil),
-            updatedAt: now)
-            .toUsageSnapshot()
+        let snapshot = try await LiteLLMPluginTestSupport.fetch(
+            json, key: #"{"info":{"user_id":"user-123","team_id":"team-123"}}"#, now: now)
 
-        return UsageMenuCardView.Model.make(.init(
+        return ProviderMenuCardTestFixture.make(
             provider: .litellm,
             metadata: metadata,
             snapshot: snapshot,
-            credits: nil,
-            creditsError: nil,
-            dashboardError: nil,
-            tokenSnapshot: nil,
-            tokenError: nil,
-            account: AccountInfo(email: nil, plan: nil),
-            isRefreshing: false,
-            lastError: nil,
-            usageBarsShowUsed: false,
-            resetTimeDisplayStyle: .countdown,
-            tokenCostUsageEnabled: false,
-            showOptionalCreditsAndExtraUsage: true,
-            hidePersonalInfo: true,
-            now: now))
+            now: now)
     }
 }

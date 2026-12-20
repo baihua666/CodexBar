@@ -5,21 +5,69 @@ import Testing
 struct GrokFailedBillingWorkTests {
     enum Scenario: String, CaseIterable, Sendable {
         case personalUnavailable, teamUnauthorized, initializationFailure, expiredTeam, teamFallback, billingSuccess
-        case expiresDuringScan, expiresDuringVersion, acceptedIdentity
+        case expiresDuringScan, acceptedIdentity
+        case methodUnavailableAlternateMessage, methodMessageWrongCode
+        case nestedBillingSuccess, nestedBillingPeriodFallback, prepaidOnlyBillingSuccess, unknownBillingResult
+
+        var hasCredits: Bool {
+            self == .nestedBillingSuccess || self == .nestedBillingPeriodFallback || self == .prepaidOnlyBillingSuccess
+        }
+
+        var hasBilling: Bool {
+            self == .billingSuccess || self.hasCredits
+        }
+
+        var returnsBillingResult: Bool {
+            self == .billingSuccess || self.hasCredits || self == .unknownBillingResult
+        }
 
         var acceptsSnapshot: Bool {
-            self == .teamFallback || self == .billingSuccess || self == .acceptedIdentity
+            self == .teamFallback || self.hasBilling || self == .acceptedIdentity
+                || self == .methodUnavailableAlternateMessage
         }
 
         var scansBeforeResult: Bool {
-            self.acceptsSnapshot || self == .expiresDuringScan || self == .expiresDuringVersion
+            self.acceptsSnapshot || self == .expiresDuringScan
         }
 
         var errorMessage: String {
             switch self {
             case .teamUnauthorized: "Unauthorized"
             case .initializationFailure: "Initialize failed"
+            case .methodUnavailableAlternateMessage: "Unsupported RPC method: _x.ai/billing"
             default: "Method not found"
+            }
+        }
+
+        var billingResult: [String: Any] {
+            if self.hasCredits {
+                var config: [String: Any] = [
+                    "creditUsagePercent": 5.0,
+                    "billingPeriodEnd": "2026-10-22T17:24:18.000000+00:00",
+                ]
+                if self == .nestedBillingSuccess {
+                    config["currentPeriod"] = [
+                        "type": "USAGE_PERIOD_TYPE_WEEKLY",
+                        "start": "2026-10-15T17:24:18.000000+00:00",
+                        "end": "2026-10-22T17:24:18.000000+00:00",
+                    ]
+                    config["billingPeriodEnd"] = "2026-11-15T17:24:18Z"
+                } else if self == .prepaidOnlyBillingSuccess {
+                    config = ["prepaidBalance": ["val": 123]]
+                }
+                return ["config": config, "subscription_tier": "SuperGrok Heavy"]
+            } else if self == .unknownBillingResult {
+                return ["subscription_tier": "SuperGrok", "config": [:]]
+            } else {
+                return ["monthlyLimit": ["val": 100], "usage": ["totalUsed": ["val": 25]]]
+            }
+        }
+
+        var errorCode: Int {
+            switch self {
+            case .teamUnauthorized, .methodMessageWrongCode: -32001
+            case .initializationFailure: -32603
+            default: -32601
             }
         }
     }
@@ -29,7 +77,7 @@ struct GrokFailedBillingWorkTests {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("grok-work-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
-        if scenario != .personalUnavailable, scenario != .billingSuccess {
+        if scenario != .personalUnavailable, !scenario.hasBilling {
             let auth = try JSONSerialization.data(withJSONObject: [
                 "https://auth.x.ai::fake-client": [
                     "key": "synthetic-token", "refresh_token": "synthetic-refresh",
@@ -45,7 +93,7 @@ struct GrokFailedBillingWorkTests {
         func reply(id: Int, result: [String: Any], error: String?) throws -> String {
             var value: [String: Any] = ["jsonrpc": "2.0", "id": id]
             if let error {
-                value["error"] = ["code": -32601, "message": error]
+                value["error"] = ["code": scenario.errorCode, "message": error]
             } else {
                 value["result"] = result
             }
@@ -56,18 +104,19 @@ struct GrokFailedBillingWorkTests {
             id: 1, result: [:], error: scenario == .initializationFailure ? scenario.errorMessage : nil)
         let billing = try reply(
             id: 2,
-            result: ["monthlyLimit": ["val": 100], "usage": ["totalUsed": ["val": 25]]],
-            error: scenario == .billingSuccess ? nil : scenario.errorMessage)
+            result: scenario.billingResult,
+            error: scenario.returnsBillingResult ? nil : scenario.errorMessage)
         let script = """
         #!/bin/sh
         if [ "$1" = "--version" ]; then
-            if [ "$GROK_TEST_MARK_EXPIRY" = "1" ]; then : > "$GROK_HOME/expiry-marker"; fi
+            : > "$GROK_HOME/version-marker"
             printf '%s\\n' 'grok synthetic-version'
             exit 0
         fi
         IFS= read -r initialize_request
         printf '%s\\n' '\(initialize)'
         IFS= read -r billing_request || exit 0
+        printf '%s\\n' "$billing_request" >> "$GROK_HOME/billing-requests.jsonl"
         printf '%s\\n' '\(billing)'
         """
         try script.write(to: binary, atomically: true, encoding: .utf8)
@@ -77,19 +126,14 @@ struct GrokFailedBillingWorkTests {
             "GROK_HOME": root.path,
             "GROK_CLI_PATH": binary.path,
             "PATH": "/usr/bin:/bin",
-            "GROK_TEST_MARK_EXPIRY": scenario == .expiresDuringVersion ? "1" : "0",
         ]
         let calls = GrokFetchWorkRecorder()
         let summary = GrokLocalSessionSummary(
-            sessionCount: 2,
             totalTokens: 42,
-            lastSessionAt: nil,
-            primaryModel: "example-model",
-            models: ["example-model"],
             daily: [.init(date: "2026-09-11", totalTokens: 42, sessionCount: 2, models: [])])
         let expiryMarker = root.appendingPathComponent("expiry-marker")
         var probe = GrokStatusProbe()
-        if scenario == .expiresDuringScan || scenario == .expiresDuringVersion {
+        if scenario == .expiresDuringScan {
             probe.identityOnlyFallback = { credentials, attempted, error in
                 GrokStatusProbe.shouldUseIdentityOnlyFallback(
                     credentials: credentials, billingAttempted: attempted, error: error)
@@ -118,25 +162,57 @@ struct GrokFailedBillingWorkTests {
             #expect(scenario.acceptsSnapshot)
             #expect(snapshot.localSummary?.totalTokens == 42)
             #expect(snapshot.localSummary?.daily == summary.daily)
-            #expect(snapshot.cliVersion == "synthetic-version")
-            if scenario != .billingSuccess {
+            #expect(snapshot.toUsageSnapshot().costUsage?.last30DaysTokens == 42)
+            if !scenario.hasBilling {
                 #expect(snapshot.billing == nil)
                 #expect(snapshot.credentials?.email == "team@example.com")
                 #expect(snapshot.diagnostic == GrokStatusProbe.teamUsageUnavailableMessage)
+            } else if scenario.hasCredits {
+                let usage = snapshot.toUsageSnapshot()
+                if scenario == .prepaidOnlyBillingSuccess {
+                    #expect(usage.primary == nil)
+                    #expect(usage.providerCost?.balance == 1.23)
+                } else {
+                    let primary = try #require(usage.primary)
+                    #expect(primary.usedPercent == 5)
+                    #expect(primary.resetsAt == ISO8601DateParser.parse("2026-10-22T17:24:18Z"))
+                }
+                #expect(usage.identity?.loginMethod == "SuperGrok Heavy")
+                #expect(snapshot.diagnostic == nil)
             } else {
                 #expect(snapshot.billing?.monthlyUsedPercent == 25)
                 #expect(snapshot.diagnostic == nil)
             }
         } catch let error as GrokRPCError {
             #expect(!scenario.acceptsSnapshot)
-            guard case let .requestFailed(message) = error else {
-                Issue.record("Unexpected RPC error: \(error)")
-                return
+            if scenario == .unknownBillingResult {
+                guard case .malformed = error else {
+                    Issue.record("Expected malformed billing error: \(error)")
+                    return
+                }
+            } else {
+                guard case let .requestFailed(message, code) = error else {
+                    Issue.record("Unexpected RPC error: \(error)")
+                    return
+                }
+                #expect(message == scenario.errorMessage)
+                #expect(code == scenario.errorCode)
             }
-            #expect(message == scenario.errorMessage)
         }
+        if scenario != .initializationFailure {
+            let requests = try String(
+                contentsOf: root.appendingPathComponent("billing-requests.jsonl"), encoding: .utf8)
+            let methods = try requests.split(separator: "\n").map { line in
+                let request = try #require(
+                    JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any])
+                return try #require(request["method"] as? String)
+            }
+            #expect(methods == ["_x.ai/billing"])
+        }
+        #expect(!FileManager.default.fileExists(atPath: root.appendingPathComponent("version-marker").path))
         #expect(await calls.scans == (scenario.scansBeforeResult ? 1 : 0))
-        #expect(await calls.settings == (scenario == .teamFallback ? 1 : 0))
+        #expect(await calls
+            .settings == ([.teamFallback, .methodUnavailableAlternateMessage].contains(scenario) ? 1 : 0))
     }
 }
 

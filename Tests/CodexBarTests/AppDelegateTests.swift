@@ -15,6 +15,7 @@ struct AppDelegateTests {
 
     @Test
     func `builds status controller after launch`() {
+        _ = NSApplication.shared
         let appDelegate = AppDelegate()
         var factoryCalls = 0
         var ttyShutdowns = 0
@@ -81,6 +82,7 @@ private final class DummyStatusController: StatusItemControlling {
     }
 
     func openMenuFromShortcut() {}
+    func cycleProviderFromShortcut() {}
     func runLoginFlowFromSettings(provider _: UsageProvider) async {}
     func prepareForAppShutdown() {
         self.shutdowns += 1

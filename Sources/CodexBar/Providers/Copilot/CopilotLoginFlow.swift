@@ -1,6 +1,5 @@
 import AppKit
 import CodexBarCore
-import SwiftUI
 
 @MainActor
 struct CopilotLoginFlow {
@@ -13,7 +12,6 @@ struct CopilotLoginFlow {
         do {
             let code = try await flow.requestDeviceCode()
 
-            // Copy code to clipboard
             let pb = NSPasteboard.general
             pb.clearContents()
             pb.setString(code.userCode, forType: .string)
@@ -26,21 +24,13 @@ struct CopilotLoginFlow {
 
             let response = alert.runModal()
             if response == .alertSecondButtonReturn {
-                return // Cancelled
+                return
             }
 
             if let url = URL(string: code.verificationURLToOpen) {
                 NSWorkspace.shared.open(url)
             }
 
-            // Poll in background (modal blocks, but we need to wait for token effectively)
-            // Ideally we'd show a "Waiting..." modal or spinner.
-            // For simplicity, we can use a non-modal window or just block a Task?
-            // `runModal` blocks the thread. We need to poll while the user is doing auth in browser.
-            // But we already returned from runModal to open the browser.
-            // We need a secondary "Waiting for confirmation..." alert or state.
-
-            // Let's show a "Waiting" alert that can be cancelled.
             let waitingAlert = NSAlert()
             waitingAlert.messageText = L("Waiting for Authentication...")
             waitingAlert.informativeText = L("copilot_waiting_text")
@@ -49,7 +39,10 @@ struct CopilotLoginFlow {
             let hostWindow = parentWindow ?? Self.makeWaitingHostWindow()
             let shouldCloseHostWindow = parentWindow == nil
             let tokenTask = Task.detached(priority: .userInitiated) {
-                try await flow.pollForToken(deviceCode: code.deviceCode, interval: code.interval)
+                try await flow.pollForToken(
+                    deviceCode: code.deviceCode,
+                    interval: code.interval,
+                    expiresIn: code.expiresIn)
             }
 
             let waitTask = Task { @MainActor in
@@ -130,7 +123,7 @@ struct CopilotLoginFlow {
     {
         guard settings.providerConfigRevision(for: .copilot) == revision else { return nil }
         let issuer = CopilotUsageFetcher.apiHost(enterpriseHost: settings.copilotEnterpriseHost)
-        let matchedExisting = await Self.matchExistingAccount(
+        let matchedExisting = await CopilotAccountIdentity.matchExistingAccount(
             existingAccounts: settings.tokenAccounts(for: .copilot),
             identity: identity,
             label: label,
@@ -140,7 +133,7 @@ struct CopilotLoginFlow {
               settings.providerConfigRevision(for: .copilot) == revision,
               identity != nil || issuer == "api.github.com" && settings.tokenAccounts(for: .copilot).isEmpty
         else { return nil }
-        let externalIdentifier = identity.map { Self.externalIdentifier(for: $0, issuer: issuer) }
+        let externalIdentifier = identity.map { CopilotAccountIdentity.externalIdentifier(for: $0, issuer: issuer) }
         if let existing = matchedExisting {
             settings.updateTokenAccount(
                 provider: .copilot,
@@ -163,77 +156,6 @@ struct CopilotLoginFlow {
         return matchedExisting != nil
     }
 
-    static func matchExistingAccount(
-        existingAccounts: [ProviderTokenAccount],
-        identity: CopilotUsageFetcher.GitHubUserIdentity?,
-        label: String,
-        issuer: String = "api.github.com",
-        legacyIdentityResolver: @escaping @Sendable (ProviderTokenAccount) async
-            -> CopilotUsageFetcher.GitHubUserIdentity? = { account in
-                try? await CopilotUsageFetcher.fetchGitHubIdentity(token: account.token)
-            }) async -> ProviderTokenAccount?
-    {
-        guard let identity, !existingAccounts.isEmpty else { return nil }
-        let stableIdentifier = self.externalIdentifier(for: identity, issuer: issuer)
-        let login = self.normalizedGitHubLogin(identity.login)
-
-        if let byID = existingAccounts.first(where: { account in
-            self.normalizedExternalIdentifier(account.externalIdentifier) == stableIdentifier
-        }) {
-            return byID
-        }
-
-        // Hostless legacy identifiers belong to the existing public-GitHub path.
-        guard issuer == "api.github.com" else { return nil }
-
-        // Previous PR revisions stored GitHub login in externalIdentifier. Keep matching those
-        // accounts case-insensitively, then write back the stable ID on update.
-        if let byLegacyLogin = existingAccounts.first(where: { account in
-            self.normalizedGitHubLogin(account.externalIdentifier) == login
-        }) {
-            return byLegacyLogin
-        }
-
-        var labelFallback: ProviderTokenAccount?
-        for account in existingAccounts where account.externalIdentifier == nil {
-            if let resolvedIdentity = await legacyIdentityResolver(account) {
-                if resolvedIdentity.id == identity.id {
-                    return account
-                }
-            } else if labelFallback == nil,
-                      self.displayLabelPrefix(account.label) == self.displayLabelPrefix(label)
-            {
-                labelFallback = account
-            }
-        }
-        return labelFallback
-    }
-
-    static func externalIdentifier(
-        for identity: CopilotUsageFetcher.GitHubUserIdentity,
-        issuer: String = "api.github.com") -> String
-    {
-        issuer == "api.github.com" ? "github:user:\(identity.id)" : "github:\(issuer):user:\(identity.id)"
-    }
-
-    private static func normalizedExternalIdentifier(_ identifier: String?) -> String? {
-        let trimmed = identifier?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        return trimmed.isEmpty ? nil : trimmed.lowercased()
-    }
-
-    private static func normalizedGitHubLogin(_ login: String?) -> String? {
-        guard let normalized = self.normalizedExternalIdentifier(login), !normalized.hasPrefix("github:")
-        else { return nil }
-        return normalized
-    }
-
-    private static func displayLabelPrefix(_ label: String) -> String {
-        (label.components(separatedBy: " (").first ?? label)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .lowercased()
-    }
-
-    @MainActor
     private static func presentWaitingAlert(
         _ alert: NSAlert,
         parentWindow: NSWindow) async -> NSApplication.ModalResponse
@@ -245,7 +167,6 @@ struct CopilotLoginFlow {
         }
     }
 
-    @MainActor
     private static func dismissWaitingAlert(
         _ alert: NSAlert,
         parentWindow: NSWindow,
@@ -263,18 +184,12 @@ struct CopilotLoginFlow {
         parentWindow.close()
     }
 
-    @MainActor
     private static func resolveWaitingParentWindow() -> NSWindow? {
-        if let window = NSApp.keyWindow ?? NSApp.mainWindow {
-            return window
-        }
-        if let window = NSApp.windows.first(where: { $0.isVisible && !$0.ignoresMouseEvents }) {
-            return window
-        }
-        return NSApp.windows.first
+        NSApp.keyWindow ?? NSApp.mainWindow
+            ?? NSApp.windows.first { $0.isVisible && !$0.ignoresMouseEvents }
+            ?? NSApp.windows.first
     }
 
-    @MainActor
     private static func makeWaitingHostWindow() -> NSWindow {
         let window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 420, height: 1),

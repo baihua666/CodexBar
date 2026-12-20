@@ -87,6 +87,52 @@ struct CloudSyncSettingsTests {
         #expect(fixture.store.paceVisible == false)
     }
 
+    @Test(arguments: [false, true])
+    func `watcher detects a config rotation between app load and watcher creation`(
+        _ fileInitiallyExists: Bool) async throws
+    {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("config.json")
+        let loaded = fileInitiallyExists ? Data("original".utf8) : nil
+        try Data("rotated".utf8).write(to: url)
+        let changes = LockedCounter()
+        let watcher = ConfigFileWatcher(fileURL: url, initialData: loaded) { changes.increment() }
+        defer { watcher.stop() }
+        watcher.start()
+        let deadline = ContinuousClock.now.advanced(by: .seconds(10))
+        while changes.value == 0, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(changes.value == 1)
+    }
+
+    @Test
+    func `config watcher observes deletion and recreation with identical contents`() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("config.json")
+        let original = Data("{}".utf8)
+        try original.write(to: url)
+        let changes = LockedCounter()
+        let watcher = ConfigFileWatcher(fileURL: url, initialData: original) { changes.increment() }
+        defer { watcher.stop() }
+        try FileManager.default.removeItem(at: url)
+        watcher.start()
+        let deadline = ContinuousClock.now.advanced(by: .seconds(10))
+        while changes.value == 0, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        try #require(changes.value == 1)
+        try original.write(to: url, options: .atomic)
+        while changes.value == 1, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(changes.value == 2)
+    }
+
     @Test
     func `config watcher suppresses self writes and observes external atomic replacement`() async throws {
         let directory = FileManager.default.temporaryDirectory
@@ -97,7 +143,7 @@ struct CloudSyncSettingsTests {
         let original = Data("{\"value\":1}".utf8)
         try original.write(to: url, options: .atomic)
         let changes = LockedCounter()
-        let watcher = ConfigFileWatcher(fileURL: url) { changes.increment() }
+        let watcher = ConfigFileWatcher(fileURL: url, initialData: original) { changes.increment() }
         defer { watcher.stop() }
         watcher.start()
         try await Task.sleep(for: .milliseconds(150))
@@ -128,7 +174,7 @@ struct CloudSyncSettingsTests {
         let replacement = Data("replacement".utf8)
         try ConfigFileWatcher.withAppWrite(original, watcher: nil) { try original.write(to: url) }
         let values = WatchedConfigValues()
-        let watcher = ConfigFileWatcher(fileURL: url) {
+        let watcher = ConfigFileWatcher(fileURL: url, initialData: original) {
             if let data = try? Data(contentsOf: url) {
                 values.append(data)
             }
@@ -158,7 +204,7 @@ struct CloudSyncSettingsTests {
         let external = Data("b".utf8)
         try original.write(to: url, options: .atomic)
         let values = WatchedConfigValues()
-        let watcher = ConfigFileWatcher(fileURL: url) {
+        let watcher = ConfigFileWatcher(fileURL: url, initialData: original) {
             if let data = try? Data(contentsOf: url) {
                 values.append(data)
             }
@@ -197,7 +243,9 @@ struct CloudSyncSettingsTests {
         let second = Data("second".utf8)
         let values = WatchedConfigValues()
         let writes = WatchedConfigValues()
-        let watcher = ConfigFileWatcher(fileURL: url) {
+        let watcher = ConfigFileWatcher(
+            fileURL: url, initialData: fileInitiallyExists ? Data("initial".utf8) : nil)
+        {
             guard let data = try? Data(contentsOf: url) else { return }
             values.append(data)
             if data == first {
@@ -223,6 +271,61 @@ struct CloudSyncSettingsTests {
         }
         #expect(values.snapshot.contains(second))
         #expect(try Data(contentsOf: url) == second)
+    }
+
+    @Test
+    func `replacement before watcher registration keeps subsequent in place edits observable`() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("config.json")
+        try Data("initial".utf8).write(to: url, options: .atomic)
+        let first = Data("first".utf8)
+        let second = Data("second".utf8)
+        let third = Data("third!".utf8)
+        let values = WatchedConfigValues()
+        let registrations = WatchedConfigValues()
+        let errors = WatchedConfigValues()
+        let watcher = ConfigFileWatcher(
+            fileURL: url,
+            initialData: Data("initial".utf8),
+            beforeRegistrationForTesting: {
+                guard registrations.snapshot.isEmpty else { return }
+                registrations.append(first)
+                do {
+                    try first.write(to: url, options: .atomic)
+                } catch {
+                    errors.append(Data(error.localizedDescription.utf8))
+                }
+            },
+            changeHandler: {
+                guard let data = try? Data(contentsOf: url) else { return }
+                values.append(data)
+                if data == first {
+                    do {
+                        try second.write(to: url, options: .atomic)
+                    } catch {
+                        errors.append(Data(error.localizedDescription.utf8))
+                    }
+                }
+            })
+        defer { watcher.stop() }
+        watcher.start()
+        for _ in 0..<100 where !values.snapshot.contains(second) {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(errors.snapshot.isEmpty)
+        #expect(values.snapshot.contains(first))
+        try #require(values.snapshot.contains(second))
+
+        let handle = try FileHandle(forWritingTo: url)
+        try handle.write(contentsOf: third)
+        try handle.close()
+        for _ in 0..<100 where !values.snapshot.contains(third) {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(values.snapshot.contains(third))
+        #expect(try Data(contentsOf: url) == third)
     }
 
     @Test
@@ -325,6 +428,51 @@ struct CloudSyncSettingsTests {
             configuredProviders: [.claude, .codex])
 
         #expect(recordNames.isEmpty)
+    }
+
+    @Test
+    func `portable imports are local edits while remote preferences do not echo`() async throws {
+        let fixture = try self.makeFixture("portable-preferences")
+        let persistence = self.makePersistence("portable-preferences")
+        let engine = CloudSyncEngine(
+            settings: fixture.store,
+            state: CloudSyncState(),
+            persistence: persistence,
+            initialConfiguration: fixture.store.configSnapshot,
+            initialPreferences: fixture.store.syncedPreferences,
+            initialIncludeSecrets: fixture.store.iCloudSyncIncludeSecrets)
+        var remote = fixture.store.syncedPreferences
+        remote.hidePersonalInfo.toggle()
+        let record = CKRecord(recordType: SyncRecordType.preferences.rawValue, recordID: CKRecord.ID(
+            recordName: PreferencesSyncPayload.recordName, zoneID: CloudSyncEngine.zoneID))
+        record["payload"] = try CanonicalSyncJSON.string(PreferencesSyncPayload(preferences: remote)) as CKRecordValue
+        await engine.applyFetchedRecords([record])
+        await engine.localUserPreferencesDidChange(fixture.store.syncedPreferences)
+        #expect(!persistence.load().preferencesDirty)
+
+        var document = PreferencesDocument()
+        try document.set("hidePersonalInfo", !remote.hidePersonalInfo)
+        try fixture.store.importPreferences(document)
+        await engine.localUserPreferencesDidChange(fixture.store.syncedPreferences)
+        #expect(persistence.load().preferencesDirty)
+    }
+
+    @Test
+    func `queued preferences import at coordinator startup becomes a local edit`() async throws {
+        let fixture = try self.makeFixture("queued-preferences")
+        let persistence = self.makePersistence("queued-preferences")
+        var document = PreferencesDocument()
+        try document.set("hidePersonalInfo", !fixture.store.hidePersonalInfo)
+        try document.queueImport(in: fixture.defaults)
+        let coordinator = CloudSyncCoordinator(settings: fixture.store, persistence: persistence)
+        coordinator.start()
+        defer { coordinator.stop() }
+        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+        while !persistence.load().preferencesDirty, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(persistence.load().preferencesDirty)
+        #expect(fixture.defaults.data(forKey: PreferencesDocument.pendingImportKey) == nil)
     }
 
     @Test
@@ -469,12 +617,16 @@ struct CloudSyncSettingsTests {
         let change = CKSyncEngine.PendingRecordZoneChange.saveRecord(recordID)
         var pending: Set<CKSyncEngine.PendingRecordZoneChange> = [change]
 
-        let record = CloudSyncBatchRecordProvider.record(for: recordID, desiredRecords: [:]) {
+        var hashes = [recordID.recordName: "stale-hash", "unrelated": "other-hash"]
+        let record = CloudSyncBatchRecordProvider.record(
+            for: recordID, desiredRecords: [:], pendingSaveHashes: &hashes)
+        {
             pending.remove($0)
         }
 
         #expect(record == nil)
         #expect(pending.isEmpty)
+        #expect(hashes == ["unrelated": "other-hash"])
     }
 
     @Test
@@ -524,16 +676,8 @@ struct CloudSyncSettingsTests {
 
     private func makeFixture(_ name: String) throws -> (store: SettingsStore, defaults: UserDefaults) {
         let suite = "CloudSyncSettingsTests-\(name)"
-        let defaults = try #require(UserDefaults(suiteName: suite))
-        defaults.removePersistentDomain(forName: suite)
-        let directory = FileManager.default.temporaryDirectory
-            .appendingPathComponent(suite, isDirectory: true)
-        try? FileManager.default.removeItem(at: directory)
-        let configStore = CodexBarConfigStore(fileURL: directory.appendingPathComponent("config.json"))
-        let store = SettingsStore(
-            userDefaults: defaults,
-            configStore: configStore,
-            performInitialProviderDetection: false)
+        let defaults = InMemoryUserDefaults()
+        let store = testSettingsStore(suiteName: suite, userDefaults: defaults)
         return (store, defaults)
     }
 

@@ -5,19 +5,24 @@
 set -euo pipefail
 
 SUCRASE_VERSION="3.35.1"
-ESBUILD_VERSION="0.25.8"
-EXPECTED_SHA256="4d997e15b72cbc9ccf6e743c30c6eb48bf4533f6709852367b40766be5eba70b"
+ESBUILD_VERSION="0.28.2"
+EXPECTED_SHA256="011fb5bce68258f26f17a51a1777cc9a652b06730b7308b381a13402f73bd872"
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 OUTPUT_FILE="${ROOT_DIR}/Sources/CodexBarCore/Resources/Plugins/sucrase-${SUCRASE_VERSION}.min.js"
 MODE="${1:-check}"
 
-WORK_DIR="$(mktemp -d /tmp/codexbar-sucrase-regen.XXXXXX)"
+WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/codexbar-sucrase-regen.XXXXXX")"
 trap 'rm -rf "$WORK_DIR"' EXIT
 cd "$WORK_DIR"
 
 npm init -y >/dev/null 2>&1
-npm install --ignore-scripts --no-audit --no-fund "sucrase@${SUCRASE_VERSION}" >/dev/null
+# Pin the transitive modules actually linked into this bundle; acknowledgements.py
+# records their corresponding license texts.
+npm install --ignore-scripts --no-audit --no-fund "sucrase@${SUCRASE_VERSION}" \
+  @jridgewell/gen-mapping@0.3.13 @jridgewell/resolve-uri@3.1.2 \
+  @jridgewell/sourcemap-codec@1.5.5 @jridgewell/trace-mapping@0.3.31 \
+  lines-and-columns@1.2.4 ts-interface-checker@0.1.13 >/dev/null
 npx --yes "esbuild@${ESBUILD_VERSION}" node_modules/sucrase/dist/index.js \
   --bundle --minify --platform=browser --format=iife --global-name=sucrase \
   --banner:js="/*! Sucrase v${SUCRASE_VERSION} | MIT License | Copyright (c) 2012-present various contributors | https://github.com/alangpierce/sucrase */" \

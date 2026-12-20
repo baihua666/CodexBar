@@ -1,7 +1,7 @@
 # CodexBar for Linux
 
-A Qt 6 desktop app with separate Usage & Spend and Settings windows, an optional
-system tray icon, and a launcher entry. The Swift `codexbar` CLI owns provider
+A Qt 6 desktop app with an opt-in compact Quick View, separate Usage & Spend and Settings
+windows, an optional system tray icon, and a launcher entry. The Swift `codexbar` CLI owns provider
 fetching and authentication. The desktop owns polling, settings, notifications,
 and a private local socket for desktop adapters. No HTTP server is needed.
 
@@ -114,10 +114,25 @@ files successfully before extracting either archive, then use the installation
 commands above with the downloaded filenames.
 
 To upgrade, quit CodexBar, rerun the installation block, and reopen it.
-Preferences and disabled autostart are preserved. There is no desktop
+Preferences and disabled autostart are preserved, including `Hidden = true` entries and comments in existing desktop files. There is no desktop
 auto-updater or distro repository package yet. Ordinary CI artifacts are
 previews, not releases. See [validation and removal](#validation-and-removal)
 for uninstall paths.
+
+Managed configuration symlinks are preserved: the installer updates their targets
+for preferences, launcher entries, autostart, and the Omarchy layout. JSON remains
+UTF-8, including existing glyphs. Installed binaries and icons replace links at
+their destination; existing Omarchy adapter links, including dangling links, are
+archived before the new adapter is installed.
+
+The installer honors absolute `XDG_CONFIG_HOME` and `XDG_DATA_HOME` paths.
+Unset, empty, or relative values use `~/.config` and `~/.local/share`, respectively.
+The executable always installs to `~/.local/bin/codexbar-linux`; `XDG_BIN_HOME`
+does not change that destination.
+
+Launcher actions and login startup support home paths containing spaces, quotes,
+dollar signs, backticks, backslashes, and percent signs. Rerun the installer to
+repair entries created by an older version in these paths.
 
 ## Build and install
 
@@ -151,9 +166,11 @@ python3 Integrations/Linux/install.py --cli /absolute/path/to/codexbar --omarchy
 
 To create an archive from a local build, run
 `python3 Integrations/Linux/package.py --version 0.1.0`. The archive contains only
-the app, installer, icon, adapter, license, and instructions. It needs compatible
+the app, installer, icons, adapter, license, and instructions. The Omarchy adapter
+includes the provider SVG logos already shipped by the Mac app. It needs compatible
 system Qt/glibc libraries and a separately installed CodexBar CLI; it is not an
 AppImage or a distro-native package. Build on the oldest distro you intend to support.
+The executable is resolved before packaging, so `--binary` may point to a symlink.
 
 Qt supports Wayland and X11. The tray uses Qt's desktop integration (StatusNotifier
 or X11 tray host). GNOME may require a tray extension; the launcher and windows
@@ -168,7 +185,9 @@ identity visibility, refresh interval, status, local spending, notifications, an
 tray visibility. Account selectors choose displayed usage; they do not change the
 provider CLI's login. Choose `custom` to pick providers from the installed CLI's catalog and move them
 up or down. Only that ordered list is queried, sequentially; a failed provider
-retains its previous result while healthy providers update. Account selectors
+retains its previous result while healthy providers update. Responses must match
+the requested catalog ID; a mismatched response retains that provider's previous
+result or reports it unavailable instead of showing another provider's usage. Account selectors
 apply to a single-provider query; custom lists use each provider's default account.
 
 Sign in and Sign out open the Codex or Claude CLI in the default terminal using
@@ -177,12 +196,22 @@ The app does not read terminal output or store credentials. Finish the flow, the
 refresh usage. These controls manage the active CLI session; browser imports,
 token-account editing and Mac managed profiles are not implemented here.
 
-Usage displays used or remaining quota, reset times, pace, credits, status, generic provider
-details, and charts. Unknown values stay unknown. Identity is hidden by default. Display preferences control reset countdowns,
-absolute times, pace visibility, and low-quota colors. The tray can show two quota
-meters for the first displayed provider or a static icon. Unknown meters remain
-empty tracks. The tooltip identifies the displayed providers and stale data.
-Omarchy's popup shares the quota/reset preferences.
+Ordinary launch and `--usage` open the full Usage & Spend window. Quick View opens
+with `--quick-view`, from the tray menu, or by clicking the tray icon after enabling
+"Use compact Quick View from the tray" in Settings (off by default). It presents
+an Overview and provider tabs with the same provider icons used by the macOS menu, compact quota meters,
+reset times, pace, and optional local cost. Providers without a bundled logo use a contrasting initial instead of an empty icon slot. The footer opens the full Usage & Spend
+window, Settings, About, or Quit. `--spending` opens its Spending tab. The full Usage & Spend window retains
+generic provider details and charts. Plan labels stay on one line and use right elision when space is limited; token counts use single thousands separators, including on Qt 6.4. Unknown values stay unknown. Identity is hidden by default. Display preferences control reset countdowns,
+absolute times, pace visibility, the Omarchy bar's detail, per-model caps and provider
+count, and low-quota colors. In meter mode, the tray shows one centered track
+when the first displayed provider reports one quota window, or two tracks for
+its first two windows. A window at 0% displays an empty track. With no reported
+windows the tray displays two empty tracks. A static icon is also available.
+The tooltip identifies the displayed providers and stale data.
+Omarchy's popup shares the quota/reset preferences. Quick View tab meters and detailed quota bars both follow the selected used/remaining preference.
+Quick View Overview shows Antigravity's reported Gemini weekly and Claude/GPT weekly pools
+as separate labeled meters. If neither weekly pool is reported, it keeps the first-window summary.
 
 Start-at-login changes apply immediately from Settings. Other preferences use Save.
 Omarchy installation enables theme following by default: colors are read from
@@ -191,11 +220,16 @@ checked every ten seconds. Missing or incomplete themes fall back to Qt's system
 palette. The preference can be disabled on any desktop.
 Local Spending shows Codex/Claude history across accounts on this machine, with
 calendar-day and 30-day estimates, token mix, provenance, and coverage. Estimates
-are not invoices. Opening spending scans independently of quota polling, with a
-five-minute cache; Refresh forces a new scan.
+are not invoices. Quick View only displays cached spending, with refresh errors and history
+coverage shown beside totals; opening it never starts a cost scan. Open Spending
+or use its Refresh action to load or update that history. Opening spending scans independently of quota polling, with a
+five-minute cache; Refresh starts a new scan. If Codex reports incomplete history without
+an error, an explicit Refresh continues the scan up to three more times, one minute apart.
+The page keeps the returned totals visible while waiting. Continuations stop on completion,
+failure, or a query settings change; opening Spending and ordinary IPC polling do not start them.
 
 Quota polling defaults to five minutes. Optional refresh-on-open updates usage
-when its window opens. Refresh and Ctrl+R update the selected tab independently;
+when Quick View or the full usage window opens. Refresh and Ctrl+R update the selected tab independently;
 Ctrl+, opens Settings, and Ctrl+Q quits. Queries never overlap within each stream,
 stop after 60 seconds, and cap output at 8 MiB. Failed refreshes retain previous
 results with a stale indicator. Changing selection rejects old in-flight results.
@@ -203,21 +237,27 @@ Optional notifications use the desktop's D-Bus notification service for remainin
 quota threshold crossings, observed resets, and service-status transitions.
 Startup, provider errors, and ambiguous multi-account results stay silent.
 
-Closing a window leaves the backend running. Quit from the usage window or tray,
+Closing a window leaves the backend running. Quit from Quick View or the tray,
 or use `codexbar-linux --quit`. Launching again opens the existing process.
 Preferences live in `$XDG_CONFIG_HOME/codexbar/linux.json` (normally `~/.config`),
 written atomically with user-only permissions. Invalid files are never overwritten:
 fix or remove the file and restart. Authentication remains in the CLI's stores.
+
+Pin compact keeps Quick View at its content width and a height of 40 pixels. On X11,
+the grip moves the capsule directly and fits it to the work area on release, avoiding
+edge tiling. Wayland uses the native window move. Expanding restores the saved window size and resize limits.
 
 ## Adapter interface
 
 ```sh
 codexbar-linux --background
 codexbar-linux --usage
+codexbar-linux --quick-view
 codexbar-linux --settings
 codexbar-linux --spending
 codexbar-linux --refresh
 codexbar-linux --snapshot
+codexbar-linux --snapshot --with-spending
 codexbar-linux --configure '{"provider":"both","refreshSeconds":300}'
 codexbar-linux --autostart status # also enable or disable
 codexbar-linux --quit
@@ -228,9 +268,29 @@ start one when needed. IPC clients load no GUI plugin. `--cli PATH` and `--no-tr
 apply when starting a new instance. The private, same-user local socket lives at
 `$XDG_RUNTIME_DIR/codexbar-linux/desktop.sock`; requests and replies are newline
 terminated JSON. Snapshot schema version 1 includes compact provider windows,
-summary, update time, busy/stale/error state, and spending availability. It excludes account identity, CLI paths, and credential configuration.
+summary, update time, busy/stale/error state, and spending availability. `barEntries`
+contains `{provider, tag, text}` with quota text already formatted for the
+used/remaining preference. By default it matches the first two entries in
+`summary`; the [Omarchy bar preferences](../Omarchy/README.md) can opt into detailed
+labels, per-model caps, and a different entry count. Adapters may
+replace the tag with a local logo and count additional `entries` as `+N`; older
+backends omit this field, so adapters should fall back to `summary`.
+Each entry also carries `plan`, `status`, `statusLevel`, `updatedAt`, `credits`,
+`extraUsage` (period, currency and used/limit/balance amounts), and `resetCredits`
+(available count and soonest expiry, projected by the shared CLI inventory); windows carry `paceExpected`, the expected used
+percentage for an even pace. `spending` lists today and 30-day local cost per provider
+once a scan has run. Spending is never scanned by a plain snapshot; `--with-spending`
+asks for a scan when the five-minute cache is stale, for panels that show it.
+Older CLIs without the compact reset-credit summary leave that field unavailable. Plan and status
+labels redact email addresses even when account identity is enabled in the desktop window.
+The snapshot excludes account identity, CLI paths, and credential configuration.
 It includes display values and reset text for adapters. Adapters should check `schemaVersion`, tolerate
 unknown fields, and treat a missing backend as unavailable.
+Measured provider-scoped windows follow the standard windows and require a stable, nonempty identifier.
+Their exported `key` values are opaque and remain stable for the lifetime of the backend process.
+Antigravity quota-summary buckets appear once with their family titles. Each family's
+most constrained bucket keeps its leading position for tray meters and summary text;
+its key and alert history stay with the bucket when a different bucket leads.
 
 ## Validation and removal
 
@@ -239,12 +299,19 @@ node --test Integrations/Omarchy/test.mjs Integrations/Omarchy/notifications.tes
 python3 Integrations/Omarchy/test_install.py
 python3 Integrations/Linux/tests/test_desktop.py
 python3 Integrations/Linux/tests/test_package.py
+# With qml6-module-qttest installed (Ubuntu/Debian):
+QT_QPA_PLATFORM=offscreen QT_QUICK_BACKEND=software /usr/lib/qt6/bin/qmltestrunner -input Integrations/Linux/tests/qml
+# Icon test: qmake6 Integrations/Linux/tests/icons.pro in a build directory,
+# then make and run QT_QPA_PLATFORM=offscreen ./tst_icons.
 # Account-action test: qmake6 Integrations/Linux/tests/accounts.pro in a build directory,
 # then make and run ./tst_accounts. Uses a fake terminal and fake provider CLIs.
 ```
 
 Runtime tests isolate HOME/XDG paths and use a fake CLI and offscreen Qt. Set
 `CODEXBAR_TEST_PLATFORM=xcb` to exercise X11 on a session with DISPLAY access.
+
+On X11, pinned Quick View republishes its rounded window shape after size or visibility changes
+and desktop updates. This recovers stale clipping without repositioning the capsule.
 
 To uninstall, quit CodexBar and remove `~/.local/bin/codexbar-linux`,
 `$XDG_DATA_HOME/applications/com.steipete.CodexBar.desktop`,

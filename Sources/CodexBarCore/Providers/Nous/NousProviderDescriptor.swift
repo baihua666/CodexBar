@@ -1,7 +1,11 @@
 import Foundation
 
 public enum NousProviderDescriptor {
-    public static let descriptor: ProviderDescriptor = Self.makeDescriptor()
+    public static let descriptor = Self.spec.makeDescriptor(
+        credentials: Self.credentials,
+        fetchPlan: ProviderFetchPlan(
+            sourceModes: [.auto, .api],
+            pipeline: ProviderFetchPipeline(resolveStrategies: { _ in [NousAPIFetchStrategy()] })))
 
     private static let credentials = ProviderCredentialAdapter(
         supportsAPIKeyOverride: false,
@@ -20,52 +24,36 @@ public enum NousProviderDescriptor {
             NousSettingsReader.unavailableMessage(environment: environment)
         })
 
-    static func makeDescriptor() -> ProviderDescriptor {
-        ProviderDescriptor(
-            id: .nous,
-            menuBarMetrics: ProviderMenuBarMetricCapabilities(supported: [.automatic, .primary]),
-            credentials: self.credentials,
-            metadata: ProviderMetadata(
-                id: .nous,
-                displayName: "Nous Portal",
-                shortDisplayName: "Nous",
-                sessionLabel: "Monthly credits",
-                weeklyLabel: "Weekly",
-                opusLabel: nil,
-                supportsOpus: false,
-                supportsCredits: false,
-                creditsHint: "",
-                toggleTitle: "Show Nous Portal usage",
-                cliName: "nous",
-                defaultEnabled: false,
-                widgetSelectable: false,
-                isPrimaryProvider: false,
-                usesAccountFallback: false,
-                dashboardURL: "https://portal.nousresearch.com/usage",
-                subscriptionDashboardURL: "https://portal.nousresearch.com/manage-subscription",
-                statusPageURL: nil),
-            branding: ProviderBranding(
-                iconStyle: .init(provider: .nous),
-                iconResourceName: "ProviderIcon-nous",
-                color: ProviderColor(red: 214 / 255, green: 165 / 255, blue: 92 / 255),
-                confettiPalette: [
-                    ProviderColor(hex: 0xD6A55C),
-                    ProviderColor(hex: 0x1C1B1A),
-                    ProviderColor(hex: 0xF3EADB),
-                ]),
-            tokenCost: ProviderTokenCostConfig(
-                supportsTokenCost: false,
-                noDataMessage: { "Nous Portal cost summary is not available." }),
-            presentation: ProviderUsagePresentation(
-                planRow: ProviderPlanRowPresentation(label: "Plan")),
-            fetchPlan: ProviderFetchPlan(
-                sourceModes: [.auto, .api],
-                pipeline: ProviderFetchPipeline(resolveStrategies: { _ in [NousAPIFetchStrategy()] })),
-            cli: ProviderCLIConfig(
-                name: "nous",
-                aliases: ["nous-portal", "hermes"],
-                versionDetector: nil))
-    }
+    public static let spec = PluginProviderSpec(
+        id: .nous,
+        displayName: "Nous Portal",
+        shortDisplayName: "Nous",
+        sessionLabel: "Daily",
+        weeklyLabel: "Weekly",
+        opusLabel: "Monthly",
+        dashboardURL: "https://portal.nousresearch.com/usage",
+        subscriptionDashboardURL: "https://portal.nousresearch.com/manage-subscription",
+        color: ProviderColor(hex: 0xD6A55C),
+        confetti: [0xD6A55C, 0x1C1B1A, 0xF3EADB],
+        noDataMessage: "Nous Portal cost summary is not available.",
+        menuBarMetrics: ProviderMenuBarMetricCapabilities(supported: [.automatic, .primary, .secondary, .tertiary]),
+        presentation: ProviderUsagePresentation(
+            rateWindowLabeler: { metadata, snapshot, _ in
+                // Accounts without usage windows still get one legacy monthly-credit meter with no window length.
+                let legacyCredits = snapshot.primary != nil && snapshot.primary?.windowMinutes == nil
+                return ProviderRateWindowLabels(
+                    primary: legacyCredits ? "Monthly credits" : metadata.sessionLabel,
+                    secondary: metadata.weeklyLabel,
+                    tertiary: metadata.opusLabel ?? "Monthly",
+                    showsTertiary: metadata.supportsOpus)
+            },
+            extraRateWindowSelector: { $0.extraRateWindows ?? [] },
+            semanticWindowResolver: { ProviderSemanticWindows(session: $0.primary, weekly: $0.secondary) },
+            menuBarBalanceDetailLabels: ["Total usable", "Top-up credits"],
+            // A full weekly or monthly window stops paid models even while today's window has room.
+            primaryBindingQuotaLanes: [.secondary, .tertiary],
+            planRow: ProviderPlanRowPresentation(label: "Plan")),
+        aliases: ["nous-portal", "hermes"])
 }
 
 struct NousAPIFetchStrategy: ProviderFetchStrategy {
@@ -107,23 +95,22 @@ struct NousAPIFetchStrategy: ProviderFetchStrategy {
             },
             isEnabled: { _ in true })
         let result = try await strategy.fetch(context)
-        // The app renders `diagnostic` as a warning line, so only emit it when there is something to warn about
-        // (an ignored stored host) or when the caller asked for a verbose trace.
-        var diagnostic: String?
-        if credential.rejectedPortalHost != nil || context.verbose {
-            var note = "portal=\(credential.portalBaseURL.host ?? "?") credential=\(credential.source.label)"
-            if let rejected = credential.rejectedPortalHost {
-                note += " rejectedStoredHost=\(rejected)"
+        let trace = "portal=\(credential.portalBaseURL.host ?? "?") credential=\(credential.source.label)"
+        let diagnostic: String?
+        if let rejected = credential.rejectedPortalHost {
+            diagnostic = "\(trace) rejectedStoredHost=\(rejected)"
+        } else if context.runtime == .cli, context.verbose {
+            diagnostic = trace
+        } else {
+            // The app presents diagnostics as warnings. Successful connection traces belong in the log.
+            diagnostic = nil
+            if context.verbose {
+                CodexBarLog.logger(LogCategories.provider(.nous)).verbose(trace)
             }
-            diagnostic = note
         }
         return self.makeResult(
             usage: result.usage,
             sourceLabel: "api",
             diagnostic: diagnostic)
-    }
-
-    func shouldFallback(on _: Error, context _: ProviderFetchContext) -> Bool {
-        false
     }
 }

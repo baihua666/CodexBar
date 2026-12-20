@@ -29,20 +29,11 @@ struct UsageFormatterTests {
         "byte_unit_gigabytes",
     ]
 
-    @Test
-    func `formats usage line`() {
+    @Test(arguments: [(false, "25% left"), (true, "75% used")])
+    func `usage line follows the fill mode`(showUsed: Bool, expected: String) {
         UsageFormatter.clearLocalizationProvider()
         UsageFormatter.clearLocaleProvider()
-        let line = UsageFormatter.usageLine(remaining: 25, used: 75, showUsed: false)
-        #expect(line == "25% left")
-    }
-
-    @Test
-    func `formats usage line show used`() {
-        UsageFormatter.clearLocalizationProvider()
-        UsageFormatter.clearLocaleProvider()
-        let line = UsageFormatter.usageLine(remaining: 25, used: 75, showUsed: true)
-        #expect(line == "75% used")
+        #expect(UsageFormatter.usageLine(remaining: 25, used: 75, showUsed: showUsed) == expected)
     }
 
     @Test
@@ -218,67 +209,65 @@ struct UsageFormatterTests {
         #expect(!text.contains("ago"))
     }
 
-    @Test
-    func `reset countdown minutes`() {
+    @Test(arguments: [
+        ("reset countdown minutes", 10 * 60 + 1, "in 11m"),
+        ("reset countdown hours and minutes", 3 * 3600 + 31 * 60, "in 3h 31m"),
+        ("reset countdown caps days with hours at two units", (26 * 3600) + (1 * 60), "in 1d 2h"),
+        ("reset countdown days and exact hours", 26 * 3600, "in 1d 2h"),
+        ("reset countdown days and minutes without whole hours", (24 * 3600) + (5 * 60), "in 1d 5m"),
+        ("reset countdown exact days", 2 * 24 * 3600, "in 2d"),
+        ("reset countdown rounds the last minute into a day", (24 * 3600) - 59, "in 1d"),
+        ("reset countdown exact hour", 60 * 60, "in 1h"),
+        ("reset countdown past date", -10, "now"),
+    ] as [(String, TimeInterval, String)])
+    func `reset countdown rounds and limits displayed units`(
+        scenario: String,
+        interval: TimeInterval,
+        expected: String)
+    {
         let now = Date(timeIntervalSince1970: 1_000_000)
-        let reset = now.addingTimeInterval(10 * 60 + 1)
-        #expect(UsageFormatter.resetCountdownDescription(from: reset, now: now) == "in 11m")
+        let reset = now.addingTimeInterval(interval)
+        #expect(UsageFormatter.resetCountdownDescription(from: reset, now: now) == expected, "\(scenario)")
+    }
+
+    @Test(arguments: [
+        (10 * 60 + 1, "11m"),
+        (3 * 3600 + 31 * 60, "3h 31m"),
+        (26 * 3600, "1d 2h"),
+        ((24 * 3600) + (5 * 60), "1d 5m"),
+        (2 * 24 * 3600, "2d"),
+        (-10, "now"),
+    ] as [(TimeInterval, String)])
+    func `reset countdown duration omits the leading preposition`(interval: TimeInterval, expected: String) {
+        let now = Date(timeIntervalSince1970: 1_000_000)
+        let reset = now.addingTimeInterval(interval)
+        #expect(UsageFormatter.resetCountdownDuration(from: reset, now: now) == expected)
     }
 
     @Test
-    func `reset countdown hours and minutes`() {
-        let now = Date(timeIntervalSince1970: 1_000_000)
-        let reset = now.addingTimeInterval(3 * 3600 + 31 * 60)
-        #expect(UsageFormatter.resetCountdownDescription(from: reset, now: now) == "in 3h 31m")
-    }
+    func `localized countdown keeps its own preposition out of sentence wrappers`() {
+        UsageFormatter.setLocalizationProvider { key in
+            switch key {
+            case "in %@h": "через %@ год"
+            case "%@h": "%@ год"
+            case "%@d": "%@ дн."
+            case "%@m": "%@ хв"
+            case "Resets in %@": "Скидання через %@"
+            default: key
+            }
+        }
+        defer { UsageFormatter.clearLocalizationProvider() }
 
-    @Test
-    func `reset countdown caps days with hours at two units`() {
         let now = Date(timeIntervalSince1970: 1_000_000)
-        let reset = now.addingTimeInterval((26 * 3600) + (1 * 60))
-        #expect(UsageFormatter.resetCountdownDescription(from: reset, now: now) == "in 1d 2h")
-    }
+        let twoHours = now.addingTimeInterval(2 * 3600)
+        #expect(UsageFormatter.resetCountdownDescription(from: twoHours, now: now) == "через 2 год")
+        #expect(UsageFormatter.resetCountdownDuration(from: twoHours, now: now) == "2 год")
 
-    @Test
-    func `reset countdown days and exact hours`() {
-        let now = Date(timeIntervalSince1970: 1_000_000)
-        let reset = now.addingTimeInterval(26 * 3600)
-        #expect(UsageFormatter.resetCountdownDescription(from: reset, now: now) == "in 1d 2h")
-    }
+        let window = RateWindow(usedPercent: 0, windowMinutes: nil, resetsAt: twoHours, resetDescription: nil)
+        #expect(UsageFormatter.resetLine(for: window, style: .countdown, now: now) == "Скидання через 2 год")
 
-    @Test
-    func `reset countdown days and minutes without whole hours`() {
-        let now = Date(timeIntervalSince1970: 1_000_000)
-        let reset = now.addingTimeInterval((24 * 3600) + (5 * 60))
-        #expect(UsageFormatter.resetCountdownDescription(from: reset, now: now) == "in 1d 5m")
-    }
-
-    @Test
-    func `reset countdown exact days`() {
-        let now = Date(timeIntervalSince1970: 1_000_000)
-        let reset = now.addingTimeInterval(2 * 24 * 3600)
-        #expect(UsageFormatter.resetCountdownDescription(from: reset, now: now) == "in 2d")
-    }
-
-    @Test
-    func `reset countdown rounds the last minute into a day`() {
-        let now = Date(timeIntervalSince1970: 1_000_000)
-        let reset = now.addingTimeInterval((24 * 3600) - 59)
-        #expect(UsageFormatter.resetCountdownDescription(from: reset, now: now) == "in 1d")
-    }
-
-    @Test
-    func `reset countdown exact hour`() {
-        let now = Date(timeIntervalSince1970: 1_000_000)
-        let reset = now.addingTimeInterval(60 * 60)
-        #expect(UsageFormatter.resetCountdownDescription(from: reset, now: now) == "in 1h")
-    }
-
-    @Test
-    func `reset countdown past date`() {
-        let now = Date(timeIntervalSince1970: 1_000_000)
-        let reset = now.addingTimeInterval(-10)
-        #expect(UsageFormatter.resetCountdownDescription(from: reset, now: now) == "now")
+        let dayAndMinutes = now.addingTimeInterval((24 * 3600) + (5 * 60))
+        #expect(UsageFormatter.resetCountdownDuration(from: dayAndMinutes, now: now) == "1 дн. 5 хв")
     }
 
     @Test
@@ -436,39 +425,29 @@ struct UsageFormatterTests {
 
     // MARK: - Currency Formatting
 
-    @Test
-    func `currency string formats USD correctly`() {
-        // Should produce "$54.72" without space after symbol
-        let result = UsageFormatter.currencyString(54.72, currencyCode: "USD")
-        #expect(result == "$54.72")
-        #expect(!result.contains("$ ")) // No space after symbol
-    }
-
-    @Test
-    func `currency string handles large values`() {
-        let result = UsageFormatter.currencyString(1234.56, currencyCode: "USD")
-        // For USD, we use direct string formatting with thousand separators
-        #expect(result == "$1,234.56")
-        #expect(!result.contains("$ ")) // No space after symbol
-    }
-
-    @Test
-    func `currency string handles very large values`() {
-        let result = UsageFormatter.currencyString(1_234_567.89, currencyCode: "USD")
-        #expect(result == "$1,234,567.89")
-    }
-
-    @Test
-    func `currency string handles negative values`() {
-        // Negative sign should come before the dollar sign: -$54.72 (not $-54.72)
-        let result = UsageFormatter.currencyString(-54.72, currencyCode: "USD")
-        #expect(result == "-$54.72")
-    }
-
-    @Test
-    func `currency string handles negative large values`() {
-        let result = UsageFormatter.currencyString(-1234.56, currencyCode: "USD")
-        #expect(result == "-$1,234.56")
+    @Test(arguments: [
+        (54.72, "USD", "$54.72"),
+        (54.72, "NZD", "NZ$54.72"),
+        (1234.56, "ILS", "₪1,234.56"),
+        (-54.72, "ILS", "-₪54.72"),
+        (1234.56, "USD", "$1,234.56"),
+        (1_234_567.89, "USD", "$1,234,567.89"),
+        (-54.72, "USD", "-$54.72"),
+        (-1234.56, "USD", "-$1,234.56"),
+        (0, "USD", "$0.00"),
+        (54.72, "EUR", "€54.72"),
+        (54.72, "GBP", "£54.72"),
+        (-1234.56, "EUR", "-€1,234.56"),
+        (0.001, "USD", "$0.00"),
+        (0.01, "USD", "$0.01"),
+        (999.99, "USD", "$999.99"),
+        (1000.00, "USD", "$1,000.00"),
+        (1000.01, "USD", "$1,000.01"),
+    ])
+    func `currency string preserves sign grouping and symbol`(value: Double, currency: String, expected: String) {
+        let result = UsageFormatter.currencyString(value, currencyCode: currency)
+        #expect(result == expected)
+        #expect(!result.contains("$ "))
     }
 
     @Test
@@ -477,12 +456,6 @@ struct UsageFormatterTests {
         #expect(UsageFormatter.usdString(54.72) == UsageFormatter.currencyString(54.72, currencyCode: "USD"))
         #expect(UsageFormatter.usdString(-1234.56) == UsageFormatter.currencyString(-1234.56, currencyCode: "USD"))
         #expect(UsageFormatter.usdString(0) == UsageFormatter.currencyString(0, currencyCode: "USD"))
-    }
-
-    @Test
-    func `currency string handles zero`() {
-        let result = UsageFormatter.currencyString(0, currencyCode: "USD")
-        #expect(result == "$0.00")
     }
 
     @Test(arguments: [
@@ -496,47 +469,9 @@ struct UsageFormatterTests {
     }
 
     @Test
-    func `currency string handles non USD currencies`() {
-        // FormatStyle handles all currencies with proper symbols
-        let eur = UsageFormatter.currencyString(54.72, currencyCode: "EUR")
-        #expect(eur == "€54.72")
-
-        let gbp = UsageFormatter.currencyString(54.72, currencyCode: "GBP")
-        #expect(gbp == "£54.72")
-
-        // Negative non-USD
-        let negEur = UsageFormatter.currencyString(-1234.56, currencyCode: "EUR")
-        #expect(negEur == "-€1,234.56")
-    }
-
-    @Test
-    func `currency string handles small values`() {
-        // Values smaller than 0.01 should round to $0.00
-        let tiny = UsageFormatter.currencyString(0.001, currencyCode: "USD")
-        #expect(tiny == "$0.00")
-
-        // Values at 0.005 should round to $0.01 (banker's rounding)
+    func `half cent currency rounding follows the platform`() {
         let halfCent = UsageFormatter.currencyString(0.005, currencyCode: "USD")
-        #expect(halfCent == "$0.00" || halfCent == "$0.01") // Rounding behavior may vary
-
-        // One cent
-        let oneCent = UsageFormatter.currencyString(0.01, currencyCode: "USD")
-        #expect(oneCent == "$0.01")
-    }
-
-    @Test
-    func `currency string handles boundary values`() {
-        // Just under 1000 (no comma)
-        let under1k = UsageFormatter.currencyString(999.99, currencyCode: "USD")
-        #expect(under1k == "$999.99")
-
-        // Exactly 1000 (first comma)
-        let exact1k = UsageFormatter.currencyString(1000.00, currencyCode: "USD")
-        #expect(exact1k == "$1,000.00")
-
-        // Just over 1000
-        let over1k = UsageFormatter.currencyString(1000.01, currencyCode: "USD")
-        #expect(over1k == "$1,000.01")
+        #expect(halfCent == "$0.00" || halfCent == "$0.01")
     }
 
     @Test
@@ -620,15 +555,35 @@ struct UsageFormatterTests {
         #expect(explicitCZK.contains("CZK"))
         #expect(explicitCZK.contains("."))
 
-        let aedRate = try #require(exchange.rate(for: "AED"))
-        #expect(abs((exchange.convert(usdAmount: 10.0, to: "AED") ?? 0) - 10.0 * aedRate) < epsilon)
-        #expect(abs((exchange.convert(amount: 10.0, from: "AED", to: "USD") ?? 0) - 10.0 / aedRate) < epsilon)
-        #expect(abs((exchange.convert(amount: 10.0, from: "GBP", to: "AED") ?? 0)
-                - 10.0 / gbpRate * aedRate) < epsilon)
-        let explicitAED = UsageFormatter.convertedCostString(10.0, preferredCurrency: "AED", providerCurrency: "USD")
-        #expect(explicitAED == UsageFormatter.currencyString(10.0 * aedRate, currencyCode: "AED"))
-        #expect(explicitAED.hasPrefix("AED"))
-        #expect(explicitAED.range(of: #"\.\d{2}$"#, options: .regularExpression) != nil)
+        // Each added currency converts both ways through the USD pivot and renders
+        // in its own code with Foundation's display digits (IDR and VND display without decimals).
+        let addedCurrencies: [(code: String, prefix: String, fractionDigits: Int)] = [
+            ("AED", "AED", 2), ("TRY", "TRY", 2),
+            ("NZD", "NZ$", 2), ("SEK", "SEK", 2), ("NOK", "NOK", 2), ("DKK", "DKK", 2),
+            ("PLN", "PLN", 2), ("BRL", "R$", 2), ("MXN", "MX$", 2), ("ZAR", "ZAR", 2),
+            ("THB", "THB", 2), ("IDR", "IDR", 0), ("VND", "₫", 0), ("UAH", "UAH", 2),
+            ("ILS", "₪", 2),
+        ]
+        for currency in addedCurrencies {
+            let rate = try #require(exchange.rate(for: currency.code))
+            #expect(rate > 0)
+            #expect(abs((exchange.convert(usdAmount: 10.0, to: currency.code) ?? 0) - 10.0 * rate) < epsilon)
+            #expect(abs((exchange.convert(amount: 10.0, from: currency.code, to: "USD") ?? 0) - 10.0 / rate)
+                < epsilon)
+            #expect(abs((exchange.convert(amount: 10.0, from: "GBP", to: currency.code) ?? 0)
+                    - 10.0 / gbpRate * rate) < epsilon)
+            let explicit = UsageFormatter.convertedCostString(
+                10.0,
+                preferredCurrency: currency.code,
+                providerCurrency: "USD")
+            #expect(explicit == UsageFormatter.currencyString(10.0 * rate, currencyCode: currency.code))
+            #expect(explicit.hasPrefix(currency.prefix))
+            let fractionPattern = currency.fractionDigits == 0 ? #"\d$"# : #"\.\d{2}$"#
+            #expect(explicit.range(of: fractionPattern, options: .regularExpression) != nil)
+            if currency.fractionDigits == 0 {
+                #expect(!explicit.contains("."))
+            }
+        }
 
         // CHF is supported: conversion through the USD pivot works both ways.
         let chfRate = exchange.rate(for: "CHF") ?? 0.80
@@ -659,6 +614,51 @@ struct UsageFormatterTests {
         #expect(CurrencyExchange.requiresLiveRates(preferredCurrencyCode: "CZK"))
         #expect(CurrencyExchange.requiresLiveRates(preferredCurrencyCode: "AED"))
         #expect(CurrencyExchange.requiresLiveRates(preferredCurrencyCode: " aed "))
+        #expect(CurrencyExchange.requiresLiveRates(preferredCurrencyCode: "TRY"))
+        #expect(CurrencyExchange.requiresLiveRates(preferredCurrencyCode: " try "))
+        #expect(CurrencyExchange.requiresLiveRates(preferredCurrencyCode: "NZD"))
+        #expect(CurrencyExchange.requiresLiveRates(preferredCurrencyCode: " nzd "))
+        for code in ["SEK", "NOK", "DKK", "PLN", "BRL", "MXN", "ZAR", "THB", "IDR", "VND", "UAH", "ILS"] {
+            #expect(CurrencyExchange.requiresLiveRates(preferredCurrencyCode: code))
+            #expect(CurrencyExchange.requiresLiveRates(preferredCurrencyCode: " \(code.lowercased()) "))
+        }
+    }
+
+    @Test
+    func `offline currency conversion preserves fallbacks and normalized identity`() {
+        let exchange = CurrencyExchange(defaults: InMemoryUserDefaults())
+        #expect(exchange.rate(for: "TRY") == 48.5)
+        #expect(exchange.convert(usdAmount: 10, to: " try ") == 485)
+        #expect(exchange.convert(usdAmount: 10, to: " usd ") == 10)
+        #expect(exchange.convert(usdAmount: 10, to: "  ") == 10)
+        #expect(exchange.convert(usdAmount: 10, to: "XYZ") == nil)
+    }
+
+    @Test(arguments: ["NZD", "SEK", "NOK", "DKK", "PLN", "BRL", "MXN", "ZAR", "THB", "IDR", "VND", "UAH", "ILS"])
+    func `additional currencies have offline rates and normalized conversions`(_ code: String) throws {
+        let exchange = CurrencyExchange(defaults: InMemoryUserDefaults())
+        #expect(CurrencyExchange.supportedCurrencies.contains(code))
+        let rate = try #require(exchange.rate(for: code))
+        #expect(rate.isFinite && rate > 0)
+        #expect(exchange.convert(usdAmount: 10, to: " \(code.lowercased()) ") == 10 * rate)
+        #expect(try abs(#require(exchange.convert(amount: 10 * rate, from: code, to: "USD")) - 10) < 1e-9)
+    }
+
+    @Test
+    func `cached currency rates override only supplied fallbacks and keep the USD pivot`() {
+        let defaults = InMemoryUserDefaults()
+        defaults.set(["TRY": 60.0, "USD": 42.0, "NZD": 2.0, "ILS": 4.0], forKey: "CodexBar.CurrencyExchangeRates")
+        let exchange = CurrencyExchange(defaults: defaults)
+        #expect(exchange.rate(for: " try ") == 60)
+        #expect(exchange.rate(for: "EUR") == 0.92)
+        #expect(exchange.convert(usdAmount: 10, to: "TRY") == 600)
+        #expect(exchange.convert(amount: 600, from: "TRY", to: "USD") == 10)
+        #expect(exchange.convert(usdAmount: 10, to: "USD") == 10)
+        #expect(exchange.convert(usdAmount: 10, to: "NZD") == 20)
+        #expect(exchange.convert(amount: 20, from: "NZD", to: "USD") == 10)
+        #expect(exchange.convert(usdAmount: 10, to: "ILS") == 40)
+        #expect(exchange.convert(amount: 40, from: "ILS", to: "USD") == 10)
+        #expect(exchange.rate(for: "UAH") == 44.86)
     }
 
     @Test
@@ -701,5 +701,53 @@ struct UsageFormatterTests {
         return regex
             .matches(in: value, options: [], range: nsRange)
             .compactMap { Range($0.range, in: value).map { String(value[$0]) } }
+    }
+
+    @Test
+    func `countdowns use the selected app catalog without retaining another language`() {
+        UsageFormatter.setLocalizationProvider { L($0) }
+        defer { UsageFormatter.clearLocalizationProvider() }
+        let now = Date(timeIntervalSince1970: 1_000_000)
+        let reset = now.addingTimeInterval(2 * 3600)
+        CodexBarLocalizationOverride.$appLanguage.withValue("uk") {
+            #expect(UsageFormatter.resetCountdownDescription(from: reset, now: now) == "через 2 год")
+            #expect(UsageFormatter.resetCountdownDescription(from: now, now: now) == "зараз")
+            #expect(L("usage_percent_suffix_left") == "залишилося")
+            #expect(L("full") == "повний")
+            #expect(L("%@m", "5") == "5 хв")
+        }
+        CodexBarLocalizationOverride.$appLanguage.withValue("en") {
+            #expect(UsageFormatter.resetCountdownDescription(from: reset, now: now) == "in 2h")
+        }
+    }
+
+    @Test
+    @MainActor
+    func `relative time labels do not repeat localized time particles`() throws {
+        UsageFormatter.setLocalizationProvider { L($0) }
+        defer { UsageFormatter.clearLocalizationProvider() }
+        let now = Date(timeIntervalSince1970: 1_000_000)
+        let reset = now.addingTimeInterval(2 * 3600)
+        let window = RateWindow(
+            usedPercent: 50,
+            windowMinutes: nil,
+            resetsAt: reset,
+            resetDescription: nil,
+            nextRegenPercent: 10)
+        let credits = GrokRateLimitResetCreditsSnapshot(expirations: [reset], updatedAt: now)
+        for (language, expectedRegen, expectedExpiry) in [
+            ("zh-Hans", "2 小时后恢复", "2 小时后 到期"),
+            ("ja", "2時間後に再生成", "2時間後に期限切れ"),
+            ("ko", "2시간 후에 재생성", "2시간 후에 만료"),
+        ] {
+            try CodexBarLocalizationOverride.$appLanguage.withValue(language) {
+                let detail = try #require(UsageMenuCardView.Model.syntheticRollingRegenDetail(
+                    window: window, now: now, showUsed: true))
+                #expect(detail.resetText == expectedRegen)
+                let presentation = try #require(LimitResetCreditsPresentation.make(
+                    snapshot: credits, resetStyle: .countdown, now: now))
+                #expect(presentation.items.map(\.expiryText) == [expectedExpiry])
+            }
+        }
     }
 }

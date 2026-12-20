@@ -10,25 +10,16 @@ struct MoonshotProviderImplementation: ProviderImplementation {
     }
 
     @MainActor
-    func observeSettings(_ settings: SettingsStore) {
-        _ = settings.moonshotAPIToken
-        _ = settings.moonshotRegion
-    }
-
-    @MainActor
     func settingsSnapshot(context: ProviderSettingsSnapshotContext)
         -> ProviderSettingsSnapshotContribution?
     {
-        .moonshot(context.settings.moonshotSettingsSnapshot())
+        .moonshot(.init(region: context.settings.configuredMoonshotRegion))
     }
 
     @MainActor
     func isAvailable(context: ProviderAvailabilityContext) -> Bool {
-        let region = context.settings.moonshotRegion
-        if MoonshotSettingsReader.apiKey(for: region, environment: context.environment) != nil {
-            return true
-        }
-        return context.settings.hasMoonshotAPIToken(for: region)
+        MoonshotSettingsReader.apiKey(for: context.settings.moonshotRegion, environment: context.environment) != nil
+            || !context.settings.moonshotAPIToken.isEmpty
     }
 
     @MainActor

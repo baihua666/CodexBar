@@ -1,0 +1,292 @@
+import CodexBarCore
+import Foundation
+
+enum MenuBarIconStyle: String, CaseIterable {
+    case critters
+    case bars
+    case iconAndPercent
+
+    var label: String {
+        switch self {
+        case .critters: L("menu_bar_style_critters")
+        case .bars: L("menu_bar_style_bars")
+        case .iconAndPercent: L("menu_bar_style_icon_percent")
+        }
+    }
+}
+
+enum SwitcherRowsOption: String, CaseIterable {
+    case icons
+    case progress
+
+    var label: String {
+        switch self {
+        case .icons: L("switcher_rows_icons")
+        case .progress: L("switcher_rows_progress")
+        }
+    }
+}
+
+enum MergedIconDisplayStyle: String, CaseIterable {
+    case switcher
+    case stacked
+    case grid
+
+    var label: String {
+        switch self {
+        case .switcher: L("merged_icon_style_switcher")
+        case .stacked: L("merged_icon_style_stacked")
+        case .grid: "2×2"
+        }
+    }
+}
+
+enum UsageBarsFillOption: String, CaseIterable {
+    case remaining
+    case used
+
+    var label: String {
+        switch self {
+        case .remaining: L("usage_bars_fill_remaining")
+        case .used: L("usage_bars_fill_used")
+        }
+    }
+}
+
+enum MergedOverviewLayout: String, CaseIterable {
+    case detailed
+    case compact
+
+    var label: String {
+        switch self {
+        case .detailed: L("overview_layout_detailed")
+        case .compact: L("overview_layout_compact")
+        }
+    }
+}
+
+enum ResetTimesOption: String, CaseIterable {
+    case countdown
+    case clock
+
+    var label: String {
+        switch self {
+        case .countdown: L("reset_times_countdown")
+        case .clock: L("reset_times_clock")
+        }
+    }
+}
+
+enum ConfettiCelebrationOption: String, CaseIterable {
+    case off
+    case session
+    case weekly
+    case both
+
+    var label: String {
+        switch self {
+        case .off: L("confetti_option_off")
+        case .session: L("confetti_option_session")
+        case .weekly: L("confetti_option_weekly")
+        case .both: L("confetti_option_both")
+        }
+    }
+}
+
+enum CostSummaryOption: String, CaseIterable {
+    case off
+    case inlineSummary
+    case costSubmenu
+    case both
+
+    var label: String {
+        CostSummaryDisplayStyle(rawValue: self.rawValue)?.label ?? L("cost_summary_off")
+    }
+}
+
+enum AgentSessionLabelStyle: String, CaseIterable {
+    case project
+    case descriptive
+    case descriptiveAndProject
+
+    var label: String {
+        switch self {
+        case .project: L("agent_session_label_project")
+        case .descriptive: L("agent_session_label_descriptive")
+        case .descriptiveAndProject: L("agent_session_label_descriptive_and_project")
+        }
+    }
+
+    func label(for session: AgentSession) -> String {
+        let project = SettingsStore.normalizedConfigField(session.projectName)
+        guard self != .project, let descriptive = SettingsStore.normalizedConfigField(session.sessionName) else {
+            return project ?? L("agent_session_unknown_project")
+        }
+        guard self == .descriptiveAndProject, let project,
+              descriptive.caseInsensitiveCompare(project) != .orderedSame else { return descriptive }
+        return "\(descriptive) · \(project)"
+    }
+}
+
+extension SettingsStore {
+    var menuBarIconStyle: MenuBarIconStyle {
+        get {
+            if self.menuBarShowsBrandIconWithPercent {
+                return .iconAndPercent
+            }
+            return self.menuBarHidesCritters ? .bars : .critters
+        }
+        set {
+            self.menuBarShowsBrandIconWithPercent = newValue == .iconAndPercent
+            if newValue != .iconAndPercent {
+                self.menuBarHidesCritters = newValue == .bars
+            }
+        }
+    }
+
+    var switcherRowsOption: SwitcherRowsOption {
+        get { self.switcherShowsIcons ? .icons : .progress }
+        set { self.switcherShowsIcons = newValue == .icons }
+    }
+
+    var mergedIconDisplayStyle: MergedIconDisplayStyle {
+        get { MergedIconDisplayStyle(rawValue: self.defaultsState.mergedIconDisplayStyleRaw) ?? .switcher }
+        set { self.setDefault(\.mergedIconDisplayStyleRaw, newValue.rawValue, key: "mergedIconDisplayStyle") }
+    }
+
+    var mergeIconStackedTopProvider: UsageProvider? {
+        get { self.mergeIconStackedTopProviderRaw.flatMap(UsageProvider.init(rawValue:)) }
+        set { self.mergeIconStackedTopProviderRaw = newValue?.rawValue }
+    }
+
+    var mergeIconStackedBottomProvider: UsageProvider? {
+        get { self.mergeIconStackedBottomProviderRaw.flatMap(UsageProvider.init(rawValue:)) }
+        set { self.mergeIconStackedBottomProviderRaw = newValue?.rawValue }
+    }
+
+    func mergedIconPresentation(
+        activeProviders: [UsageProvider],
+        mergeIcons: Bool? = nil) -> MergedIconPresentation
+    {
+        MergedIconPresentation(
+            mergeIcons: mergeIcons ?? self.mergeIcons,
+            iconStyle: self.menuBarIconStyle,
+            requestedStyle: self.mergedIconDisplayStyle,
+            eligibleProviders: activeProviders,
+            preferredTop: self.mergeIconStackedTopProvider,
+            preferredBottom: self.mergeIconStackedBottomProvider)
+    }
+
+    var usageBarsFillOption: UsageBarsFillOption {
+        get { self.usageBarsShowUsed ? .used : .remaining }
+        set { self.usageBarsShowUsed = newValue == .used }
+    }
+
+    var resetTimesOption: ResetTimesOption {
+        get { self.resetTimesShowAbsolute ? .clock : .countdown }
+        set { self.resetTimesShowAbsolute = newValue == .clock }
+    }
+
+    var confettiCelebrationOption: ConfettiCelebrationOption {
+        get {
+            switch (self.confettiOnSessionLimitResetsEnabled, self.confettiOnWeeklyLimitResetsEnabled) {
+            case (false, false): .off
+            case (true, false): .session
+            case (false, true): .weekly
+            case (true, true): .both
+            }
+        }
+        set {
+            self.confettiOnSessionLimitResetsEnabled = newValue == .session || newValue == .both
+            self.confettiOnWeeklyLimitResetsEnabled = newValue == .weekly || newValue == .both
+        }
+    }
+
+    var costSummaryOption: CostSummaryOption {
+        get {
+            guard self.costUsageEnabled else { return .off }
+            return CostSummaryOption(rawValue: self.costSummaryDisplayStyle.rawValue) ?? .both
+        }
+        set {
+            if let style = CostSummaryDisplayStyle(rawValue: newValue.rawValue) {
+                self.costSummaryDisplayStyle = style
+            }
+            self.costUsageEnabled = newValue != .off
+        }
+    }
+
+    func menuBarMetricPreference(for provider: UsageProvider) -> MenuBarMetricPreference {
+        let raw = self.menuBarMetricPreferencesRaw[provider.rawValue] ?? ""
+        let preference = MenuBarMetricPreference(rawValue: raw) ?? .automatic
+        return self.menuBarMetricSupports(preference, for: provider) ? preference : .automatic
+    }
+
+    func setMenuBarMetricPreference(_ preference: MenuBarMetricPreference, for provider: UsageProvider) {
+        let resolved = self.menuBarMetricSupports(preference, for: provider) ? preference : .automatic
+        self.menuBarMetricPreferencesRaw[provider.rawValue] = resolved.rawValue
+    }
+
+    func menuBarMetricSupportsAverage(for provider: UsageProvider) -> Bool {
+        self.menuBarMetricCapabilities(for: provider).supports(.average)
+    }
+
+    func menuBarMetricSupportsTertiary(for provider: UsageProvider, snapshot: UsageSnapshot?) -> Bool {
+        let capabilities = self.menuBarMetricCapabilities(for: provider)
+        guard capabilities.supports(.tertiary) else { return false }
+        return !capabilities.tertiaryRequiresWindow || snapshot?.tertiary != nil
+    }
+
+    func menuBarMetricSupportsExtraUsage(for provider: UsageProvider, snapshot: UsageSnapshot?) -> Bool {
+        guard self.menuBarMetricCapabilities(for: provider).supports(.extraUsage),
+              let cost = snapshot?.providerCost else { return false }
+        return cost.limit > 0
+    }
+
+    func menuBarMetricPreference(for provider: UsageProvider, snapshot: UsageSnapshot?) -> MenuBarMetricPreference {
+        let preference = self.menuBarMetricPreference(for: provider)
+        if preference == .tertiary,
+           !self.menuBarMetricSupportsTertiary(for: provider, snapshot: snapshot)
+        {
+            return .automatic
+        }
+        if preference == .extraUsage,
+           !self.menuBarMetricSupportsExtraUsage(for: provider, snapshot: snapshot)
+        {
+            return .automatic
+        }
+        return preference
+    }
+
+    func isCostUsageEffectivelyEnabled(for provider: UsageProvider) -> Bool {
+        let isEnabled = self.costUsageEnabled ||
+            (provider == .codex && self.codexLocalSessionCostLedgerEnabled)
+        return isEnabled && ProviderDescriptorRegistry.descriptor(for: provider).tokenCost.supportsTokenCost
+    }
+
+    var resetTimeDisplayStyle: ResetTimeDisplayStyle {
+        self.resetTimesShowAbsolute ? .absolute : .countdown
+    }
+
+    private func menuBarMetricCapabilities(for provider: UsageProvider) -> ProviderMenuBarMetricCapabilities {
+        ProviderDescriptorRegistry.descriptor(for: provider).menuBarMetrics
+    }
+
+    private func menuBarMetricSupports(_ preference: MenuBarMetricPreference, for provider: UsageProvider) -> Bool {
+        self.menuBarMetricCapabilities(for: provider).supports(preference.providerMetric)
+    }
+}
+
+extension MenuBarMetricPreference {
+    var providerMetric: ProviderMenuBarMetric {
+        switch self {
+        case .automatic: .automatic
+        case .primary: .primary
+        case .secondary: .secondary
+        case .primaryAndSecondary: .primaryAndSecondary
+        case .tertiary: .tertiary
+        case .extraUsage: .extraUsage
+        case .average: .average
+        case .monthlyPlan: .monthlyPlan
+        }
+    }
+}

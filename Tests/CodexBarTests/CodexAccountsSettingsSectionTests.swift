@@ -7,6 +7,81 @@ import Testing
 @Suite(CodexCredentialFixtures())
 struct CodexAccountsSettingsSectionTests {
     @Test
+    func `renaming persists presentation without changing auth or exposing names in private mode`() throws {
+        let settings = Self.makeSettingsStore(suite: "CodexAccountsSettingsSectionTests-rename")
+        settings._test_liveSystemCodexAccount = ObservedSystemCodexAccount(
+            email: "user@example.com",
+            workspaceAccountID: "team-a",
+            codexHomePath: "/Users/test/.codex",
+            observedAt: Date(),
+            identity: .providerAccount(id: "team-a"))
+        let account = try #require(settings.codexVisibleAccounts.first)
+        let store = Self.makeUsageStore(settings: settings)
+        let tokenAccount = ProviderTokenAccount(
+            id: UUID(), label: "Synthetic", token: "fixture-token", addedAt: 0, lastUsed: nil)
+        let initialCacheKey = store.tokenAccountSnapshotCacheKey(provider: .codex, account: tokenAccount)
+        let source = settings.codexActiveSource
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let initialIdentity = try encoder.encode(
+            (settings.providerConfig(for: .codex) ?? ProviderConfig(id: .codex)).fetchIdentityConfig)
+        let initialRevision = settings.providerConfigRevision(for: .codex)
+        settings.renameCodexAccount(account, to: " School ")
+        let renamed = try #require(settings.codexVisibleAccounts.first)
+        #expect(renamed.displayName == "School")
+        #expect(try encoder.encode(
+            (settings.providerConfig(for: .codex) ?? ProviderConfig(id: .codex)).fetchIdentityConfig) ==
+            initialIdentity)
+        #expect(settings.providerConfigRevision(for: .codex) == initialRevision)
+        #expect(settings.codexActiveSource == source)
+        #expect(store.tokenAccountSnapshotCacheKey(provider: .codex, account: tokenAccount) == initialCacheKey)
+        #expect(renamed.selectionSource == account.selectionSource)
+        #expect(renamed.authFingerprint == account.authFingerprint)
+        #expect(settings.codexVisibleAccountProjectionForMenuDisplay?.visibleAccounts.first?.customName == "School")
+        #expect(CodexAccountSwitcherLabeling.label(for: renamed, ordinal: 1, hidePersonalInfo: true)
+            .contains("School") == false)
+        #expect(store.codexAccountMenuCardModel(for: renamed, accountSnapshot: nil)?.providerName == "School")
+        store.lastSourceLabels[.codex] = "pat"
+        #expect(store.menuCardModel(for: .codex).providerName == "Codex")
+        store.lastSourceLabels[.codex] = "oauth"
+        #expect(store.menuCardModel(for: .codex).providerName == "School")
+        settings.codexUsageDataSource = .pat
+        #expect(store.menuCardModel(for: .codex).providerName == "Codex")
+        settings.codexUsageDataSource = .auto
+        settings.hidePersonalInfo = true
+        let pane = ProvidersPane(settings: settings, store: store)
+        let privateState = try #require(pane.codexAccountsSectionState(for: .codex))
+        #expect(!privateState.systemDisplayName.contains("School"))
+        #expect(store.codexAccountMenuCardModel(for: renamed, accountSnapshot: nil)?.providerName == "Codex")
+        settings.renameCodexAccount(renamed, to: " ")
+        #expect(settings.codexAccountNames.isEmpty)
+        #expect(settings.codexVisibleAccounts.first?.displayName == account.displayName)
+    }
+
+    @Test
+    func `clearing a recovered name removes its unresolved account preference`() {
+        let settings = Self.makeSettingsStore(suite: "CodexAccountsSettingsSectionTests-recovered-name")
+        let savedID = UUID()
+        func account(workspace: String?) -> CodexVisibleAccount {
+            CodexVisibleAccount(
+                id: "user@example.com",
+                email: "user@example.com",
+                workspaceAccountID: workspace,
+                storedAccountID: savedID,
+                selectionSource: .managedAccount(id: savedID),
+                isActive: false,
+                isLive: false,
+                canReauthenticate: true,
+                canRemove: true)
+        }
+        let unresolved = account(workspace: nil)
+        settings.renameCodexAccount(unresolved, to: "School")
+        #expect(settings.codexAccountNames[unresolved.customNameRecoveryKey] == "School")
+        settings.renameCodexAccount(account(workspace: "team-a"), to: "")
+        #expect(settings.codexAccountNames.isEmpty)
+    }
+
+    @Test
     func `codex accounts section shows live badge only for live only multi account row`() throws {
         let settings = Self.makeSettingsStore(suite: "CodexAccountsSettingsSectionTests-live-badge")
         let store = Self.makeUsageStore(settings: settings)
@@ -32,7 +107,7 @@ struct CodexAccountsSettingsSectionTests {
             observedAt: Date())
 
         let pane = ProvidersPane(settings: settings, store: store)
-        let state = try #require(pane._test_codexAccountsSectionState())
+        let state = try #require(pane.codexAccountsSectionState(for: .codex))
         let liveAccount = try #require(state.visibleAccounts.first { $0.email == "live@example.com" })
         let managedVisibleAccount = try #require(state.visibleAccounts.first { $0.email == "managed@example.com" })
 
@@ -50,7 +125,7 @@ struct CodexAccountsSettingsSectionTests {
             observedAt: Date())
 
         let pane = ProvidersPane(settings: settings, store: store)
-        let state = try #require(pane._test_codexAccountsSectionState())
+        let state = try #require(pane.codexAccountsSectionState(for: .codex))
 
         #expect(state.visibleAccounts.count == 1)
         #expect(state.showsActivePicker == false)
@@ -70,7 +145,7 @@ struct CodexAccountsSettingsSectionTests {
             identity: .providerAccount(id: "account-live"))
 
         let pane = ProvidersPane(settings: settings, store: store)
-        let state = try #require(pane._test_codexAccountsSectionState())
+        let state = try #require(pane.codexAccountsSectionState(for: .codex))
 
         #expect(state.singleVisibleAccount?.displayName == "solo@example.com — Team Alpha")
     }
@@ -87,7 +162,7 @@ struct CodexAccountsSettingsSectionTests {
         defer { settings._test_unreadableManagedCodexAccountStore = false }
 
         let pane = ProvidersPane(settings: settings, store: store)
-        let state = try #require(pane._test_codexAccountsSectionState())
+        let state = try #require(pane.codexAccountsSectionState(for: .codex))
         let liveAccount = try #require(state.visibleAccounts.first)
 
         #expect(state.hasUnreadableManagedAccountStore)
@@ -123,10 +198,10 @@ struct CodexAccountsSettingsSectionTests {
         settings.codexActiveSource = .managedAccount(id: managedAccount.id)
 
         let pane = ProvidersPane(settings: settings, store: store)
-        await pane._test_selectCodexVisibleAccount(id: "same@example.com")
+        await pane.selectCodexVisibleAccount(id: "same@example.com")
 
         #expect(settings.codexActiveSource == .liveSystem)
-        let state = try #require(pane._test_codexAccountsSectionState())
+        let state = try #require(pane.codexAccountsSectionState(for: .codex))
         #expect(state.activeVisibleAccountID == "same@example.com")
     }
 
@@ -171,14 +246,14 @@ struct CodexAccountsSettingsSectionTests {
         settings.codexActiveSource = .liveSystem
 
         let pane = ProvidersPane(settings: settings, store: store)
-        let initialState = try #require(pane._test_codexAccountsSectionState())
+        let initialState = try #require(pane.codexAccountsSectionState(for: .codex))
         let managedVisibleAccount = try #require(initialState.visibleAccounts
             .first { $0.storedAccountID == managedAccount.id })
 
-        await pane._test_selectCodexVisibleAccount(id: managedVisibleAccount.id)
+        await pane.selectCodexVisibleAccount(id: managedVisibleAccount.id)
 
         #expect(settings.codexActiveSource == .managedAccount(id: managedAccount.id))
-        let updatedState = try #require(pane._test_codexAccountsSectionState())
+        let updatedState = try #require(pane.codexAccountsSectionState(for: .codex))
         #expect(updatedState.activeVisibleAccountID == managedVisibleAccount.id)
     }
 
@@ -186,14 +261,14 @@ struct CodexAccountsSettingsSectionTests {
     func `codex accounts section disables add and reauth while managed authentication is in flight`() async throws {
         let settings = Self.makeSettingsStore(suite: "CodexAccountsSettingsSectionTests-in-flight")
         let store = Self.makeUsageStore(settings: settings)
-        let managedStoreURL = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: managedStoreURL) }
+        let root = CodexCredentialFixtures.root
+        let managedStoreURL = root.appendingPathComponent("managed.json")
 
         let managedAccountID = try #require(UUID(uuidString: "AAAAAAAA-BBBB-CCCC-DDDD-111111111111"))
         let managedAccount = ManagedCodexAccount(
             id: managedAccountID,
             email: "managed@example.com",
-            managedHomePath: "/tmp/managed",
+            managedHomePath: root.appendingPathComponent("legacy", isDirectory: true).path,
             createdAt: 1,
             updatedAt: 2,
             lastAuthenticatedAt: 2)
@@ -203,8 +278,6 @@ struct CodexAccountsSettingsSectionTests {
             accounts: [managedAccount]))
         settings._test_managedCodexAccountStoreURL = managedStoreURL
 
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
-        defer { try? FileManager.default.removeItem(at: root) }
         let runner = BlockingManagedCodexLoginRunnerForSettingsSectionTests()
         let service = ManagedCodexAccountService(
             store: managedStore,
@@ -219,7 +292,7 @@ struct CodexAccountsSettingsSectionTests {
             settings: settings,
             store: store,
             managedCodexAccountCoordinator: coordinator)
-        let state = try #require(pane._test_codexAccountsSectionState())
+        let state = try #require(pane.codexAccountsSectionState(for: .codex))
         let visibleAccount = try #require(state.visibleAccounts.first { $0.email == "managed@example.com" })
 
         #expect(state.canAddAccount == false)
@@ -245,10 +318,10 @@ struct CodexAccountsSettingsSectionTests {
             store: store,
             managedCodexAccountCoordinator: coordinator)
 
-        await pane._test_addManagedCodexAccount()
+        await pane.addManagedCodexAccount()
 
         #expect(settings.codexActiveSource == .liveSystem)
-        let state = try #require(pane._test_codexAccountsSectionState())
+        let state = try #require(pane.codexAccountsSectionState(for: .codex))
         #expect(state.activeVisibleAccountID == "same@example.com")
     }
 
@@ -267,13 +340,13 @@ struct CodexAccountsSettingsSectionTests {
             store: store,
             managedCodexAccountCoordinator: coordinator)
 
-        await pane._test_addManagedCodexAccount()
+        await pane.addManagedCodexAccount()
 
         guard case .managedAccount = settings.codexActiveSource else {
             Issue.record("Expected the new managed account to become active")
             return
         }
-        let state = try #require(pane._test_codexAccountsSectionState())
+        let state = try #require(pane.codexAccountsSectionState(for: .codex))
         #expect(state.activeVisibleAccountID == "managed@example.com")
     }
 
@@ -306,8 +379,7 @@ struct CodexAccountsSettingsSectionTests {
     }
 
     private static func makeSettingsStore(suite: String) -> SettingsStore {
-        let defaults = UserDefaults(suiteName: suite)!
-        defaults.removePersistentDomain(forName: suite)
+        let defaults = InMemoryUserDefaults()
         let configStore = testConfigStore(suiteName: suite)
 
         return SettingsStore(

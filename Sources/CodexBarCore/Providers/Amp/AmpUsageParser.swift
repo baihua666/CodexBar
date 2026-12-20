@@ -2,19 +2,21 @@ import Foundation
 
 enum AmpUsageParser {
     static func parse(html: String, now: Date = Date()) throws -> AmpUsageSnapshot {
-        guard let usage = self.parseFreeTierUsage(html) else {
-            if self.looksSignedOut(html) {
-                throw AmpUsageError.notLoggedIn
-            }
-            throw AmpUsageError.parseFailed("Missing Amp Free usage data.")
+        for key in ["freeTierUsage", "getFreeTierUsage"] {
+            guard let object = self.extractObject(named: key, in: html),
+                  let quota = self.number(for: "quota", in: object),
+                  let used = self.number(for: "used", in: object),
+                  let hourly = self.number(for: "hourlyReplenishment", in: object)
+            else { continue }
+            return AmpUsageSnapshot(
+                freeQuota: quota,
+                freeUsed: used,
+                hourlyReplenishment: hourly,
+                windowHours: self.number(for: "windowHours", in: object),
+                updatedAt: now)
         }
-
-        return AmpUsageSnapshot(
-            freeQuota: usage.quota,
-            freeUsed: usage.used,
-            hourlyReplenishment: usage.hourlyReplenishment,
-            windowHours: usage.windowHours,
-            updatedAt: now)
+        if self.looksSignedOut(html) { throw AmpUsageError.notLoggedIn }
+        throw AmpUsageError.parseFailed("Missing Amp Free usage data.")
     }
 
     static func parse(displayText: String, now: Date = Date()) throws -> AmpUsageSnapshot {
@@ -49,50 +51,56 @@ enum AmpUsageParser {
         let workspaceBalances: [AmpWorkspaceBalance] = self.allCaptures(
             in: text,
             pattern: workspacePattern).compactMap { captures -> AmpWorkspaceBalance? in
-            guard captures.count == 2,
-                  let name = self.nonEmpty(captures[0]),
+            guard let name = self.nonEmpty(captures[0]),
                   let remaining = self.number(from: captures[1])
             else { return nil }
             return AmpWorkspaceBalance(name: name, remaining: remaining)
         }
-        let freeUsage: FreeTierUsage? = {
-            guard let free = self.captures(in: text, pattern: freePattern),
-                  let remaining = self.number(from: free[0]),
-                  let quota = self.number(from: free[1])
-            else { return nil }
+        // Enterprise workspaces report who pays instead of a balance; there is no dollar amount to meter.
+        let enterprisePattern = #"(?im)^\s*Workspace\s+(.+?):\s*usage\s+paid\s+by\s+your\s+enterprise\b"#
+        let enterpriseWorkspaces = self.allCaptures(in: text, pattern: enterprisePattern)
+            .compactMap { self.nonEmpty($0.first) }
+        let freeUsage: FreeTierUsage?
+        if let free = self.captures(in: text, pattern: freePattern),
+           let remaining = self.number(from: free[0]),
+           let quota = self.number(from: free[1])
+        {
             let hourlyReplenishment = self.number(from: free[2]) ?? 0
             let windowHours = hourlyReplenishment > 0
                 ? max(1, (quota / hourlyReplenishment).rounded())
                 : nil
-            return FreeTierUsage(
+            freeUsage = FreeTierUsage(
                 quota: quota,
                 used: max(0, quota - remaining),
                 hourlyReplenishment: hourlyReplenishment,
                 windowHours: windowHours,
                 resetDescription: nil)
-        }()
-        let freePercentUsage: FreeTierUsage? = {
-            guard let free = self.captures(in: text, pattern: freePercentPattern),
+        } else if let free = self.captures(in: text, pattern: freePercentPattern),
                   let remaining = self.number(from: free[0])
-            else { return nil }
+        {
             let clampedRemaining = min(100, max(0, remaining))
-            return FreeTierUsage(
+            freeUsage = FreeTierUsage(
                 quota: 100,
                 used: 100 - clampedRemaining,
                 hourlyReplenishment: 0,
                 windowHours: 24,
                 resetDescription: self.nonEmpty(free[1]).map { _ in "resets daily" })
-        }()
-        let resolvedFreeUsage = freeUsage ?? freePercentUsage
+        } else {
+            freeUsage = nil
+        }
         let subscriptionUsage: AmpSubscriptionUsage? = {
             // Agent dollars are authoritative; the displayed percentage is rounded. Orb text is independent.
             if let tier = self.captures(in: text, pattern: tierPattern),
                let remaining = self.number(from: tier[1]),
-               let limit = self.number(from: tier[2]), limit > 0,
-               let renewalValue = Int(tier[4].replacingOccurrences(of: ",", with: "")),
-               let resetsAt = self.subscriptionResetDate(value: renewalValue, unit: tier[5], now: now)
+               let limit = self.number(from: tier[2]), limit > 0
             {
                 let period = self.tierPeriod(in: tier[3])
+                let renewalText = tier[4].replacingOccurrences(of: ",", with: "")
+                let renewalValue = Int(renewalText)
+                guard let resetsAt = period?.end
+                    ?? renewalValue.flatMap({ self.subscriptionResetDate(value: $0, unit: tier[5], now: now) })
+                else { return nil }
+                let displayedRenewal = renewalValue.map(String.init) ?? renewalText
                 let orbPattern = #"(?i)\borb\s+usage\s+"# +
                     amountPattern + #"h\s+of\s+"# + amountPattern + #"h\s+a1\.small\s+orb\s+hours\s+remaining\b"#
                 let orb = self.captures(in: tier[3], pattern: orbPattern)
@@ -107,8 +115,8 @@ enum AmpUsageParser {
                     plan: tier[0],
                     otherUsedPercent: min(100, max(0, (limit - remaining) / limit * 100)),
                     orbUsedPercent: orbUsedPercent,
-                    resetsAt: period?.end ?? resetsAt,
-                    resetDescription: "renews in \(renewalValue) \(tier[5].lowercased())",
+                    resetsAt: resetsAt,
+                    resetDescription: "renews in \(displayedRenewal) \(tier[5].lowercased())",
                     agentRemaining: remaining,
                     agentLimit: limit,
                     periodStart: period?.start,
@@ -118,7 +126,6 @@ enum AmpUsageParser {
             guard let subscription = subscriptionPatterns.lazy.compactMap({ pattern in
                 self.captures(in: text, pattern: pattern)
             }).first,
-                subscription.count == 5,
                 let plan = self.nonEmpty(subscription[0]),
                 let otherRemaining = self.number(from: subscription[1]),
                 let orbRemaining = self.number(from: subscription[2]),
@@ -138,24 +145,25 @@ enum AmpUsageParser {
                 resetsAt: resetsAt,
                 resetDescription: resetDescription)
         }()
-        guard resolvedFreeUsage != nil || subscriptionUsage != nil || individualCredits != nil ||
-            !workspaceBalances.isEmpty
+        guard freeUsage != nil || subscriptionUsage != nil || individualCredits != nil ||
+            !workspaceBalances.isEmpty || !enterpriseWorkspaces.isEmpty
         else {
             throw AmpUsageError.parseFailed("Missing Amp usage data.")
         }
 
         return AmpUsageSnapshot(
-            freeQuota: resolvedFreeUsage?.quota,
-            freeUsed: resolvedFreeUsage?.used,
-            hourlyReplenishment: resolvedFreeUsage?.hourlyReplenishment,
-            windowHours: resolvedFreeUsage?.windowHours,
+            freeQuota: freeUsage?.quota,
+            freeUsed: freeUsage?.used,
+            hourlyReplenishment: freeUsage?.hourlyReplenishment,
+            windowHours: freeUsage?.windowHours,
             individualCredits: individualCredits,
             workspaceBalances: workspaceBalances,
             accountEmail: self.nonEmpty(identity?[0]),
             accountOrganization: self.nonEmpty(identity?[1]),
             updatedAt: now,
-            freeResetDescription: resolvedFreeUsage?.resetDescription,
-            subscription: subscriptionUsage)
+            freeResetDescription: freeUsage?.resetDescription,
+            subscription: subscriptionUsage,
+            enterpriseWorkspaces: enterpriseWorkspaces)
     }
 
     private static func tierPeriod(in text: String) -> (start: Date, end: Date)? {
@@ -176,7 +184,10 @@ enum AmpUsageParser {
     }
 
     private static func subscriptionResetDate(value: Int, unit: String, now: Date) -> Date? {
-        if unit.lowercased().hasPrefix("month") {
+        let isMonth = unit.lowercased().hasPrefix("month")
+        let secondsPerUnit = (isMonth ? 31 : 1) * 24 * 60 * 60
+        guard value <= Int.max / secondsPerUnit else { return nil }
+        if isMonth {
             return Calendar(identifier: .gregorian).date(byAdding: .month, value: value, to: now)
         }
         return now.addingTimeInterval(TimeInterval(value) * 24 * 60 * 60)
@@ -190,36 +201,9 @@ enum AmpUsageParser {
         let resetDescription: String?
     }
 
-    private static func parseFreeTierUsage(_ html: String) -> FreeTierUsage? {
-        let tokens = ["freeTierUsage", "getFreeTierUsage"]
-        for token in tokens {
-            if let object = self.extractObject(named: token, in: html),
-               let usage = self.parseFreeTierUsageObject(object)
-            {
-                return usage
-            }
-        }
-        return nil
-    }
-
-    private static func parseFreeTierUsageObject(_ object: String) -> FreeTierUsage? {
-        guard let quota = self.number(for: "quota", in: object),
-              let used = self.number(for: "used", in: object),
-              let hourly = self.number(for: "hourlyReplenishment", in: object)
-        else { return nil }
-
-        let windowHours = self.number(for: "windowHours", in: object)
-        return FreeTierUsage(
-            quota: quota,
-            used: used,
-            hourlyReplenishment: hourly,
-            windowHours: windowHours,
-            resetDescription: nil)
-    }
-
     private static func extractObject(named token: String, in text: String) -> String? {
-        guard let tokenRange = text.range(of: token) else { return nil }
-        guard let braceIndex = text[tokenRange.upperBound...].firstIndex(of: "{") else { return nil }
+        guard let tokenRange = text.range(of: token),
+              let braceIndex = text[tokenRange.upperBound...].firstIndex(of: "{") else { return nil }
 
         var depth = 0
         var inString = false
@@ -236,16 +220,14 @@ enum AmpUsageParser {
                 } else if char == "\"" {
                     inString = false
                 }
-            } else {
-                if char == "\"" {
-                    inString = true
-                } else if char == "{" {
-                    depth += 1
-                } else if char == "}" {
-                    depth -= 1
-                    if depth == 0 {
-                        return String(text[braceIndex...index])
-                    }
+            } else if char == "\"" {
+                inString = true
+            } else if char == "{" {
+                depth += 1
+            } else if char == "}" {
+                depth -= 1
+                if depth == 0 {
+                    return String(text[braceIndex...index])
                 }
             }
             index = text.index(after: index)
@@ -256,13 +238,7 @@ enum AmpUsageParser {
 
     private static func number(for key: String, in text: String) -> Double? {
         let pattern = "\\b\(NSRegularExpression.escapedPattern(for: key))\\b\\s*:\\s*([0-9]+(?:\\.[0-9]+)?)"
-        guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
-        let range = NSRange(text.startIndex..<text.endIndex, in: text)
-        guard let match = regex.firstMatch(in: text, options: [], range: range),
-              match.numberOfRanges > 1,
-              let valueRange = Range(match.range(at: 1), in: text)
-        else { return nil }
-        return Double(text[valueRange])
+        return TextParsing.firstCapture(pattern: pattern, text: text).flatMap(Double.init)
     }
 
     private static func captures(in text: String, pattern: String) -> [String]? {
@@ -302,12 +278,6 @@ enum AmpUsageParser {
 
     private static func looksSignedOut(_ html: String) -> Bool {
         let lower = html.lowercased()
-        if lower.contains("sign in") || lower.contains("log in") || lower.contains("login") {
-            return true
-        }
-        if lower.contains("/login") || lower.contains("ampcode.com/login") {
-            return true
-        }
-        return false
+        return lower.contains("sign in") || lower.contains("log in") || lower.contains("login")
     }
 }

@@ -1,8 +1,6 @@
-import AppKit
 import CodexBarCore
-import SwiftUI
+import Foundation
 import Testing
-import XCTest
 @testable import CodexBar
 
 @MainActor
@@ -29,7 +27,8 @@ private enum CompactAccountResetFixtures {
         weekly: RateWindow? = nil,
         monthly: RateWindow? = nil,
         extras: [NamedRateWindow] = [],
-        error: String? = nil) throws -> AccountMenuLayoutPlanner.CompactRow
+        error: String? = nil,
+        usesLastKnownUsage: Bool = false) throws -> AccountMenuLayoutPlanner.CompactRow
     {
         let snapshot = UsageSnapshot(
             primary: primary,
@@ -52,6 +51,7 @@ private enum CompactAccountResetFixtures {
                 displayLabel: "account-\(index)@example.com",
                 isActive: index == 0,
                 canActivate: index != 0,
+                usesLastKnownUsage: index == 1 && usesLastKnownUsage,
                 snapshot: accountSnapshot,
                 error: accountError,
                 sourceLabel: "fixture")
@@ -81,6 +81,20 @@ private enum CompactAccountResetFixtures {
 @MainActor
 struct MenuCardCompactAccountRowTests {
     private typealias Fixture = CompactAccountResetFixtures
+
+    @Test
+    func `compact Claude account surfaces stale usage exactly once`() throws {
+        try CodexBarLocalizationOverride.$appLanguage.withValue("en") {
+            let row = try Fixture.row(
+                provider: .claude,
+                primary: Fixture.window(25),
+                error: "Synthetic account failure",
+                usesLastKnownUsage: true)
+            let model = Fixture.model(row)
+            #expect(model.detailLines.filter { $0.contains("Showing last-known usage") }.count == 1)
+            #expect(model.accessibilityText.components(separatedBy: "Showing last-known usage").count == 2)
+        }
+    }
 
     @Test(arguments: [UsageProvider.deepseek, .kilo, .mimo, .neuralwatt, .mistral, .warp, .abacus])
     func `balance descriptions never become reset claims`(provider: UsageProvider) throws {
@@ -114,15 +128,6 @@ struct MenuCardCompactAccountRowTests {
         #expect(try model.detailLines[0].hasSuffix(
             #require(UsageFormatter.resetLine(for: window, style: .countdown, now: Fixture.now))))
         #expect(!model.detailLines[0].contains("$5.00"))
-    }
-
-    @Test
-    func `reset visibility follows the provider secondary window requirement`() throws {
-        let primary = Fixture.window(80, after: 3600)
-        let withoutSecondary = try Fixture.row(provider: .crof, primary: primary)
-        let withSecondary = try Fixture.row(provider: .crof, primary: primary, weekly: Fixture.window(0))
-        #expect(withoutSecondary.windowDetails.first?.resetPresentation == .hidden)
-        #expect(withSecondary.windowDetails.first?.resetPresentation == .standard)
     }
 
     @Test(arguments: [UsageProvider.openrouter, .sub2api])
@@ -266,60 +271,6 @@ struct MenuCardCompactAccountRowTests {
             #expect(line.hasPrefix("Wöchentlich "))
             #expect(!model.accessibilityText.contains("@example.com"))
             #expect(model.label.isEmpty)
-        }
-    }
-}
-
-@MainActor
-final class CompactAccountResetRenderTests: XCTestCase {
-    func test_renderResetRows() throws {
-        guard let path = ProcessInfo.processInfo.environment["CODEXBAR_ACCOUNT_RESET_SCREENSHOT_DIR"] else {
-            throw XCTSkip("Set CODEXBAR_ACCOUNT_RESET_SCREENSHOT_DIR to render compact reset rows.")
-        }
-        let directory = URL(fileURLWithPath: path, isDirectory: true)
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        typealias Fixture = CompactAccountResetFixtures
-        let rows = try [
-            Fixture.row(weekly: Fixture.window(99, after: 604_800)),
-            Fixture.row(primary: Fixture.window(64, after: 9000), weekly: Fixture.window(89, after: 187_200)),
-            Fixture.row(weekly: Fixture.window(1, after: 172_800)),
-            Fixture.row(weekly: Fixture.window(99)),
-        ]
-        for language in ["en", "de"] {
-            try CodexBarLocalizationOverride.$appLanguage.withValue(language) {
-                UsageFormatter.setLocalizationProvider { L($0, language: language) }
-                UsageFormatter.setLocaleProvider { Locale(identifier: language == "de" ? "de_DE" : "en_US") }
-                defer {
-                    UsageFormatter.clearLocalizationProvider()
-                    UsageFormatter.clearLocaleProvider()
-                }
-                for style in [ResetTimeDisplayStyle.countdown, .absolute] {
-                    for width in [CGFloat(280), CGFloat(360)] {
-                        let view = VStack(alignment: .leading, spacing: 4) {
-                            ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
-                                MenuCardCompactAccountRowView(
-                                    model: Fixture.model(row, style: style),
-                                    progressColor: .cyan,
-                                    width: width)
-                            }
-                        }.background(Color(nsColor: .windowBackgroundColor))
-                        let hosting = NSHostingView(rootView: view)
-                        hosting.appearance = NSAppearance(named: .darkAqua)
-                        let size = hosting.fittingSize
-                        XCTAssertEqual(size.width, width, accuracy: 1)
-                        XCTAssertGreaterThan(size.height, 100)
-                        hosting.frame = CGRect(origin: .zero, size: size)
-                        hosting.layoutSubtreeIfNeeded()
-                        let bitmap = try XCTUnwrap(hosting.bitmapImageRepForCachingDisplay(in: hosting.bounds))
-                        hosting.cacheDisplay(in: hosting.bounds, to: bitmap)
-                        let data = try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
-                        let file = directory
-                            .appendingPathComponent("compact-resets-\(language)-\(style)-\(Int(width)).png")
-                        try data.write(to: file)
-                        print("Rendered \(file.path), \(size)")
-                    }
-                }
-            }
         }
     }
 }

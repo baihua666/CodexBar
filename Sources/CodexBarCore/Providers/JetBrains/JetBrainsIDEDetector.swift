@@ -40,13 +40,12 @@ public enum JetBrainsIDEDetector {
     private static let quotaFileName = "AIAssistantQuotaManager2.xml"
 
     public static func detectInstalledIDEs(includeMissingQuota: Bool = false) -> [JetBrainsIDEInfo] {
-        let basePaths = self.jetBrainsConfigBasePaths()
         var detectedIDEs: [JetBrainsIDEInfo] = []
 
         let fileManager = FileManager.default
-        for basePath in basePaths {
-            guard fileManager.fileExists(atPath: basePath) else { continue }
-            guard let contents = try? fileManager.contentsOfDirectory(atPath: basePath) else { continue }
+        for basePath in self.jetBrainsConfigBasePaths() {
+            guard fileManager.fileExists(atPath: basePath),
+                  let contents = try? fileManager.contentsOfDirectory(atPath: basePath) else { continue }
 
             for dirname in contents {
                 guard let ideInfo = parseIDEDirectory(dirname: dirname, basePath: basePath) else { continue }
@@ -65,25 +64,16 @@ public enum JetBrainsIDEDetector {
     }
 
     public static func detectLatestIDE() -> JetBrainsIDEInfo? {
-        let ides = self.detectInstalledIDEs()
-        guard !ides.isEmpty else { return nil }
+        self.latestIDE(in: self.detectInstalledIDEs())
+    }
 
-        let fileManager = FileManager.default
-        var latestIDE: JetBrainsIDEInfo?
-        var latestModificationDate: Date?
+    static func latestIDE(in ides: [JetBrainsIDEInfo]) -> JetBrainsIDEInfo? {
+        ides.compactMap { ide in self.quotaModificationDate(at: ide.quotaFilePath).map { (ide: ide, date: $0) } }
+            .max { $0.date < $1.date }?.ide ?? ides.first
+    }
 
-        for ide in ides {
-            guard let attrs = try? fileManager.attributesOfItem(atPath: ide.quotaFilePath),
-                  let modDate = attrs[.modificationDate] as? Date
-            else { continue }
-
-            if latestModificationDate == nil || modDate > latestModificationDate! {
-                latestModificationDate = modDate
-                latestIDE = ide
-            }
-        }
-
-        return latestIDE ?? ides.first
+    static func quotaModificationDate(at path: String) -> Date? {
+        (try? FileManager.default.attributesOfItem(atPath: path))?[.modificationDate] as? Date
     }
 
     private static func jetBrainsConfigBasePaths() -> [String] {
@@ -102,32 +92,19 @@ public enum JetBrainsIDEDetector {
         #endif
     }
 
-    private static func parseIDEDirectory(dirname: String, basePath: String) -> JetBrainsIDEInfo? {
+    static func parseIDEDirectory(dirname: String, basePath: String) -> JetBrainsIDEInfo? {
         let dirnameLower = dirname.lowercased()
-        for (prefix, displayName) in self.idePatterns {
-            let prefixLower = prefix.lowercased()
-            guard dirnameLower.hasPrefix(prefixLower) else { continue }
-            let versionPart = String(dirname.dropFirst(prefix.count))
-            let version = versionPart.isEmpty ? "Unknown" : versionPart
-            let idePath = "\(basePath)/\(dirname)"
-            let quotaFilePath = quotaFilePath(for: idePath)
-            return JetBrainsIDEInfo(
-                name: displayName,
-                version: version,
-                basePath: idePath,
-                quotaFilePath: quotaFilePath)
+        guard let match = self.idePatterns.first(where: { dirnameLower.hasPrefix($0.prefix.lowercased()) }) else {
+            return nil
         }
-        return nil
+        let version = String(dirname.dropFirst(match.prefix.count))
+        let idePath = "\(basePath)/\(dirname)"
+        return JetBrainsIDEInfo(
+            name: match.displayName,
+            version: version.isEmpty ? "Unknown" : version,
+            basePath: idePath,
+            quotaFilePath: self.quotaFilePath(for: idePath))
     }
-
-    #if DEBUG
-
-    // MARK: - Test hooks (DEBUG-only)
-
-    public static func _parseIDEDirectoryForTesting(dirname: String, basePath: String) -> JetBrainsIDEInfo? {
-        self.parseIDEDirectory(dirname: dirname, basePath: basePath)
-    }
-    #endif
 
     public static func quotaFilePath(for ideBasePath: String) -> String {
         "\(ideBasePath)/options/\(self.quotaFileName)"

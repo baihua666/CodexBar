@@ -73,8 +73,11 @@ envelope. CodexBar does not need
 - Execute exactly the argument array `cswap --list --json`. Never invoke a shell or accept config-defined passthrough
   arguments.
 - Require `schemaVersion == 1`; reject unknown versions and partial top-level shapes.
+- The optional top-level `supportsAccountSwitching` boolean defaults to `true` for schema-v1 compatibility.
+  With `false`, account cards and chips remain inspectable but never offer switching or re-authentication actions.
+  A present non-boolean value (including `null` or a number) is rejected as a malformed capability.
 - Bound runtime and stdout, terminate on timeout, and retain the last successful snapshot with a stale marker.
-- Parse only slot number, active state, usage status, 5-hour/7-day percentages, optional `usage.scoped` display names
+- Parse only slot number, email, `organizationUuid`, active state, usage status, 5-hour/7-day percentages, optional `usage.scoped` display names
   and percentages, reset timestamps, display-only `organizationName` (always present, may be empty), and optional
   display-only `alias` when non-empty. Ignore malformed or unknown scoped rows without discarding valid account-wide
   windows. Unknown extra JSON fields remain ignored. Empty `organizationName` is not an error; `alias` is not required.
@@ -88,13 +91,17 @@ envelope. CodexBar does not need
   windows only when the source supplies no explicit last-good measurement; preserve their freshness provenance.
 - Disabled slots are excluded only from source-owned automatic rotation. They remain explicit switch targets;
   `foreign_credential` is also recoverable through the existing explicit slot activation contract.
-- Treat email, organization name, and alias as display-only. Never log or persist them. Respect Hide Personal Info.
+- Never log or persist raw email, organization UUID, organization name, or alias. Respect Hide Personal Info.
+  Forecast history hashes the normalized email and organization UUID as a pair, independently of the activation slot.
+  Personal accounts may have an empty organization UUID; email changes start a new history.
   When two or more slots share an email, disambiguate with `email · organizationName` or `email · Account N`; a
   user-chosen alias wins. Unique emails stay email-only.
 - Use the source-issued numeric slot for identity (`claude-swap:<slot>`), not email or credential-derived values.
-- CodexBar never reads `claude-swap` storage, Claude Code storage, environment credentials, or Keychain entries. The
+- The claude-swap usage adapter never reads `claude-swap` storage, Claude Code storage, environment credentials, or Keychain entries. The
   subprocess remains solely responsible for its own credential access. The adapter copies only allow-listed
   usage/identity fields into its model and never logs or persists raw stdout.
+  Separately, the local cost scanner reads only session `projects` logs under known claude-swap profile roots, as
+  documented in [claude.md](claude.md#cost-usage-local-log-scan); it does not read the adapter's credential storage.
 - Never run `auto`, `run`, `--switch`, `--switch-to`, `--add-account`, export, import, purge, or any other command in
   Phase 1.
 - Isolate adapter failure from ambient Claude usage and discard canceled list/version reads. Users without

@@ -11,6 +11,7 @@ enum ProviderCookieRefreshAction {
     static func descriptor(
         provider: UsageProvider,
         cookieSource: @escaping () -> ProviderCookieSource,
+        expectedSourceLabel: String = "web",
         additionalVisibility: @escaping () -> Bool = { true },
         context: ProviderSettingsContext) -> ProviderSettingsActionDescriptor
     {
@@ -20,25 +21,26 @@ enum ProviderCookieRefreshAction {
             style: .bordered,
             isVisible: { cookieSource() == .auto && additionalVisibility() },
             perform: {
-                await self.perform(provider: provider, context: context)
+                await self.perform(provider: provider, expectedSourceLabel: expectedSourceLabel, context: context)
             })
     }
 
     static func trailingText(
         provider: UsageProvider,
         cookieSource: ProviderCookieSource,
+        scope: CookieHeaderCache.Scope? = nil,
         context: ProviderSettingsContext) -> String?
     {
         guard cookieSource != .manual else { return nil }
         return context.statusText(self.statusID(provider)) ?? ProviderCookieSourceUI
-            .cachedTrailingText(provider: provider)
+            .cachedTrailingText(provider: provider, scope: scope)
     }
 
     static func refresh(
         provider: UsageProvider,
         operation: () async -> Bool) async -> Outcome
     {
-        await ProviderInteractionContext.$current.withValue(.userInitiated) {
+        await ProviderSettingsRefreshInteraction.perform {
             guard let gate = CookieHeaderCache.beginRefreshReadSuppression(provider: provider) else {
                 return .failed
             }
@@ -48,21 +50,24 @@ enum ProviderCookieRefreshAction {
             guard validated, !Task.isCancelled else { return .failed }
 
             let commit = CookieHeaderCache.commitRefreshReadSuppression(gate)
-            guard commit.stagedCount > 0,
-                  commit.committedCount == commit.stagedCount,
+            guard commit.committedCount == commit.stagedCount,
                   commit.failedCount == 0
             else { return .failed }
             return .refreshed
         }
     }
 
-    private static func perform(provider: UsageProvider, context: ProviderSettingsContext) async {
+    private static func perform(
+        provider: UsageProvider,
+        expectedSourceLabel: String,
+        context: ProviderSettingsContext) async
+    {
         context.setStatusText(self.statusID(provider), L("Refreshing"))
         let previousUpdatedAt = context.store.snapshot(for: provider.instanceID)?.updatedAt
         let outcome = await self.refresh(provider: provider) {
             await context.store.refreshProvider(provider, allowDisabled: true)
             guard context.store.error(for: provider) == nil,
-                  context.store.lastSourceLabels[provider.instanceID] == "web",
+                  context.store.lastSourceLabels[provider.instanceID] == expectedSourceLabel,
                   let updatedAt = context.store.snapshot(for: provider.instanceID)?.updatedAt
             else { return false }
             return previousUpdatedAt.map { updatedAt != $0 } ?? true

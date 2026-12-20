@@ -26,13 +26,16 @@ struct CodexWeeklyResetPublicationCandidate: Codable, Sendable {
 }
 
 struct CodexWeeklyResetConfirmation: Sendable {
+    @TaskLocal static var followUpAccount: CodexVisibleAccount?
     #if DEBUG
     @TaskLocal static var observationDateOverride: Date?
+    @TaskLocal static var observationDateProviderOverride: (@Sendable () -> Date)?
+    @TaskLocal static var followUpSleepOverride: (@Sendable (Duration) async throws -> Void)?
     #endif
 
     static var observationDate: Date {
         #if DEBUG
-        self.observationDateOverride ?? Date()
+        self.observationDateProviderOverride?() ?? self.observationDateOverride ?? Date()
         #else
         Date()
         #endif
@@ -66,22 +69,21 @@ struct CodexWeeklyResetConfirmation: Sendable {
         let confirmationIsExactOAuth: Bool
     }
 
-    private struct AvailableCreditIdentity: Equatable {
+    private struct AvailableCreditIdentity: Hashable {
         let id: String
         let resetType: String
-        let status: String
         let expiresAt: Date?
     }
 
     private enum ResetCreditEvidence: Equatable {
         case none
         case consumed
-        case noAvailableCredits
+        case noInventoryToPreserve
     }
 
     private static let resetEquivalenceToleranceSeconds: TimeInterval = 2 * 60
     private static let stableUnchangedBoundaryToleranceSeconds: TimeInterval = 1
-    private static let delayedCandidateMinimumAge: TimeInterval = 60
+    static let delayedCandidateMinimumAge: TimeInterval = 60
     private static let delayedCandidateMaximumAge: TimeInterval = 30 * 60
     private static let resetThreshold = 1.0
 
@@ -90,69 +92,32 @@ struct CodexWeeklyResetConfirmation: Sendable {
         initial: UsageSnapshot) -> InitialDecision
     {
         guard self.isFinite(initial.updatedAt) else { return .preservePrevious }
-        guard let previous else {
-            guard let initialWeekly = CodexConsumerProjection.sourceRateWindow(
-                for: .weekly,
-                snapshot: initial)
-            else {
-                return .publishInitial
+        if let previous {
+            guard self.isFinite(previous.updatedAt), initial.updatedAt > previous.updatedAt else {
+                return .preservePrevious
             }
-            return self.initialDecisionWithoutWeeklyBaseline(
-                initialWeekly: initialWeekly,
-                capturedAt: initial.updatedAt)
-        }
-        guard Self.isFinite(previous.updatedAt), initial.updatedAt > previous.updatedAt else {
-            return .preservePrevious
         }
 
-        guard let previousWeekly = CodexConsumerProjection.sourceRateWindow(
-            for: .weekly,
-            snapshot: previous)
-        else {
-            guard let initialWeekly = CodexConsumerProjection.sourceRateWindow(
-                for: .weekly,
-                snapshot: initial)
-            else {
-                return .publishInitial
-            }
-            return self.initialDecisionWithoutWeeklyBaseline(
-                initialWeekly: initialWeekly,
-                capturedAt: initial.updatedAt)
+        let previousWeekly = CodexConsumerProjection.sourceRateWindow(for: .weekly, snapshot: previous)
+        guard let weekly = CodexConsumerProjection.sourceRateWindow(for: .weekly, snapshot: initial) else {
+            return previousWeekly == nil ? .publishInitial : .preservePrevious
         }
-        guard previousWeekly.usedPercent.isFinite else {
+        guard weekly.usedPercent.isFinite, previousWeekly?.usedPercent.isFinite ?? true else {
             return .preservePrevious
         }
-        // A source can legitimately omit the weekly lane and rely on the existing
-        // reset-window backfill path. Only gate an explicit weekly observation.
-        guard let initialWeekly = CodexConsumerProjection.sourceRateWindow(
-            for: .weekly,
-            snapshot: initial)
-        else {
-            return .preservePrevious
-        }
-        guard initialWeekly.usedPercent.isFinite else { return .preservePrevious }
-        let previousBoundary = Self.finiteResetBoundary(previousWeekly)
-        let initialBoundary = Self.finiteResetBoundary(initialWeekly)
-        if initialWeekly.resetsAt != nil,
-           Self.validResetBoundary(initialWeekly, capturedAt: initial.updatedAt) == nil
+        let boundary = self.validResetBoundary(weekly, capturedAt: initial.updatedAt)
+        if weekly.resetsAt != nil, boundary == nil { return .preservePrevious }
+        if let prior = previousWeekly.flatMap(self.finiteResetBoundary), let boundary,
+           boundary.timeIntervalSince(prior) < -self.resetEquivalenceToleranceSeconds
         {
             return .preservePrevious
         }
-        if let previousBoundary, let initialBoundary,
-           initialBoundary.timeIntervalSince(previousBoundary) < -Self.resetEquivalenceToleranceSeconds
+        if weekly.usedPercent > self.resetThreshold ||
+            previousWeekly.map({ $0.usedPercent <= self.resetThreshold }) == true
         {
-            return .preservePrevious
-        }
-
-        guard previousWeekly.usedPercent > Self.resetThreshold,
-              initialWeekly.usedPercent <= Self.resetThreshold
-        else {
             return .publishInitial
         }
-        guard Self.validResetBoundary(initialWeekly, capturedAt: initial.updatedAt) != nil else {
-            return .preservePrevious
-        }
-        return .requiresConfirmation
+        return boundary == nil ? .preservePrevious : .requiresConfirmation
     }
 
     static func confirmationDecision(
@@ -181,9 +146,9 @@ struct CodexWeeklyResetConfirmation: Sendable {
             snapshot: previous)
         guard previousWeekly?.usedPercent.isFinite ?? true else { return .preservePrevious }
         let previousBoundary = previousWeekly.flatMap(Self.finiteResetBoundary)
-        let confirmationBoundary = Self.finiteResetBoundary(confirmationWeekly)
+        let confirmationBoundary = Self.validResetBoundary(confirmationWeekly, capturedAt: confirmation.updatedAt)
         if confirmationWeekly.resetsAt != nil,
-           Self.validResetBoundary(confirmationWeekly, capturedAt: confirmation.updatedAt) == nil
+           confirmationBoundary == nil
         {
             return .preservePrevious
         }
@@ -197,11 +162,10 @@ struct CodexWeeklyResetConfirmation: Sendable {
             return .publishConfirmation
         }
 
-        guard initialWeekly.usedPercent <= Self.resetThreshold,
+        guard Self.normalizedPlan(initial) == Self.normalizedPlan(confirmation),
+              initialWeekly.usedPercent <= Self.resetThreshold,
               let initialBoundary = Self.validResetBoundary(initialWeekly, capturedAt: initial.updatedAt),
-              let confirmationBoundary = Self.validResetBoundary(
-                  confirmationWeekly,
-                  capturedAt: confirmation.updatedAt),
+              let confirmationBoundary,
               abs(initialBoundary.timeIntervalSince(confirmationBoundary))
               < Self.resetEquivalenceToleranceSeconds
         else {
@@ -218,9 +182,9 @@ struct CodexWeeklyResetConfirmation: Sendable {
                 previous: evidencePrevious,
                 initial: initial,
                 confirmation: confirmation)
-            let confirmsManualReset = resetCreditEvidence != .none
-            if confirmation.updatedAt < previousBoundary.addingTimeInterval(-2 * 60),
-               !confirmsManualReset
+            let permitsEarlyReset = resetCreditEvidence != .none
+            if confirmation.updatedAt < previousBoundary.addingTimeInterval(-self.resetEquivalenceToleranceSeconds),
+               !permitsEarlyReset
             {
                 return .preservePrevious
             }
@@ -258,34 +222,9 @@ struct CodexWeeklyResetConfirmation: Sendable {
         guard initial.updatedAt > previous.updatedAt,
               confirmation.updatedAt > initial.updatedAt
         else { return .rejected(.nonMonotonicObservationTime) }
-        guard let previousWeekly = CodexConsumerProjection.sourceRateWindow(for: .weekly, snapshot: previous),
-              let initialWeekly = CodexConsumerProjection.sourceRateWindow(for: .weekly, snapshot: initial),
-              let confirmationWeekly = CodexConsumerProjection.sourceRateWindow(for: .weekly, snapshot: confirmation)
-        else { return .rejected(.missingWeeklyWindow) }
-        guard previousWeekly.usedPercent.isFinite else { return .rejected(.invalidWeeklyUsage) }
-        guard previousWeekly.usedPercent > Self.resetThreshold else { return .rejected(.resetThresholdMismatch) }
-        guard initialWeekly.usedPercent.isFinite else { return .rejected(.invalidWeeklyUsage) }
-        guard initialWeekly.usedPercent <= Self.resetThreshold else { return .rejected(.resetThresholdMismatch) }
-        guard confirmationWeekly.usedPercent.isFinite else { return .rejected(.invalidWeeklyUsage) }
-        guard confirmationWeekly.usedPercent <= Self.resetThreshold else { return .rejected(.resetThresholdMismatch) }
-        guard let previousBoundary = validResetBoundary(previousWeekly, capturedAt: previous.updatedAt),
-              let initialBoundary = validResetBoundary(initialWeekly, capturedAt: initial.updatedAt),
-              let confirmationBoundary = validResetBoundary(
-                  confirmationWeekly,
-                  capturedAt: confirmation.updatedAt)
-        else { return .rejected(.invalidResetBoundary) }
-        guard abs(initialBoundary.timeIntervalSince(confirmationBoundary)) < self.resetEquivalenceToleranceSeconds
-        else {
-            return .rejected(.inconsistentResetBoundary)
-        }
-        guard self.isSupportedDelayedBoundary(previous: previousBoundary, current: initialBoundary),
-              self.isSupportedDelayedBoundary(previous: previousBoundary, current: confirmationBoundary)
-        else { return .rejected(.unsupportedResetBoundary) }
-        guard self.haveCompatibleAccountIdentities(previous, initial, confirmation) else {
-            return .rejected(.accountMismatch)
-        }
-        guard self.haveCompatiblePlans(previous, initial, confirmation) else { return .rejected(.planMismatch) }
-        if let reason = positiveCreditInventoryRejection(previous, initial, confirmation) {
+        if let reason = self.delayedEvidenceRejection(
+            previous: previous, initial: initial, confirmation: confirmation, allowRollingWindow: false)
+        {
             return .rejected(reason)
         }
         return .created(CodexWeeklyResetPublicationCandidate(
@@ -318,49 +257,9 @@ struct CodexWeeklyResetConfirmation: Sendable {
               candidate.snapshot.dataConfidence == .exact,
               current.dataConfidence == .exact
         else { return DelayedEvaluation(decision: .discardCandidate, reason: .confidenceNotExact) }
-        guard let previousWeekly = CodexConsumerProjection.sourceRateWindow(for: .weekly, snapshot: previous),
-              let candidateWeekly = CodexConsumerProjection.sourceRateWindow(
-                  for: .weekly,
-                  snapshot: candidate.snapshot),
-              let currentWeekly = CodexConsumerProjection.sourceRateWindow(for: .weekly, snapshot: current)
-        else { return DelayedEvaluation(decision: .discardCandidate, reason: .missingWeeklyWindow) }
-        guard previousWeekly.usedPercent.isFinite else {
-            return DelayedEvaluation(decision: .discardCandidate, reason: .invalidWeeklyUsage)
-        }
-        guard previousWeekly.usedPercent > Self.resetThreshold else {
-            return DelayedEvaluation(decision: .discardCandidate, reason: .resetThresholdMismatch)
-        }
-        guard candidateWeekly.usedPercent.isFinite else {
-            return DelayedEvaluation(decision: .discardCandidate, reason: .invalidWeeklyUsage)
-        }
-        guard candidateWeekly.usedPercent <= Self.resetThreshold else {
-            return DelayedEvaluation(decision: .discardCandidate, reason: .resetThresholdMismatch)
-        }
-        guard currentWeekly.usedPercent.isFinite else {
-            return DelayedEvaluation(decision: .discardCandidate, reason: .invalidWeeklyUsage)
-        }
-        guard currentWeekly.usedPercent <= Self.resetThreshold else {
-            return DelayedEvaluation(decision: .discardCandidate, reason: .resetThresholdMismatch)
-        }
-        guard let previousBoundary = Self.validResetBoundary(previousWeekly, capturedAt: previous.updatedAt),
-              let candidateBoundary = Self.validResetBoundary(
-                  candidateWeekly,
-                  capturedAt: candidate.snapshot.updatedAt),
-              let currentBoundary = Self.validResetBoundary(currentWeekly, capturedAt: current.updatedAt)
-        else { return DelayedEvaluation(decision: .discardCandidate, reason: .invalidResetBoundary) }
-        guard abs(candidateBoundary.timeIntervalSince(currentBoundary)) < Self.resetEquivalenceToleranceSeconds else {
-            return DelayedEvaluation(decision: .discardCandidate, reason: .inconsistentResetBoundary)
-        }
-        guard Self.isSupportedDelayedBoundary(previous: previousBoundary, current: candidateBoundary),
-              Self.isSupportedDelayedBoundary(previous: previousBoundary, current: currentBoundary)
-        else { return DelayedEvaluation(decision: .discardCandidate, reason: .unsupportedResetBoundary) }
-        guard Self.haveCompatibleAccountIdentities(previous, candidate.snapshot, current) else {
-            return DelayedEvaluation(decision: .discardCandidate, reason: .accountMismatch)
-        }
-        guard Self.haveCompatiblePlans(previous, candidate.snapshot, current) else {
-            return DelayedEvaluation(decision: .discardCandidate, reason: .planMismatch)
-        }
-        if let reason = Self.positiveCreditInventoryRejection(previous, candidate.snapshot, current) {
+        if let reason = self.delayedEvidenceRejection(
+            previous: previous, initial: candidate.snapshot, confirmation: current, allowRollingWindow: true)
+        {
             return DelayedEvaluation(decision: .discardCandidate, reason: reason)
         }
         guard current.updatedAt > candidate.snapshot.updatedAt else {
@@ -369,6 +268,51 @@ struct CodexWeeklyResetConfirmation: Sendable {
         return age >= Self.delayedCandidateMinimumAge
             ? DelayedEvaluation(decision: .publishCurrent, reason: .confirmedObservation)
             : DelayedEvaluation(decision: .retainCandidate, reason: .minimumDelay)
+    }
+
+    private static func delayedEvidenceRejection(
+        previous: UsageSnapshot,
+        initial: UsageSnapshot,
+        confirmation: UsageSnapshot,
+        allowRollingWindow: Bool) -> Reason?
+    {
+        guard let previousWeekly = CodexConsumerProjection.sourceRateWindow(for: .weekly, snapshot: previous),
+              let initialWeekly = CodexConsumerProjection.sourceRateWindow(for: .weekly, snapshot: initial),
+              let confirmationWeekly = CodexConsumerProjection.sourceRateWindow(for: .weekly, snapshot: confirmation)
+        else { return .missingWeeklyWindow }
+        guard previousWeekly.usedPercent.isFinite else { return .invalidWeeklyUsage }
+        guard previousWeekly.usedPercent > Self.resetThreshold else { return .resetThresholdMismatch }
+        guard initialWeekly.usedPercent.isFinite else { return .invalidWeeklyUsage }
+        guard initialWeekly.usedPercent <= Self.resetThreshold else { return .resetThresholdMismatch }
+        guard confirmationWeekly.usedPercent.isFinite else { return .invalidWeeklyUsage }
+        guard confirmationWeekly.usedPercent <= Self.resetThreshold else { return .resetThresholdMismatch }
+        guard let previousBoundary = validResetBoundary(previousWeekly, capturedAt: previous.updatedAt),
+              let initialBoundary = validResetBoundary(initialWeekly, capturedAt: initial.updatedAt),
+              let confirmationBoundary = validResetBoundary(
+                  confirmationWeekly,
+                  capturedAt: confirmation.updatedAt)
+        else { return .invalidResetBoundary }
+        // Unused weekly windows roll forward with each observation, including across normal refresh intervals.
+        let unusedWeeklyWindows = allowRollingWindow && zip(
+            [initialWeekly, confirmationWeekly],
+            [initial.updatedAt, confirmation.updatedAt]).allSatisfy { window, capturedAt in
+            guard window.usedPercent == 0, window.windowMinutes == 7 * 24 * 60,
+                  let boundary = window.resetsAt else { return false }
+            return abs(boundary.timeIntervalSince(capturedAt) - 604_800) < Self.resetEquivalenceToleranceSeconds
+        }
+        guard abs(initialBoundary.timeIntervalSince(confirmationBoundary)) < self.resetEquivalenceToleranceSeconds ||
+            (unusedWeeklyWindows && confirmationBoundary >= initialBoundary)
+        else {
+            return .inconsistentResetBoundary
+        }
+        guard self.isSupportedDelayedBoundary(previous: previousBoundary, current: initialBoundary),
+              self.isSupportedDelayedBoundary(previous: previousBoundary, current: confirmationBoundary)
+        else { return .unsupportedResetBoundary }
+        guard self.haveCompatibleAccountIdentities(previous, initial, confirmation) else {
+            return .accountMismatch
+        }
+        guard self.haveCompatiblePlans(previous, initial, confirmation) else { return .planMismatch }
+        return self.positiveCreditInventoryRejection(previous, initial, confirmation)
     }
 
     static func delayedCandidateRejection(
@@ -399,46 +343,44 @@ struct CodexWeeklyResetConfirmation: Sendable {
         return identities.allSatisfy { $0 == first }
     }
 
+    static func normalizedPlan(_ snapshot: UsageSnapshot?) -> String? {
+        let plan = snapshot?.loginMethod(for: .codex)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return plan?.isEmpty == false ? plan : nil
+    }
+
     private static func haveCompatiblePlans(_ snapshots: UsageSnapshot...) -> Bool {
         // Codex exposes the subscription tier through loginMethod, so it is the plan identity here.
-        let plans = snapshots.map { snapshot in
-            snapshot.loginMethod(for: .codex)?
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-                .lowercased()
-        }
+        let plans = snapshots.map { Self.normalizedPlan($0) }
         guard let first = plans.compactMap(\.self).first else { return false }
         return plans.allSatisfy { $0 == first }
     }
 
-    private static func positiveCreditInventoryRejection(_ snapshots: UsageSnapshot...) -> Reason? {
+    private static func positiveCreditInventoryRejection(
+        _ previous: UsageSnapshot,
+        _ initial: UsageSnapshot,
+        _ confirmation: UsageSnapshot) -> Reason?
+    {
+        let snapshots = previous.codexResetCredits == nil ? [initial, confirmation] : [previous, initial, confirmation]
         let creditSnapshots = snapshots.compactMap(\.codexResetCredits)
         guard creditSnapshots.count == snapshots.count else { return .missingCreditInventory }
         guard creditSnapshots.allSatisfy({ Self.isFinite($0.updatedAt) }) else { return .invalidCreditObservationTime }
+        guard previous.codexResetCredits != nil ||
+            creditSnapshots.allSatisfy({ $0.updatedAt > previous.updatedAt })
+        else {
+            return .nonMonotonicCreditObservationTime
+        }
         guard zip(creditSnapshots, creditSnapshots.dropFirst()).allSatisfy({ pair in
             pair.1.updatedAt >= pair.0.updatedAt
         }) else {
             return .nonMonotonicCreditObservationTime
         }
-        let inventories = creditSnapshots.map { credits -> [AvailableCreditIdentity]? in
+        let inventories = creditSnapshots.map { credits -> [AvailableCreditIdentity: Int]? in
             let available = credits.availableCredits(at: credits.updatedAt)
             guard credits.availableCount > 0, available.count == credits.availableCount else { return nil }
-            return available.map {
-                AvailableCreditIdentity(
-                    id: $0.id,
-                    resetType: $0.resetType,
-                    status: $0.status.rawValue,
-                    expiresAt: $0.expiresAt)
-            }.sorted { lhs, rhs in
-                if lhs.id != rhs.id {
-                    return lhs.id < rhs.id
-                }
-                if lhs.resetType != rhs.resetType {
-                    return lhs.resetType < rhs.resetType
-                }
-                if lhs.status != rhs.status {
-                    return lhs.status < rhs.status
-                }
-                return (lhs.expiresAt ?? .distantPast) < (rhs.expiresAt ?? .distantPast)
+            return available.reduce(into: [:]) { inventory, credit in
+                let identity = AvailableCreditIdentity(
+                    id: credit.id, resetType: credit.resetType, expiresAt: credit.expiresAt)
+                inventory[identity, default: 0] += 1
             }
         }
         guard let firstInventory = inventories.first, let first = firstInventory,
@@ -459,6 +401,15 @@ struct CodexWeeklyResetConfirmation: Sendable {
         initial: UsageSnapshot,
         confirmation: UsageSnapshot) -> ResetCreditEvidence
     {
+        // Missing history cannot prove consumption, but matching fresh inventories can corroborate an advanced reset.
+        if previous.codexResetCredits == nil,
+           initial.dataConfidence == .exact, confirmation.dataConfidence == .exact,
+           self.haveCompatibleAccountIdentities(previous, initial, confirmation),
+           self.haveCompatiblePlans(previous, initial, confirmation),
+           self.positiveCreditInventoryRejection(previous, initial, confirmation) == nil
+        {
+            return .noInventoryToPreserve
+        }
         guard let previousCredits = previous.codexResetCredits,
               let initialCredits = initial.codexResetCredits,
               let confirmationCredits = confirmation.codexResetCredits,
@@ -474,9 +425,8 @@ struct CodexWeeklyResetConfirmation: Sendable {
         // An explicitly observed zero-credit inventory means there was no manual reset credit to
         // consume. Requiring consumption proof here would deadlock: the two consistent observations
         // (initial + confirmation) are the only signal a server-side early reset has, so trust them.
-        // A nil/unknown previous inventory stays conservative and keeps demanding consumption proof.
         guard !previouslyAvailableCredits.isEmpty else {
-            return previousCredits.availableCount == 0 ? .noAvailableCredits : .none
+            return previousCredits.availableCount == 0 ? .noInventoryToPreserve : .none
         }
         let consumed = previouslyAvailableCredits.contains { previousCredit in
             Self.inventoryConfirmsConsumption(
@@ -505,22 +455,6 @@ struct CodexWeeklyResetConfirmation: Sendable {
         // The live provider omits a consumed credit instead of retaining a redeemed row, so the
         // successful inventory's aggregate count must also corroborate the disappearance.
         return current.availableCount < previousAvailableCount
-    }
-
-    private static func initialDecisionWithoutWeeklyBaseline(
-        initialWeekly: RateWindow,
-        capturedAt: Date) -> InitialDecision
-    {
-        guard initialWeekly.usedPercent.isFinite else { return .preservePrevious }
-        if initialWeekly.resetsAt != nil,
-           self.validResetBoundary(initialWeekly, capturedAt: capturedAt) == nil
-        {
-            return .preservePrevious
-        }
-        guard initialWeekly.usedPercent <= self.resetThreshold else { return .publishInitial }
-        return self.validResetBoundary(initialWeekly, capturedAt: capturedAt) == nil
-            ? .preservePrevious
-            : .requiresConfirmation
     }
 
     private static func finiteResetBoundary(_ window: RateWindow) -> Date? {

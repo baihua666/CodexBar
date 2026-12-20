@@ -45,11 +45,23 @@ defineProvider({
     const quotaResponse = await ctx.http.getJSON(quotaURL, { headers });
     if (quotaResponse.status !== 200) throw new Error(`z.ai quota API error: HTTP ${quotaResponse.status}`);
     const root = quotaResponse.json;
-    if (!root || typeof root !== "object" || Array.isArray(root) || root.success !== true || root.code !== 200) {
+    // A CN prepaid-only account has no Coding Plan but can still report its balance.
+    const noCodingPlan =
+      region === "bigmodel-cn" &&
+      scope === "personal" &&
+      root &&
+      root.success === false &&
+      root.code === 500 &&
+      root.msg === "当前用户不存在coding plan";
+    if (
+      !noCodingPlan &&
+      (!root || typeof root !== "object" || Array.isArray(root) || root.success !== true || root.code !== 200)
+    ) {
       throw new Error(`z.ai quota API error: ${root && root.msg ? root.msg : "invalid response"}`);
     }
-    if (!root.data || typeof root.data !== "object" || !Array.isArray(root.data.limits)) {
-      throw new Error("Failed to parse z.ai quota data");
+    const quota = noCodingPlan ? { limits: [] } : root.data;
+    if (!quota || typeof quota !== "object" || !Array.isArray(quota.limits)) {
+      throw new Error("Unsupported z.ai quota format. Check Usage Dashboard for plan usage.");
     }
 
     function optionalInteger(value, field) {
@@ -58,6 +70,8 @@ defineProvider({
       return value;
     }
     function parseLimit(raw) {
+      if (raw && typeof raw.type === "string" && !["TOKENS_LIMIT", "TIME_LIMIT", "CREDIT_LIMIT"].includes(raw.type))
+        return null;
       if (
         !raw ||
         typeof raw !== "object" ||
@@ -67,9 +81,8 @@ defineProvider({
         !Number.isInteger(raw.number) ||
         !Number.isInteger(raw.percentage)
       ) {
-        throw new Error("Failed to parse z.ai limit entry");
+        throw new Error("Unsupported z.ai quota entry. Check Usage Dashboard for plan usage.");
       }
-      if (raw.type !== "TOKENS_LIMIT" && raw.type !== "TIME_LIMIT" && raw.type !== "CREDIT_LIMIT") return null;
       const usage = optionalInteger(raw.usage, "limit.usage");
       const current = optionalInteger(raw.currentValue, "limit.currentValue");
       const remaining = optionalInteger(raw.remaining, "limit.remaining");
@@ -164,7 +177,7 @@ defineProvider({
       };
     }
 
-    const limits = root.data.limits.map(parseLimit).filter(Boolean);
+    const limits = quota.limits.map(parseLimit).filter(Boolean);
     const tokenLimits = limits
       .filter((item) => item.raw.type === "TOKENS_LIMIT" || item.raw.type === "CREDIT_LIMIT")
       .sort((a, b) => (a.windowMinutes || Number.MAX_SAFE_INTEGER) - (b.windowMinutes || Number.MAX_SAFE_INTEGER));
@@ -176,6 +189,13 @@ defineProvider({
       identity: {},
       details: [{ title: "Quota details", rows: [] }],
     };
+    if (!limits.length || limits.length < quota.limits.length) {
+      result.details[0].rows.push({
+        label: tokenLimits.length ? "Additional quota" : "Coding Plan usage",
+        value: "Unavailable",
+        secondaryValue: "Check Usage Dashboard for complete plan usage.",
+      });
+    }
     if (tokenLimits.length >= 2) result.secondary = window(tokenLimit);
     if (tokenLimit && timeLimit) {
       result.extraWindows = [{ id: "zai-mcp", title: "MCP", window: window(timeLimit) }];
@@ -201,7 +221,7 @@ defineProvider({
         }
       }
     }
-    const plan = [root.data.planName, root.data.plan, root.data.plan_type, root.data.packageName, root.data.level].find(
+    const plan = [quota.planName, quota.plan, quota.plan_type, quota.packageName, quota.level].find(
       (value) => typeof value === "string" && value.trim(),
     );
     if (plan) result.identity.loginMethod = plan.trim();
@@ -244,6 +264,13 @@ defineProvider({
           }
         }
       } catch {}
+    }
+
+    if (noCodingPlan) {
+      if (!result.details[0].rows.some((row) => row.label === "Account balance")) {
+        throw new Error(`z.ai quota API error: ${root.msg}`);
+      }
+      return result;
     }
 
     function compactTokenCount(value) {

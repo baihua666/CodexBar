@@ -4,7 +4,7 @@ SHELL := /bin/bash
 unexport FILTER
 test_filter_arg = $(if $(value FILTER),--filter '$(subst ','"'"',$(value FILTER))')
 
-.PHONY: build check docs-list format lint release restart start start-debug start-release stop test test-fast test-skip-build test-live test-tty
+.PHONY: build check docs-list format lint release restart start start-debug start-release stop test test-fast test-skip-build test-tty
 
 start:
 	./Scripts/compile_and_run.sh
@@ -23,7 +23,7 @@ stop:
 	pkill -x CodexBar || pkill -f CodexBar.app || true
 
 check lint:
-	./Scripts/lint.sh lint
+	./Scripts/lint.sh $(if $(filter Linux,$(shell uname -s)),lint-linux,lint)
 
 format:
 	./Scripts/lint.sh format
@@ -44,10 +44,7 @@ test-skip-build:
 	./Scripts/test_fast.sh --skip-build $(test_filter_arg)
 
 test-tty:
-	CODEXBAR_SUPPRESS_TEST_KEYCHAIN_ACCESS=1 swift test --filter TTYIntegrationTests
-
-test-live:
-	LIVE_TEST=1 CODEXBAR_ALLOW_TEST_KEYCHAIN_ACCESS=1 swift test --filter LiveAccountTests
+	source ./Scripts/test_environment.sh && CODEXBAR_SUPPRESS_TEST_KEYCHAIN_ACCESS=1 swift test --filter TTYIntegrationTests
 
 release:
 	./Scripts/package_app.sh release

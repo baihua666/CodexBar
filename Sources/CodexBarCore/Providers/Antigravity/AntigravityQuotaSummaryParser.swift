@@ -21,53 +21,37 @@ struct AntigravityQuotaSummaryBucket: Sendable, Equatable {
     let resetTime: Date?
     let resetDescription: String?
     let disabled: Bool
-
-    init(
-        bucketId: String,
-        displayName: String,
-        remainingFraction: Double?,
-        resetTime: Date? = nil,
-        resetDescription: String?,
-        disabled: Bool)
-    {
-        self.bucketId = bucketId
-        self.displayName = displayName
-        self.remainingFraction = remainingFraction
-        self.resetTime = resetTime
-        self.resetDescription = resetDescription
-        self.disabled = disabled
-    }
+    let window: String?
 }
 
 extension AntigravityStatusProbe {
     static func parseQuotaSummaryResponse(_ data: Data) throws -> AntigravityStatusSnapshot {
-        let response = try JSONDecoder().decode(QuotaSummaryResponse.self, from: data)
-        if let invalid = Self.invalidCode(response.code) {
-            throw AntigravityStatusProbeError.apiError(invalid)
-        }
-        guard let payload = response.response ?? response.summary ?? response.rootPayload else {
-            throw AntigravityStatusProbeError.parseFailed("Missing quota summary")
-        }
-        return try Self.quotaSummarySnapshot(payload)
+        try JSONDecoder().decode(AntigravityQuotaSummaryResponse.self, from: data).snapshot()
     }
 
     static func parseCLIUsageReport(_ data: Data) throws -> AntigravityStatusSnapshot {
         let decoder = JSONDecoder()
         decoder.keyDecodingStrategy = .convertFromSnakeCase
         let report = try decoder.decode(QuotaSummaryCLIReport.self, from: data)
-        guard report.status == "SUCCESS", report.command.name == "usage" else {
-            throw AntigravityStatusProbeError.parseFailed("Unsuccessful CLI usage report")
+        let snapshot: AntigravityStatusSnapshot
+        if let command = report.command {
+            guard report.status == "SUCCESS", command.name == "usage" else {
+                throw AntigravityStatusProbeError.parseFailed("Unsuccessful CLI usage report")
+            }
+            snapshot = try Self.quotaSummarySnapshot(command.data)
+        } else {
+            guard report.status == nil else {
+                throw AntigravityStatusProbeError.parseFailed("Missing CLI usage command")
+            }
+            snapshot = try decoder.decode(AntigravityQuotaSummaryResponse.self, from: data).snapshot()
         }
-        let snapshot = try Self.quotaSummarySnapshot(report.command.data)
-        guard snapshot.quotaSummary?.groups.contains(where: { group in
-            group.buckets.contains { !$0.disabled && $0.remainingFraction != nil }
-        }) == true else {
+        guard snapshot.hasKnownQuotaSummary else {
             throw AntigravityStatusProbeError.parseFailed("CLI usage report has no known quota")
         }
         return snapshot
     }
 
-    private static func quotaSummarySnapshot(_ payload: QuotaSummaryPayload) throws -> AntigravityStatusSnapshot {
+    fileprivate static func quotaSummarySnapshot(_ payload: QuotaSummaryPayload) throws -> AntigravityStatusSnapshot {
         let groups = (payload.groups ?? []).compactMap(self.quotaSummaryGroup(from:))
         guard !groups.isEmpty else {
             throw AntigravityStatusProbeError.parseFailed("Missing quota groups")
@@ -75,43 +59,40 @@ extension AntigravityStatusProbe {
         return AntigravityStatusSnapshot(
             quotaSummary: AntigravityQuotaSummary(description: payload.description, groups: groups),
             accountEmail: nil,
-            accountPlan: nil,
-            source: .local)
+            accountPlan: nil)
     }
 
     private static func quotaSummaryGroup(from payload: QuotaSummaryGroupPayload) -> AntigravityQuotaSummaryGroup? {
-        let displayName = (payload.displayName ?? payload.name)?.trimmingCharacters(in: .whitespacesAndNewlines)
         let buckets = (payload.buckets ?? []).compactMap(self.quotaSummaryBucket(from:))
         guard !buckets.isEmpty else { return nil }
         return AntigravityQuotaSummaryGroup(
-            displayName: self.nonEmpty(displayName) ?? "Quota",
+            displayName: self.nonEmpty(payload.displayName ?? payload.name) ?? "Quota",
             description: payload.description,
             buckets: buckets)
     }
 
     private static func quotaSummaryBucket(from payload: QuotaSummaryBucketPayload) -> AntigravityQuotaSummaryBucket? {
-        let bucketId = (payload.bucketId ?? payload.id)?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let displayName = (payload.displayName ?? payload.name)?.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let resolvedBucketId = bucketId, !resolvedBucketId.isEmpty else { return nil }
+        guard let bucketId = self.nonEmpty(payload.bucketId ?? payload.id) else { return nil }
         let resetTime = payload.resetTime.flatMap { Self.parseDate($0) }
         return AntigravityQuotaSummaryBucket(
-            bucketId: resolvedBucketId,
-            displayName: self.nonEmpty(displayName) ?? resolvedBucketId,
+            bucketId: bucketId,
+            displayName: self.nonEmpty(payload.displayName ?? payload.name) ?? bucketId,
             remainingFraction: payload.remainingFraction ?? payload.remaining?.remainingFraction,
             resetTime: resetTime,
             resetDescription: payload.description,
-            disabled: payload.disabled ?? false)
+            disabled: payload.disabled ?? false,
+            window: payload.window)
     }
 
     private static func nonEmpty(_ value: String?) -> String? {
-        guard let value, !value.isEmpty else { return nil }
-        return value
+        guard let value = value?.trimmingCharacters(in: .whitespacesAndNewlines) else { return nil }
+        return value.isEmpty ? nil : value
     }
 }
 
 private struct QuotaSummaryCLIReport: Decodable {
-    let status: String
-    let command: Command
+    let status: String?
+    let command: Command?
 
     struct Command: Decodable {
         let name: String
@@ -119,15 +100,22 @@ private struct QuotaSummaryCLIReport: Decodable {
     }
 }
 
-private struct QuotaSummaryResponse: Decodable {
-    let code: CodeValue?
-    let response: QuotaSummaryPayload?
-    let summary: QuotaSummaryPayload?
-    let description: String?
-    let groups: [QuotaSummaryGroupPayload]?
+struct AntigravityQuotaSummaryResponse: Decodable {
+    private let code: CodeValue?
+    private let response: QuotaSummaryPayload?
+    private let summary: QuotaSummaryPayload?
+    private let description: String?
+    private let groups: [QuotaSummaryGroupPayload]?
 
-    var rootPayload: QuotaSummaryPayload? {
-        self.groups.map { QuotaSummaryPayload(description: self.description, groups: $0) }
+    func snapshot() throws -> AntigravityStatusSnapshot {
+        if let invalid = self.code?.failure {
+            throw AntigravityStatusProbeError.apiError(invalid)
+        }
+        let root = self.groups.map { QuotaSummaryPayload(description: self.description, groups: $0) }
+        guard let payload = self.response ?? self.summary ?? root else {
+            throw AntigravityStatusProbeError.parseFailed("Missing quota summary")
+        }
+        return try AntigravityStatusProbe.quotaSummarySnapshot(payload)
     }
 }
 
@@ -153,6 +141,7 @@ private struct QuotaSummaryBucketPayload: Decodable {
     let remainingFraction: Double?
     let remaining: QuotaSummaryRemainingPayload?
     let resetTime: String?
+    let window: String?
 }
 
 private struct QuotaSummaryRemainingPayload: Decodable {

@@ -15,24 +15,6 @@ struct ClaudeOAuthCredentialsStoreNeverPromptCacheTests {
         }
     }
 
-    private func makeCredentialsData(accessToken: String, expiresAt: Date, refreshToken: String? = nil) -> Data {
-        let millis = Int(expiresAt.timeIntervalSince1970 * 1000)
-        let refreshField: String = {
-            guard let refreshToken else { return "" }
-            return ",\n            \"refreshToken\": \"\(refreshToken)\""
-        }()
-        let json = """
-        {
-          "claudeAiOauth": {
-            "accessToken": "\(accessToken)",
-            "expiresAt": \(millis),
-            "scopes": ["user:profile"]\(refreshField)
-          }
-        }
-        """
-        return Data(json.utf8)
-    }
-
     private func withTestState<T>(_ operation: (TestState) throws -> T) throws -> T {
         let service = "com.steipete.codexbar.cache.tests.\(UUID().uuidString)"
         let pendingStore = ClaudeOAuthCredentialsStore.PendingCacheClearMemoryStore()
@@ -86,7 +68,7 @@ struct ClaudeOAuthCredentialsStoreNeverPromptCacheTests {
         accessToken: String,
         storedAt: Date = Date())
     {
-        let data = self.makeCredentialsData(
+        let data = ClaudeCredentialTestFixture.data(
             accessToken: accessToken,
             expiresAt: Date(timeIntervalSinceNow: 3600))
         let stored = ClaudeOAuthCredentialsStore.withOAuthCacheOperationRecorderForTesting(nil) {
@@ -130,7 +112,7 @@ struct ClaudeOAuthCredentialsStoreNeverPromptCacheTests {
     @Test
     func `never mode loads the credentials file with zero oauth cache IO`() throws {
         try self.withTestState { state in
-            let fileData = self.makeCredentialsData(
+            let fileData = ClaudeCredentialTestFixture.data(
                 accessToken: "file-token",
                 expiresAt: Date(timeIntervalSinceNow: 3600))
             try self.withCredentialsFile(data: fileData) { _ in
@@ -154,7 +136,7 @@ struct ClaudeOAuthCredentialsStoreNeverPromptCacheTests {
     @Test
     func `never mode file invalidation records a tombstone without oauth cache IO`() throws {
         try self.withTestState { state in
-            let initialData = self.makeCredentialsData(
+            let initialData = ClaudeCredentialTestFixture.data(
                 accessToken: "initial-token",
                 expiresAt: Date(timeIntervalSinceNow: 3600))
             try self.withCredentialsFile(data: initialData) { fileURL in
@@ -165,7 +147,7 @@ struct ClaudeOAuthCredentialsStoreNeverPromptCacheTests {
                 }
                 #expect(initialChange)
 
-                let updatedData = self.makeCredentialsData(
+                let updatedData = ClaudeCredentialTestFixture.data(
                     accessToken: "updated-token-with-a-different-size",
                     expiresAt: Date(timeIntervalSinceNow: 7200))
                 try updatedData.write(to: fileURL)
@@ -238,7 +220,7 @@ struct ClaudeOAuthCredentialsStoreNeverPromptCacheTests {
     @Test
     func `leaving never mode clears stale oauth cache before repopulating from file`() throws {
         try self.withTestState { state in
-            let fileData = self.makeCredentialsData(
+            let fileData = ClaudeCredentialTestFixture.data(
                 accessToken: "file-token-new",
                 expiresAt: Date(timeIntervalSinceNow: 3600))
             try self.withCredentialsFile(data: fileData) { _ in
@@ -309,7 +291,7 @@ struct ClaudeOAuthCredentialsStoreNeverPromptCacheTests {
     @Test
     func `pending oauth cache clear retries after a temporarily unavailable delete`() throws {
         try self.withTestState { state in
-            let fileData = self.makeCredentialsData(
+            let fileData = ClaudeCredentialTestFixture.data(
                 accessToken: "file-token-new",
                 expiresAt: Date(timeIntervalSinceNow: 3600))
             try self.withCredentialsFile(data: fileData) { _ in
@@ -364,7 +346,7 @@ struct ClaudeOAuthCredentialsStoreNeverPromptCacheTests {
                     ClaudeOAuthCredentialsStore.invalidateCache()
                 }
 
-                let syncData = self.makeCredentialsData(
+                let syncData = ClaudeCredentialTestFixture.data(
                     accessToken: "sync-token",
                     expiresAt: Date(timeIntervalSinceNow: 3600),
                     refreshToken: "sync-refresh-token")
@@ -401,7 +383,7 @@ struct ClaudeOAuthCredentialsStoreNeverPromptCacheTests {
                     ClaudeOAuthCredentialsStore.invalidateCache()
                 }
 
-                let syncData = self.makeCredentialsData(
+                let syncData = ClaudeCredentialTestFixture.data(
                     accessToken: "sync-token",
                     expiresAt: Date(timeIntervalSinceNow: 3600),
                     refreshToken: "sync-refresh-token")
@@ -510,7 +492,7 @@ struct ClaudeOAuthCredentialsStoreNeverPromptCacheTests {
             domain: domain,
             key: key,
             lockURL: lockURL)
-        store.markPending()
+        store.markPending(profileIdentifier: "fixture-profile")
 
         let childRead = try self.runDefaults(["read", domain, key])
         #expect(childRead.status == 0)
@@ -524,15 +506,15 @@ struct ClaudeOAuthCredentialsStoreNeverPromptCacheTests {
         #expect(childWrite.status == 0)
         #expect(store.isPending)
 
-        store.withCacheTransaction { pending in
+        store.withCacheTransaction(profileIdentifier: "fixture-profile") { pending in
             pending = false
         }
         let childReadAfterResolution = try self.runDefaults(["read", domain, key])
         #expect(childReadAfterResolution.status != 0)
     }
 
-    @Test
-    func `newer tombstone survives an older cache transaction`() throws {
+    @Test(arguments: [false, true])
+    func `newer tombstone survives an older cache transaction`(initiallyPending: Bool) throws {
         let domain = "ClaudeOAuthPendingCacheRaceTests.\(UUID().uuidString)"
         let key = "pending"
         let tempDirectory = FileManager.default.temporaryDirectory
@@ -549,16 +531,17 @@ struct ClaudeOAuthCredentialsStoreNeverPromptCacheTests {
             domain: domain,
             key: key,
             lockURL: lockURL)
-        store.markPending()
+        if initiallyPending { store.markPending(profileIdentifier: "fixture-profile") }
 
         let newerGeneration = UUID().uuidString
         var childWriteStatus: Int32?
-        store.withCacheTransaction { pending in
+        let committed = store.withCacheTransaction(profileIdentifier: "fixture-profile") { pending in
             childWriteStatus = try? self.runDefaults(["write", domain, key, newerGeneration]).status
             pending = false
         }
         userDefaults.synchronize()
 
+        #expect(!committed)
         #expect(childWriteStatus == 0)
         #expect(userDefaults.string(forKey: key) == newerGeneration)
         #expect(store.isPending)
@@ -584,7 +567,7 @@ struct ClaudeOAuthCredentialsStoreNeverPromptCacheTests {
             key: key,
             lockURL: tempDirectory.appendingPathComponent("cache.lock"))
         #expect(store.isPending)
-        store.withCacheTransaction { pending in
+        store.withCacheTransaction(profileIdentifier: "fixture-profile") { pending in
             pending = false
         }
         #expect(!store.isPending)
@@ -611,13 +594,13 @@ struct ClaudeOAuthCredentialsStoreNeverPromptCacheTests {
             key: key,
             lockURL: nonDirectoryURL.appendingPathComponent("cache.lock"))
         var operationCalled = false
-        store.withCacheTransaction { _ in
+        store.withCacheTransaction(profileIdentifier: "fixture-profile") { _ in
             operationCalled = true
         }
         userDefaults.synchronize()
 
         #expect(!operationCalled)
-        #expect(userDefaults.string(forKey: key) != nil)
+        #expect(store.isPending(profileIdentifier: "fixture-profile"))
         #expect(store.isPending)
     }
 
@@ -626,7 +609,7 @@ struct ClaudeOAuthCredentialsStoreNeverPromptCacheTests {
         try self.withTestState { state in
             try self.withCredentialsFile(data: nil) { _ in
                 self.seedCache(state, accessToken: "cached-token")
-                let securityData = self.makeCredentialsData(
+                let securityData = ClaudeCredentialTestFixture.data(
                     accessToken: "security-cli-token",
                     expiresAt: Date(timeIntervalSinceNow: 3600),
                     refreshToken: "security-cli-refresh-token")

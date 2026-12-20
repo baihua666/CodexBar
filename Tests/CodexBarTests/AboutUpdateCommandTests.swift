@@ -6,20 +6,26 @@ import XCTest
 @MainActor
 final class AboutUpdateCommandTests: XCTestCase {
     func test_homebrewButtonCopiesOnlyCommandThroughDeferredWriter() throws {
-        let updater = DisabledUpdaterController.homebrew()
+        for command in ["brew upgrade --cask homebrew/cask/codexbar", "brew upgrade --cask steipete/tap/codexbar"] {
+            try self.assertCopy(command: command)
+        }
+    }
+
+    private func assertCopy(command: String) throws {
         let probe = AboutCopyTriggerProbe()
         defer {
             probe.press = nil
             probe.pendingWrite = nil
         }
         let row = try AboutUpdatesUnavailableView(
-            reason: XCTUnwrap(updater.unavailableReason),
-            command: updater.manualUpdateCommand,
-            copyAction: { text in
+            reason: L("Managed by Homebrew"),
+            command: command,
+            copyAction: { text, completion in
                 MenuPasteboardCopy.perform(
                     text,
                     scheduler: { probe.pendingWrite = $0 },
-                    writer: { probe.writes.append($0) })
+                    writer: { probe.writes.append($0) },
+                    completion: { completion(true) })
             })
             .buttonStyle(AboutCopyTriggerStyle(probe: probe))
         try self.withHostedRow(row) {
@@ -30,7 +36,7 @@ final class AboutUpdateCommandTests: XCTestCase {
             let write = try XCTUnwrap(probe.pendingWrite)
             probe.pendingWrite = nil
             write()
-            XCTAssertEqual(probe.writes, ["brew upgrade --cask steipete/tap/codexbar"])
+            XCTAssertEqual(probe.writes, [command])
         }
     }
 
@@ -40,8 +46,10 @@ final class AboutUpdateCommandTests: XCTestCase {
         defer { probe.press = nil }
         let row = try AboutUpdatesUnavailableView(
             reason: XCTUnwrap(updater.unavailableReason),
-            command: updater.manualUpdateCommand,
-            copyAction: { probe.writes.append($0) })
+            copyAction: { text, completion in
+                probe.writes.append(text)
+                completion(true)
+            })
             .buttonStyle(AboutCopyTriggerStyle(probe: probe))
         self.withHostedRow(row) {
             XCTAssertNil(probe.press)

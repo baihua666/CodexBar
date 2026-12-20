@@ -23,17 +23,18 @@ struct SpendDashboardPublicationTests {
         // the wait deadline even though the observation semantics are unchanged.
         let isolatedCodexHome = FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString, isDirectory: true)
-        settings._test_codexReconciliationEnvironment = ["CODEX_HOME": isolatedCodexHome.path]
+        let environment = ["CODEX_HOME": isolatedCodexHome.path]
+        settings._test_codexReconciliationEnvironment = environment
         defer {
             settings._test_codexReconciliationEnvironment = nil
             try? FileManager.default.removeItem(at: isolatedCodexHome)
         }
         let store = UsageStore(
-            fetcher: UsageFetcher(environment: [:]),
+            fetcher: UsageFetcher(environment: environment),
             browserDetection: BrowserDetection(cacheTTL: 0),
             settings: settings,
             startupBehavior: .testing,
-            environmentBase: [:])
+            environmentBase: environment)
         // Provider-specific by design: claude stays enabled so ownership fingerprints cover an
         // independent provider, but its refresh is pinned to one confirmed-empty publication so the
         // source-revision baseline cannot depend on live network behavior or repeat refreshes.
@@ -140,7 +141,8 @@ struct SpendDashboardPublicationTests {
         let profileHome = CodexCredentialFixtures.root
             .appendingPathComponent(UUID().uuidString, isDirectory: true)
         try Self.writeCodexAuthFile(homeURL: profileHome)
-        settings._test_codexReconciliationEnvironment = ["CODEX_HOME": missingLiveHome.path]
+        let environment = ["CODEX_HOME": missingLiveHome.path]
+        settings._test_codexReconciliationEnvironment = environment
         settings.updateProviderConfig(provider: .codex) { config in
             config.codexProfileHomePaths = [profileHome.path]
             config.codexActiveSource = .profileHome(path: profileHome.path)
@@ -150,11 +152,11 @@ struct SpendDashboardPublicationTests {
             try? FileManager.default.removeItem(at: profileHome)
         }
         let store = UsageStore(
-            fetcher: UsageFetcher(environment: [:]),
+            fetcher: UsageFetcher(environment: environment),
             browserDetection: BrowserDetection(cacheTTL: 0),
             settings: settings,
             startupBehavior: .testing,
-            environmentBase: [:])
+            environmentBase: environment)
         var statusLoadCount = 0
         store._test_spendDashboardCodexCostCatchUpStatusOverride = { _ in
             statusLoadCount += 1
@@ -330,15 +332,17 @@ struct SpendDashboardPublicationTests {
         #expect(unreadable.state == .unavailable)
     }
 
-    @Test
-    func `confirmed empty subscription completes the subtotal without adding spend`() {
+    @Test(arguments: [false, true])
+    func `confirmed empty and unpriced subscriptions retain distinct subtotal coverage`(unpriced: Bool) {
+        var inputs = [Self.input(id: "openai", provider: .openai, cost: 7)]
+        if unpriced { inputs.append(Self.input(id: "claude", provider: .claude, cost: nil)) }
         let publication = SpendDashboardPublication(
             revision: 1,
             generation: 1,
             configuration: nil,
             loadedAt: Self.now,
             isRefreshing: false,
-            inputs: [Self.input(id: "openai", provider: .openai, cost: 7)],
+            inputs: inputs,
             sources: [
                 SpendSourcePublication(
                     id: "openai",
@@ -351,7 +355,7 @@ struct SpendDashboardPublicationTests {
                     provider: .claude,
                     displayName: "Claude",
                     role: .subscription,
-                    state: .confirmedEmpty),
+                    state: unpriced ? .available : .confirmedEmpty),
             ])
         let scope: Set<UsageProvider> = [.openai, .claude]
         let model = publication.model(
@@ -366,52 +370,9 @@ struct SpendDashboardPublicationTests {
             knownCostProviderCount: publication.knownCostSubscriptionCount(model: model, providerScope: scope),
             knownTokenProviderCount: publication.knownTokenSubscriptionCount(model: model, providerScope: scope))
 
-        #expect(summary.providerCoverageText == "1 of 2 subscriptions have spend")
-        #expect(!summary.isPartial)
-        #expect(summary.primarySpendText == "$7.00")
-    }
-
-    @Test
-    func `available unpriced source keeps cost subtotal partial`() {
-        let publication = SpendDashboardPublication(
-            revision: 1,
-            generation: 1,
-            configuration: nil,
-            loadedAt: Self.now,
-            isRefreshing: false,
-            inputs: [
-                Self.input(id: "openai", provider: .openai, cost: 7),
-                Self.input(id: "claude", provider: .claude, cost: nil),
-            ],
-            sources: [
-                SpendSourcePublication(
-                    id: "openai",
-                    provider: .openai,
-                    displayName: "OpenAI",
-                    role: .subscription,
-                    state: .available),
-                SpendSourcePublication(
-                    id: "claude",
-                    provider: .claude,
-                    displayName: "Claude",
-                    role: .subscription,
-                    state: .available),
-            ])
-        let scope: Set<UsageProvider> = [.openai, .claude]
-        let model = publication.model(
-            requestedDays: 30,
-            now: Self.now,
-            calendar: Self.calendar,
-            preferredCurrencyCode: "USD",
-            providerScope: scope)
-        let summary = OverviewSpendSummary(
-            model: model,
-            providerCount: publication.subscriptionCount(providerScope: scope),
-            knownCostProviderCount: publication.knownCostSubscriptionCount(model: model, providerScope: scope),
-            knownTokenProviderCount: publication.knownTokenSubscriptionCount(model: model, providerScope: scope))
-
-        #expect(summary.isPartial)
-        #expect(summary.primarySpendText == "~$7.00")
+        if !unpriced { #expect(summary.providerCoverageText == "1 of 2 subscriptions have spend") }
+        #expect(summary.isPartial == unpriced)
+        #expect(summary.primarySpendText == (unpriced ? "~$7.00" : "$7.00"))
     }
 
     @Test

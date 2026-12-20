@@ -44,6 +44,21 @@ struct KeychainPromptSafetyAuditTests {
     }
 
     @Test
+    func `live Claude fetch gates the provider and raw diagnostic subprocess`() throws {
+        let source = try Self.readRepoFile("Tests/CodexBarTests/ClaudeUsageTests.swift")
+        let start = try #require(source.range(of: "func `live claude fetch PTY`()"))
+        let end = try #require(source.range(of: "private static func captureClaudeUsageRaw("))
+        let liveTest = source[start.lowerBound..<end.lowerBound]
+        let gate = try #require(liveTest.range(of:
+            "guard Self.allowsLiveClaudeFetch(environment: ProcessInfo.processInfo.environment) else"))
+        let fetch = try #require(liveTest.range(of: "let fetcher = ClaudeUsageFetcher("))
+        let diagnostic = try #require(liveTest.range(of: "Self.captureClaudeUsageRaw("))
+
+        #expect(gate.upperBound < fetch.lowerBound)
+        #expect(gate.upperBound < diagnostic.lowerBound)
+    }
+
+    @Test
     func `interactive keychain prompt test paths use test doubles`() throws {
         let promptLiteral = "allowKeychainPrompt: true"
         let testFiles = try Self.swiftTestFiles(excludingSelf: true)
@@ -184,7 +199,8 @@ struct KeychainPromptSafetyAuditTests {
             "Sources/CodexBarCore/KeychainCacheStore.swift",
             // Audited 2026-08-02: resolves only read-only ACL inspection functions
             // (SecKeychainItemCopyAccess, SecAccessCopyMatchingACLList, SecACLCopyContents,
-            // SecTrustedApplicationValidateWithPath); attributes-only, cannot prompt (#2528).
+            // SecTrustedApplicationValidateWithPath, SecTrustedApplicationCopyExternalRepresentation);
+            // attributes-only, cannot prompt (#2528, #3837).
             "Sources/CodexBarCore/KeychainAccessPreflight.swift",
             "Sources/CodexBarCore/KeychainNoUIQuery.swift",
             "Sources/CodexBarCore/KeychainSecurity.swift",
@@ -251,6 +267,8 @@ struct KeychainPromptSafetyAuditTests {
             "withKeychainAccessOverrideForTesting(true)",
             "withSecurityCLIReadOverrideForTesting",
             "KeychainAccessPreflight.withCheckGenericPasswordOverrideForTesting",
+            // ClaudeOAuthPartitionTests' fixture overrides SecItemCopyMatching with synthetic results.
+            "self.withFixture(reads:",
         ]
         return helperNames.contains { helperName in
             self.hasOpenScope(containing: helperName, lines: lines, before: oneBasedLineNumber)

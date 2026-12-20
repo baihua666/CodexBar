@@ -2,7 +2,8 @@ import Foundation
 
 enum PiSessionCostCacheIO {
     /// Artifact schema version. Pricing changes are tracked separately by `pricingKey`.
-    private static let artifactVersion = 8
+    /// v10 adds per-session project, title and last-reply metadata, which requires one full reparse.
+    static let artifactVersion = 10
 
     private static func defaultCacheRoot() -> URL {
         let root = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first!
@@ -39,6 +40,7 @@ enum PiSessionCostCacheIO {
         var cache = cache
         cache.timeZoneIdentifier = calendar.timeZone.identifier
         guard let data = try? JSONEncoder().encode(cache) else { return }
+        // Write at the final path: FileManager replacement can lose the destination on Linux.
         try? data.write(to: url, options: [.atomic])
     }
 }
@@ -50,42 +52,82 @@ struct PiSessionCostCache: Codable {
     var scanUntilKey: String?
     var timeZoneIdentifier: String?
     var pricingKey: String?
+    var sessionRootsFingerprint: String?
     var daysByProvider: [String: [String: [String: PiPackedUsage]]] = [:]
+    /// Deduped usage per session key; written only by the rebuild that writes `daysByProvider`.
+    var sessions: [String: PiSessionUsage] = [:]
     var files: [String: PiSessionFileUsage] = [:]
 
-    init(version: Int = 8) {
+    init(version: Int = PiSessionCostCacheIO.artifactVersion) {
         self.version = version
     }
+}
+
+struct PiSessionUsage: Codable, Equatable {
+    var projectPath: String?
+    /// Pi `--…--` project folder name, kept only when the header has no usable `cwd`.
+    var projectSlug: String?
+    var title: String?
+    var lastActivityUnixMs: Int64
+    var contributions: [String: [String: [String: PiPackedUsage]]]
 }
 
 struct PiSessionFileUsage: Codable {
     var mtimeUnixMs: Int64
     var size: Int64
     var parsedBytes: Int64
+    var fileIdentity: String?
     var sessionID: String?
+    var projectPath: String?
+    var title: String?
     var lastModelContext: PiModelContext?
+    /// Newest assistant reply in the scan window; nil in early v10 artifacts or when no reply has a timestamp.
+    var lastAssistantUnixMs: Int64?
     var contributions: [String: [String: [String: PiPackedUsage]]]
     var unkeyedContributions: [String: [String: [String: PiPackedUsage]]]
     var entryUsages: [String: PiSessionEntryUsage]
+    var unsupportedAssistantDayKeys: Set<String>
+    var hasUndatedUnsupportedAssistant: Bool
 
     init(
         mtimeUnixMs: Int64,
         size: Int64,
         parsedBytes: Int64,
+        fileIdentity: String? = nil,
         sessionID: String? = nil,
+        projectPath: String? = nil,
+        title: String? = nil,
         lastModelContext: PiModelContext?,
+        lastAssistantUnixMs: Int64? = nil,
         contributions: [String: [String: [String: PiPackedUsage]]],
         unkeyedContributions: [String: [String: [String: PiPackedUsage]]] = [:],
-        entryUsages: [String: PiSessionEntryUsage] = [:])
+        entryUsages: [String: PiSessionEntryUsage] = [:],
+        unsupportedAssistantDayKeys: Set<String> = [],
+        hasUndatedUnsupportedAssistant: Bool = false)
     {
         self.mtimeUnixMs = mtimeUnixMs
         self.size = size
         self.parsedBytes = parsedBytes
+        self.fileIdentity = fileIdentity
         self.sessionID = sessionID
+        self.projectPath = projectPath
+        self.title = title
         self.lastModelContext = lastModelContext
+        self.lastAssistantUnixMs = lastAssistantUnixMs
         self.contributions = contributions
         self.unkeyedContributions = unkeyedContributions
         self.entryUsages = entryUsages
+        self.unsupportedAssistantDayKeys = unsupportedAssistantDayKeys
+        self.hasUndatedUnsupportedAssistant = hasUndatedUnsupportedAssistant
+    }
+
+    var requiresFullReparseOnChange: Bool {
+        self.hasUndatedUnsupportedAssistant || !self.unsupportedAssistantDayKeys.isEmpty ||
+            self.contributions.values.contains { days in
+                days.values.contains { models in
+                    models.values.contains { ($0.usageSampleCount ?? 0) > $0.costSampleCount }
+                }
+            }
     }
 }
 
@@ -99,6 +141,7 @@ struct PiSessionEntryUsage: Codable, Equatable {
 struct PiModelContext: Codable, Equatable {
     var providerRawValue: String
     var modelName: String
+    var isUnsupportedBackend: Bool = false
 }
 
 struct PiPackedUsage: Codable, Equatable {

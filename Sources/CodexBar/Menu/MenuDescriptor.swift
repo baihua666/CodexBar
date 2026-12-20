@@ -1,0 +1,386 @@
+import CodexBarCore
+import Foundation
+
+@MainActor
+struct MenuDescriptor {
+    struct SubmenuItem: Equatable {
+        let title: String
+        let action: MenuAction?
+        let isEnabled: Bool
+        let isChecked: Bool
+
+        init(title: String, action: MenuAction?, isEnabled: Bool = true, isChecked: Bool = false) {
+            self.title = title
+            self.action = action
+            self.isEnabled = isEnabled
+            self.isChecked = isChecked
+        }
+    }
+
+    struct Section {
+        var entries: [Entry]
+    }
+
+    enum Entry {
+        case text(String, TextStyle)
+        case action(String, MenuAction)
+        case unavailable(String, String?)
+        case submenu(String, String?, [SubmenuItem])
+        case divider
+
+        var isActionable: Bool {
+            switch self {
+            case .action, .submenu, .unavailable: true
+            case .text, .divider: false
+            }
+        }
+    }
+
+    enum MenuActionSystemImage: String {
+        case installUpdate = "arrow.down.circle"
+        case checkForUpdates = "arrow.triangle.2.circlepath.circle"
+        case refresh = "arrow.clockwise"
+        case dashboard = "chart.xyaxis.line"
+        case statusPage = "waveform.path.ecg"
+        case changelog = "list.bullet.rectangle"
+        case addAccount = "plus"
+        case systemAccount = "person.crop.circle"
+        case workspaces = "folder"
+        case liveUsage = "chart.bar.xaxis"
+        case switchAccount = "key"
+        case openTerminal = "terminal"
+        case loginToProvider = "arrow.right.square"
+        case settings = "gearshape"
+        case about = "info.circle"
+        case quit = "xmark.rectangle"
+        case copyError = "doc.on.doc"
+    }
+
+    enum TextStyle {
+        case headline
+        case primary
+        case secondary
+    }
+
+    enum MenuAction: Equatable {
+        case installUpdate
+        case checkForUpdates
+        case refresh
+        case refreshAugmentSession
+        case dashboard
+        case statusPage
+        case changelog
+        case addCodexAccount
+        case requestCodexSystemPromotion(UUID)
+        case addProviderAccount(UsageProvider)
+        case switchAccount(UsageProvider)
+        case openTerminal(command: String)
+        case loginToProvider(url: String)
+        case openCodexWorkspaces
+        case openOpenAILiveUsage
+        case settings
+        case providerSettings(UsageProvider)
+        case about
+        case quit
+        case copyError(String)
+        case focusAgentSession(AgentSession, remoteHost: String?)
+    }
+
+    var sections: [Section]
+
+    static func build(
+        provider: UsageProvider?,
+        store: UsageStore,
+        account _: AccountInfo,
+        managedCodexAccountCoordinator: ManagedCodexAccountCoordinator? = nil,
+        codexAccountPromotionCoordinator: CodexAccountPromotionCoordinator? = nil,
+        updateReady: Bool,
+        availableUpdateVersion: String? = nil,
+        isInstallingUpdate: Bool = false,
+        canCheckForUpdates: Bool = false,
+        versionText: String = AppVersion.shortVersion,
+        includeContextualActions: Bool = true,
+        pluginDashboardAvailable: Bool = false,
+        codexWorkspacesMenuEnabled: Bool = false,
+        agentSessionsEnabled: Bool = false,
+        agentSessionLabelStyle: AgentSessionLabelStyle = .project,
+        agentSessionsHideUnreachableHosts: Bool = false,
+        localAgentSessions: [AgentSession] = [],
+        remoteAgentHosts: [RemoteSessionHostResult] = [],
+        now: Date = Date()) -> MenuDescriptor
+    {
+        // Standalone text sections are discarded by the renderer; rich cards own usage and identity.
+        var sections: [Section] = []
+
+        if includeContextualActions {
+            let codexActionContext = CodexActionContext(
+                managedAccountCoordinator: managedCodexAccountCoordinator,
+                accountPromotionCoordinator: codexAccountPromotionCoordinator,
+                workspacesMenuEnabled: codexWorkspacesMenuEnabled)
+            let actions = Self.actionsSection(
+                for: provider,
+                store: store,
+                codexActionContext: codexActionContext)
+            if !actions.entries.isEmpty {
+                sections.append(actions)
+            }
+        } else if pluginDashboardAvailable {
+            sections.append(Section(entries: [.action(L("Usage Dashboard"), .dashboard)]))
+        }
+        if agentSessionsEnabled {
+            sections.append(Self.agentSessionsSection(
+                localSessions: localAgentSessions,
+                remoteHosts: remoteAgentHosts,
+                labelStyle: agentSessionLabelStyle,
+                hideUnreachableHosts: agentSessionsHideUnreachableHosts,
+                now: now))
+        }
+        sections.append(Self.metaSection(
+            updateReady: updateReady,
+            availableUpdateVersion: availableUpdateVersion,
+            isInstallingUpdate: isInstallingUpdate,
+            canCheckForUpdates: canCheckForUpdates,
+            versionText: versionText))
+
+        return MenuDescriptor(sections: sections)
+    }
+
+    static func agentSessionsSection(
+        localSessions: [AgentSession],
+        remoteHosts: [RemoteSessionHostResult],
+        labelStyle: AgentSessionLabelStyle = .project,
+        hideUnreachableHosts: Bool = false,
+        now: Date = Date()) -> Section
+    {
+        let visibleRemoteHosts = hideUnreachableHosts ? remoteHosts.filter(\.isReachable) : remoteHosts
+        let totalCount = localSessions.count + visibleRemoteHosts.reduce(0) { $0 + $1.sessions.count }
+        var entries: [Entry] = [.text("Agent Sessions (\(totalCount))", .headline)]
+
+        for session in localSessions {
+            entries.append(.action(
+                self.agentSessionRowTitle(session, labelStyle: labelStyle, now: now),
+                .focusAgentSession(session, remoteHost: nil)))
+        }
+        for remoteHost in visibleRemoteHosts {
+            if let error = remoteHost.error {
+                entries.append(.unavailable("\(remoteHost.host) — unreachable", error))
+                continue
+            }
+            entries.append(.text("\(remoteHost.host) — \(remoteHost.sessions.count)", .secondary))
+            for session in remoteHost.sessions {
+                entries.append(.action(
+                    self.agentSessionRowTitle(session, labelStyle: labelStyle, now: now),
+                    .focusAgentSession(session, remoteHost: remoteHost.host)))
+            }
+        }
+        if totalCount == 0 {
+            entries.append(.unavailable("No agent sessions found", nil))
+        }
+        return Section(entries: entries)
+    }
+
+    private static func agentSessionRowTitle(
+        _ session: AgentSession,
+        labelStyle: AgentSessionLabelStyle,
+        now: Date) -> String
+    {
+        let state = session.state == .active ? "●" : "○"
+        let providerGlyph = switch session.provider {
+        case .codex: "⌘"
+        case .claude: "✦"
+        case .pi: "π"
+        }
+        let label = labelStyle.label(for: session)
+        let providerTag = session.dialect?.rawValue ?? session.provider.rawValue
+        return "\(state) \(providerGlyph) \(label) — \(providerTag) · " +
+            "\(session.source.rawValue) · \(self.agentSessionAge(session, now: now))"
+    }
+
+    private static func agentSessionAge(_ session: AgentSession, now: Date) -> String {
+        guard let activity = session.lastActivityAt ?? session.startedAt else { return "now" }
+        let seconds = max(0, Int(now.timeIntervalSince(activity)))
+        if seconds < 60 {
+            return "\(seconds)s"
+        }
+        if seconds < 3600 {
+            return "\(seconds / 60)m"
+        }
+        if seconds < 86400 {
+            return "\(seconds / 3600)h"
+        }
+        return "\(seconds / 86400)d"
+    }
+
+    private struct CodexActionContext {
+        let managedAccountCoordinator: ManagedCodexAccountCoordinator?
+        let accountPromotionCoordinator: CodexAccountPromotionCoordinator?
+        let workspacesMenuEnabled: Bool
+    }
+
+    private static func actionsSection(
+        for provider: UsageProvider?,
+        store: UsageStore,
+        codexActionContext: CodexActionContext) -> Section
+    {
+        guard let target = provider ?? store.enabledFirstPartyProviders().first else { return Section(entries: []) }
+        var entries: [Entry] = []
+        let metadata = store.metadata(for: target)
+        let account = store.accountInfo(for: target)
+        let implementation = ProviderCatalog.implementation(for: target)
+        if let implementation, implementation.supportsLoginFlow {
+            let hasAccount = self.hasAccount(for: target, store: store, account: account)
+            let loginContext = ProviderMenuLoginContext(
+                provider: target,
+                store: store,
+                settings: store.settings,
+                account: account,
+                hasAccount: hasAccount)
+            if let override = implementation.loginMenuAction(context: loginContext) {
+                entries.append(.action(override.label, override.action))
+            } else {
+                let loginAction = self.switchAccountTarget(for: provider, store: store)
+                let accountLabel = hasAccount ? L("Switch Account...") : L("Add Account...")
+                entries.append(.action(accountLabel, loginAction))
+            }
+        }
+
+        let actionContext = ProviderMenuActionContext(
+            provider: target,
+            store: store,
+            settings: store.settings,
+            account: account,
+            managedCodexAccountCoordinator: codexActionContext.managedAccountCoordinator,
+            codexAccountPromotionCoordinator: codexActionContext.accountPromotionCoordinator,
+            codexWorkspacesMenuEnabled: codexActionContext.workspacesMenuEnabled)
+        implementation?.appendActionMenuEntries(context: actionContext, entries: &entries)
+
+        if metadata.dashboardURL != nil {
+            entries.append(.action(L("Usage Dashboard"), .dashboard))
+        }
+        if metadata.statusPageURL != nil || metadata.statusLinkURL != nil {
+            entries.append(.action(L("Status Page"), .statusPage))
+        }
+        if store.settings.providerChangelogLinksEnabled, metadata.changelogURL != nil {
+            entries.append(.action(L("Changelog"), .changelog))
+        }
+
+        if let statusLine = self.statusLine(for: target, store: store) {
+            entries.append(.text(statusLine, .secondary))
+        }
+
+        return Section(entries: entries)
+    }
+
+    static func metaSection(
+        updateReady: Bool,
+        availableUpdateVersion: String? = nil,
+        isInstallingUpdate: Bool = false,
+        canCheckForUpdates: Bool = false,
+        versionText: String = AppVersion.shortVersion) -> Section
+    {
+        var entries: [Entry] = []
+        if updateReady {
+            entries.append(.action(L("Update ready, restart now?"), .installUpdate))
+        } else if isInstallingUpdate {
+            entries.append(.text(L("Updating with Homebrew…"), .secondary))
+        } else if let availableUpdateVersion {
+            entries.append(.action(String(format: L("Update to %@"), availableUpdateVersion), .installUpdate))
+        } else if canCheckForUpdates {
+            entries.append(.action(L("Check for Updates…"), .checkForUpdates))
+        }
+        let aboutLabel = L("About CodexBar") + (versionText.isEmpty ? "" : " (v\(versionText))")
+        entries.append(contentsOf: [
+            .action(L("Refresh"), .refresh),
+            .action(L("Settings..."), .settings),
+            .action(aboutLabel, .about),
+            .action(L("Quit"), .quit),
+        ])
+        return Section(entries: entries)
+    }
+
+    private static func statusLine(for target: UsageProvider, store: UsageStore) -> String? {
+        guard let status = store.status(for: target),
+              status.indicator != .none else { return nil }
+
+        let description = status.description?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let label = description?.isEmpty == false ? description! : status.indicator.label
+        if let updated = status.updatedAt {
+            let freshness = UsageFormatter.updatedString(from: updated)
+            return "\(label) — \(freshness)"
+        }
+        return label
+    }
+
+    private static func switchAccountTarget(for provider: UsageProvider?, store: UsageStore) -> MenuAction {
+        if let provider {
+            return .switchAccount(provider)
+        }
+        if let enabled = store.enabledFirstPartyProviders().first {
+            return .switchAccount(enabled)
+        }
+        return .switchAccount(.codex)
+    }
+
+    private static func hasAccount(for provider: UsageProvider?, store: UsageStore, account: AccountInfo) -> Bool {
+        let target = provider ?? store.enabledFirstPartyProviders().first ?? .codex
+        let snapshot = store.snapshot(for: target.instanceID)
+        if let email = snapshot?.accountEmail(for: target),
+           !email.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        {
+            return true
+        }
+        if target == .claude,
+           snapshot?.identity(for: .claude) != nil,
+           snapshot?.hasRateLimitWindows == true
+        {
+            return true
+        }
+        // CLI quota reads can succeed without identity. Retained history or failed refreshes do not prove this.
+        if target == .claude,
+           snapshot?.hasRateLimitWindows == true,
+           store.error(for: .claude) == nil,
+           store.lastSourceLabels[.claude] == "claude",
+           let attempt = store.fetchAttempts(for: .claude).last,
+           attempt.kind == .cli,
+           attempt.wasAvailable,
+           attempt.errorDescription == nil
+        {
+            return true
+        }
+        let metadata = store.metadata(for: target)
+        if metadata.usesAccountFallback,
+           let fallback = account.email?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !fallback.isEmpty
+        {
+            return true
+        }
+        return false
+    }
+}
+
+extension MenuDescriptor.MenuAction {
+    var systemImageName: String? {
+        switch self {
+        case .installUpdate: MenuDescriptor.MenuActionSystemImage.installUpdate.rawValue
+        case .checkForUpdates: MenuDescriptor.MenuActionSystemImage.checkForUpdates.rawValue
+        case .settings, .providerSettings: MenuDescriptor.MenuActionSystemImage.settings.rawValue
+        case .about: MenuDescriptor.MenuActionSystemImage.about.rawValue
+        case .quit: MenuDescriptor.MenuActionSystemImage.quit.rawValue
+        case .refresh, .refreshAugmentSession: MenuDescriptor.MenuActionSystemImage.refresh.rawValue
+        case .dashboard: MenuDescriptor.MenuActionSystemImage.dashboard.rawValue
+        case .statusPage: MenuDescriptor.MenuActionSystemImage.statusPage.rawValue
+        case .changelog: MenuDescriptor.MenuActionSystemImage.changelog.rawValue
+        case .addCodexAccount, .addProviderAccount: MenuDescriptor.MenuActionSystemImage.addAccount.rawValue
+        case .requestCodexSystemPromotion:
+            nil
+        case .switchAccount: MenuDescriptor.MenuActionSystemImage.switchAccount.rawValue
+        case .openTerminal: MenuDescriptor.MenuActionSystemImage.openTerminal.rawValue
+        case .loginToProvider: MenuDescriptor.MenuActionSystemImage.loginToProvider.rawValue
+        case .openCodexWorkspaces: MenuDescriptor.MenuActionSystemImage.workspaces.rawValue
+        case .openOpenAILiveUsage: MenuDescriptor.MenuActionSystemImage.liveUsage.rawValue
+        case .copyError: MenuDescriptor.MenuActionSystemImage.copyError.rawValue
+        case .focusAgentSession:
+            nil
+        }
+    }
+}

@@ -46,6 +46,45 @@ struct OpenCodeGoEstimatedPaceTests {
     }
 
     @Test
+    func `menu bar percentages disclose local estimates`() {
+        let settings = testSettingsStore(
+            suiteName: "OpenCodeGoEstimatedPaceTests-marker", config: testConfigWithAllProvidersDisabled())
+        let store = UsageStore(
+            fetcher: UsageFetcher(environment: [:]),
+            browserDetection: BrowserDetection(cacheTTL: 0),
+            settings: settings,
+            startupBehavior: .testing,
+            environmentBase: [:])
+        let layout = MenuBarLayout(lines: [[.percent(window: .automatic), .space, .lanePercent(lane: .tertiary)]])
+        let preview = MenuBarLayoutPreview(layout: layout, provider: .opencodego, settings: settings, store: store)
+        let renderer = MenuBarLayoutRenderer()
+        let options = MenuBarLayoutRenderOptions(
+            size: .regular,
+            highContrast: false,
+            showUsed: false,
+            conditionals: [],
+            appearanceName: "aqua",
+            isDebugApp: false,
+            now: OpenCodeGoPaceTestSupport.now)
+        let estimated = renderer.render(
+            layout: layout,
+            data: preview.liveData(
+                provider: .opencodego,
+                snapshot: OpenCodeGoPaceTestSupport.snapshot(confidence: .estimated)),
+            icon: nil,
+            options: options)
+        #expect(estimated.attributedTitle.string == "M ~95% ~95%")
+        let exact = renderer.render(
+            layout: layout,
+            data: preview.liveData(
+                provider: .opencodego,
+                snapshot: OpenCodeGoPaceTestSupport.snapshot(confidence: .exact)),
+            icon: nil,
+            options: options)
+        #expect(exact.attributedTitle.string == "M 95% 95%")
+    }
+
+    @Test
     func `encoded local usage omits pace but keeps confidence and reset windows`() throws {
         let snapshot = OpenCodeGoPaceTestSupport.snapshot(confidence: .estimated, now: Date())
         let payload = ProviderPayload(
@@ -120,7 +159,7 @@ struct OpenCodeGoEstimatedPaceTests {
         if !expectedPace {
             for mode in [MenuBarDisplayMode.pace, .both] {
                 #expect(MenuBarDisplayText.displayText(
-                    mode: mode, percentWindow: window, pace: pace, showUsed: false) == "96%")
+                    mode: mode, percentWindow: window, pace: pace, showUsed: false, estimated: true) == "~96%")
             }
         }
         #expect(store.weeklyPace(
@@ -135,35 +174,6 @@ struct OpenCodeGoEstimatedPaceTests {
             #expect(capability.allowsPace(dataConfidence: .unknown))
             #expect(capability.allowsPace(dataConfidence: .exact))
         }
-    }
-
-    @Test(arguments: [UsageDataConfidence.estimated, .unknown, .exact])
-    func `legacy menu omits estimate forecasts without hiding quota rows`(confidence: UsageDataConfidence) {
-        let settings = testSettingsStore(
-            suiteName: "OpenCodeGoEstimatedPaceTests-legacy-\(confidence)",
-            config: testConfigWithAllProvidersDisabled())
-        settings.paceVisible = true
-        let store = UsageStore(
-            fetcher: UsageFetcher(environment: [:]),
-            browserDetection: BrowserDetection(cacheTTL: 0),
-            settings: settings,
-            startupBehavior: .testing,
-            environmentBase: [:])
-        store._setSnapshotForTesting(
-            OpenCodeGoPaceTestSupport.snapshot(confidence: confidence, now: Date()), provider: .opencodego)
-        let menu = MenuDescriptor.build(
-            provider: .opencodego,
-            store: store,
-            settings: settings,
-            account: AccountInfo(email: nil, plan: nil),
-            updateReady: false)
-        let texts = menu.sections.flatMap(\.entries).compactMap { entry -> String? in
-            guard case let .text(text, _) = entry else { return nil }
-            return text
-        }
-
-        #expect(texts.contains { $0.contains("Monthly") })
-        #expect(texts.contains { $0.contains("Pace:") } == (confidence != .estimated))
     }
 }
 

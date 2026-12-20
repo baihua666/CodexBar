@@ -74,7 +74,10 @@ struct OpenRouterMultiAccountTests {
             ]
         }
 
-        let snapshot = ProviderRegistry.makeSettingsSnapshot(settings: settings, tokenOverride: nil)
+        let snapshot = ProviderRegistry.makeSettingsSnapshot(
+            provider: .openrouter,
+            settings: settings,
+            tokenOverride: nil)
         let providerSettings = try #require(snapshot[OpenRouterProviderSettingsKey.self])
 
         #expect(providerSettings.managementAPIKey == "fixture-management-key")
@@ -97,7 +100,7 @@ struct OpenRouterMultiAccountTests {
         let settings = Self.makeSettings(suite: "OpenRouterMultiAccountTests-settings")
         let store = try Self.makeStore(settings: settings)
         let descriptor = try #require(
-            ProvidersPane(settings: settings, store: store)._test_tokenAccountDescriptor(for: .openrouter))
+            ProvidersPane(settings: settings, store: store).tokenAccountDescriptor(for: .openrouter))
         #expect(descriptor.provider == .openrouter)
         #expect(descriptor.title == support.title)
         #expect(descriptor.isVisible?() == true)
@@ -287,7 +290,7 @@ struct OpenRouterMultiAccountTests {
         #expect(stacked.accounts.map(\.label) == ["Personal", "Work"])
         #expect(stacked.snapshots.map(\.account.id) == accounts.map(\.id))
         let cardModels = stacked.snapshots.compactMap {
-            controller.tokenAccountMenuCardModel(for: .openrouter, accountSnapshot: $0)
+            store.tokenAccountMenuCardModel(for: .openrouter, accountSnapshot: $0)
         }
         #expect(cardModels.map(\.provider) == [.openrouter, .openrouter])
         #expect(cardModels.map(\.email) == ["Personal", "Work"])
@@ -311,7 +314,7 @@ struct OpenRouterMultiAccountTests {
                 apiKey: "decoy-token",
                 tokenAccounts: ProviderTokenAccountData(version: 1, accounts: accounts, activeIndex: 0)),
         ])
-        let parser = CommandParser(signature: CodexBarCLI._usageSignatureForTesting())
+        let parser = CommandParser(signature: CommandSignature.describe(UsageOptions()).flattened())
         let selectedValues = try parser.parse(arguments: [
             "--provider", "openrouter",
             "--account", "Work",

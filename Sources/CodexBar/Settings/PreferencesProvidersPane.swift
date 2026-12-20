@@ -1,0 +1,549 @@
+import AppKit
+import CodexBarCore
+import SwiftUI
+
+@MainActor
+enum ProviderSettingsRefreshInteraction {
+    static func perform<Result>(operation: () async -> Result) async -> Result {
+        await BrowserCookieAccessGate.withExplicitRetry {
+            await ProviderInteractionContext.$current.withValue(.userInitiated) {
+                await operation()
+            }
+        }
+    }
+}
+
+@MainActor
+struct ProvidersPane: View {
+    let provider: UsageProvider
+    @Bindable var settings: SettingsStore
+    @Bindable var store: UsageStore
+    let managedCodexAccountCoordinator: ManagedCodexAccountCoordinator
+    let codexAccountPromotionCoordinator: CodexAccountPromotionCoordinator
+    let codexAmbientLoginRunner: any CodexAmbientLoginRunning
+    let runProviderLoginFlow: @MainActor (UsageProvider) async -> Void
+    @State private var isErrorExpanded = false
+    @State private var settingsStatusTextByID: [String: String] = [:]
+    @State private var settingsLastAppActiveRunAtByID: [String: Date] = [:]
+    @State private var activeConfirmation: ProviderSettingsConfirmation?
+    @State private var codexAccountsNotice: CodexAccountsSectionNotice?
+    @State private var isAuthenticatingLiveCodexAccount = false
+
+    init(
+        // Provider-specific by design: Codex is the historical settings selection when no provider is supplied.
+        provider: UsageProvider = .codex,
+        settings: SettingsStore,
+        store: UsageStore,
+        managedCodexAccountCoordinator: ManagedCodexAccountCoordinator = ManagedCodexAccountCoordinator(),
+        codexAccountPromotionCoordinator: CodexAccountPromotionCoordinator? = nil,
+        codexAmbientLoginRunner: any CodexAmbientLoginRunning = DefaultCodexAmbientLoginRunner(),
+        runProviderLoginFlow: @escaping @MainActor (UsageProvider) async -> Void = { _ in })
+    {
+        self.provider = provider
+        self.settings = settings
+        self.store = store
+        self.managedCodexAccountCoordinator = managedCodexAccountCoordinator
+        self.codexAccountPromotionCoordinator = codexAccountPromotionCoordinator
+            ?? CodexAccountPromotionCoordinator(
+                settingsStore: settings,
+                usageStore: store,
+                managedAccountCoordinator: managedCodexAccountCoordinator)
+        self.codexAmbientLoginRunner = codexAmbientLoginRunner
+        self.runProviderLoginFlow = runProviderLoginFlow
+    }
+
+    var body: some View {
+        let implementation = ProviderCatalog.implementation(for: self.provider)
+        let context = self.makeSettingsContext(provider: self.provider)
+        let input = self.store.menuCardInput(for: self.provider, context: .settings)
+        let unfilteredModel = UsageMenuCardView.Model.make(input)
+        // Provider-specific by design: only Codex has managed OAuth account snapshots for this shared settings view.
+        let overview = self.provider == .codex ? self.store.codexAccountUsageOverview { accountIDs in
+            Task { @MainActor in
+                await ProviderSettingsRefreshInteraction.perform {
+                    await self.store.refreshCodexAccounts(accountIDs)
+                }
+            }
+        } : nil
+        let hiddenItems = self.settings.hiddenUsageItemIDs(for: self.provider)
+        // The chooser also lists globally hidden items, but usually the preview already includes them.
+        let visibilityModel = input.showOptionalCreditsAndExtraUsage
+            ? unfilteredModel
+            : UsageMenuCardView.Model.make(self.store.menuCardInput(
+                for: self.provider, context: .settings, optionalUsageOverride: true))
+        let previewItems = visibilityModel.usageItemDescriptors(
+            includingHidden: hiddenItems, hidePersonalInfo: self.settings.hidePersonalInfo)
+        let usageItems = ((overview?.usageItems ?? []) + previewItems)
+            .reduce(into: [ProviderUsageItemDescriptor]()) { items, item in
+                if !items.contains(where: { $0.id == item.id }) { items.append(item) }
+            }
+        let accounts = self.codexAccountsSectionState(for: self.provider)
+        ProviderDetailView(
+            provider: self.provider,
+            store: self.store,
+            isEnabled: self.settings.enabledBinding(
+                for: self.provider,
+                metadata: self.store.metadata(for: self.provider)),
+            subtitle: overview.map { L("%@ accounts", String($0.rows.count)) }
+                ?? self.providerSubtitle(self.provider),
+            model: unfilteredModel.applyingUsageItemVisibility(hiddenItemIDs: hiddenItems),
+            accountUsageOverview: overview,
+            usageItems: usageItems,
+            openAIWebDiagnostic: self.openAIWebDiagnostic(for: self.provider),
+            settingsPickers: implementation?.settingsPickers(context: context)
+                .filter { $0.isVisible?() ?? true } ?? [],
+            settingsToggles: self.extraSettingsToggles(for: self.provider),
+            settingsFields: implementation?.settingsFields(context: context)
+                .filter { $0.isVisible?() ?? true } ?? [],
+            settingsDirectoryLists: implementation?.settingsDirectoryLists(context: context) ?? [],
+            settingsModelLimits: implementation?.settingsModelLimits(context: context) ?? [],
+            settingsActions: implementation?.settingsActions(context: context)
+                .filter { $0.isVisible?() ?? true } ?? [],
+            settingsTokenAccounts: self.tokenAccountDescriptor(for: self.provider),
+            settingsOrganizations: implementation?.settingsOrganizations(context: context),
+            errorDisplay: self.providerErrorDisplay(self.provider),
+            isErrorExpanded: self.$isErrorExpanded,
+            onRefresh: { self.triggerRefresh(for: self.provider) },
+            supplementarySettingsContent: {
+                if let state = accounts {
+                    PreferencesCodexWarmupSection(accounts: state.visibleAccounts, coordinator: self.store.codexWarmup)
+                    CodexAccountsSectionView(
+                        state: state,
+                        setActiveVisibleAccount: { visibleAccountID in
+                            Task { @MainActor in
+                                await self.selectCodexVisibleAccount(id: visibleAccountID)
+                            }
+                        },
+                        reauthenticateAccount: { account in
+                            Task { @MainActor in
+                                await self.reauthenticateCodexAccount(account)
+                            }
+                        },
+                        removeAccount: { account in
+                            self.requestManagedCodexAccountRemoval(account)
+                        },
+                        requestSystemVisibleAccount: { visibleAccountID in
+                            Task { @MainActor in
+                                await self.requestCodexSystemVisibleAccount(id: visibleAccountID)
+                            }
+                        },
+                        addAccount: {
+                            Task { @MainActor in
+                                await self.addManagedCodexAccount()
+                            }
+                        },
+                        renameAccount: { account, name in
+                            self.settings.renameCodexAccount(account, to: name)
+                        })
+                }
+            })
+            .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+                self.runSettingsDidBecomeActiveHooks()
+            }
+            .alert(
+                self.activeConfirmation?.title ?? "",
+                isPresented: Binding(
+                    get: { self.activeConfirmation != nil },
+                    set: { isPresented in
+                        if !isPresented {
+                            self.activeConfirmation = nil
+                        }
+                    }),
+                actions: {
+                    if let active = self.activeConfirmation {
+                        Button(active.confirmTitle) {
+                            active.onConfirm()
+                            self.activeConfirmation = nil
+                        }
+                        Button(L("cancel"), role: .cancel) { self.activeConfirmation = nil }
+                    }
+                },
+                message: {
+                    if let active = self.activeConfirmation {
+                        Text(active.message)
+                    }
+                })
+    }
+
+    static func filteredProviders(
+        _ providers: [UsageProvider],
+        query: String,
+        displayName: (UsageProvider) -> String) -> [UsageProvider]
+    {
+        let words = SettingsSearch.words(in: query)
+        guard !words.isEmpty else { return providers }
+        return providers.filter { provider in
+            let descriptor = ProviderDescriptorRegistry.descriptor(for: provider)
+            let fields = [
+                displayName(provider),
+                descriptor.metadata.shortDisplayName,
+                provider.rawValue,
+                descriptor.cli.name,
+            ] + descriptor.cli.aliases
+            return SettingsSearch.matches(words: words, fields: fields)
+        }
+    }
+
+    private func triggerRefresh(for provider: UsageProvider) {
+        Task { @MainActor in
+            await ProviderSettingsRefreshInteraction.perform {
+                // Provider-specific by design: Codex account reconciliation must refresh managed profile state too.
+                if provider == .codex {
+                    await self.store.refreshCodexAccountScopedState(allowDisabled: true)
+                } else {
+                    await self.store.refreshProvider(provider, allowDisabled: true)
+                }
+            }
+        }
+    }
+
+    private func providerUsageText(_ provider: UsageProvider) -> String {
+        if self.store.isStale(provider: provider) { return L("last_fetch_failed") }
+        let snapshot = self.store.presentationSnapshot(for: provider)
+        // Successful refreshes clear remembered availability; resolve quota-less successes from the snapshot.
+        let availability = self.store.knownLimitsAvailability(for: provider)
+            ?? UsageLimitsAvailability.resolve(provider: provider, snapshot: snapshot)
+        if availability.isUnavailable { return L("Limits not available") }
+        return snapshot?.updatedAt.relativeDescription() ?? L("usage_not_fetched_yet")
+    }
+
+    func providerSubtitle(_ provider: UsageProvider) -> String {
+        let meta = self.store.metadata(for: provider)
+        let presentationContext = ProviderPresentationContext(
+            provider: provider,
+            settings: self.settings,
+            store: self.store,
+            metadata: meta)
+        let presentation = ProviderCatalog.implementation(for: provider)?
+            .presentation(context: presentationContext)
+            ?? ProviderPresentation(detailLine: ProviderPresentation.standardDetailLine)
+        let detailLine = presentation.detailLine(presentationContext)
+
+        return "\(detailLine)\n\(self.providerUsageText(provider))"
+    }
+
+    func codexAccountsSectionState(for provider: UsageProvider) -> CodexAccountsSectionState? {
+        // Provider-specific by design: managed Codex profiles own app-only account promotion and reauthentication
+        // state.
+        guard provider == .codex else { return nil }
+        let projection = self.settings.codexVisibleAccountProjection
+        let degradedNotice: CodexAccountsSectionNotice? = if projection.hasUnreadableAddedAccountStore {
+            CodexAccountsSectionNotice(
+                text: L("managed_account_storage_unreadable"),
+                tone: .warning)
+        } else {
+            nil
+        }
+
+        return CodexAccountsSectionState(
+            visibleAccounts: projection.visibleAccounts,
+            activeVisibleAccountID: projection.activeVisibleAccountID,
+            liveVisibleAccountID: projection.liveVisibleAccountID,
+            hasUnreadableManagedAccountStore: projection.hasUnreadableAddedAccountStore,
+            isAuthenticatingManagedAccount: self.managedCodexAccountCoordinator.isAuthenticatingManagedAccount,
+            authenticatingManagedAccountID: self.managedCodexAccountCoordinator.authenticatingManagedAccountID,
+            isRemovingManagedAccount: self.managedCodexAccountCoordinator.isRemovingManagedAccount,
+            isAuthenticatingLiveAccount: self.isAuthenticatingLiveCodexAccount,
+            isPromotingSystemAccount: self.codexAccountPromotionCoordinator.isPromotingSystemAccount,
+            notice: self.codexAccountsNotice ?? degradedNotice,
+            hidePersonalInfo: self.settings.hidePersonalInfo)
+    }
+
+    func selectCodexVisibleAccount(id: String) async {
+        self.codexAccountsNotice = nil
+        guard self.settings.selectCodexVisibleAccount(id: id) else { return }
+        await self.refreshCodexProvider()
+    }
+
+    func requestCodexSystemVisibleAccount(id: String) async {
+        self.codexAccountsNotice = nil
+        guard let account = self.settings.codexVisibleAccountProjection.visibleAccounts.first(where: { $0.id == id }),
+              let managedAccountID = account.storedAccountID
+        else {
+            return
+        }
+
+        let result = await self.codexAccountPromotionCoordinator.promote(managedAccountID: managedAccountID)
+        switch result {
+        case let .failure(error):
+            self.codexAccountsNotice = CodexAccountsSectionNotice(text: error.message, tone: .warning)
+        case let .success(promotion):
+            self.codexAccountsNotice = promotion.daemonRestartNote.map { .init(text: $0, tone: .warning) }
+        }
+    }
+
+    func addManagedCodexAccount() async {
+        self.codexAccountsNotice = nil
+        guard let state = self.codexAccountsSectionState(for: .codex), state.canAddAccount else {
+            return
+        }
+
+        do {
+            let account = try await self.managedCodexAccountCoordinator.authenticateManagedAccount()
+            self.settings.selectAuthenticatedManagedCodexAccount(account)
+            await self.refreshCodexProvider()
+        } catch {
+            self.codexAccountsNotice = self.codexAccountsNotice(for: error)
+        }
+    }
+
+    func reauthenticateCodexAccount(_ account: CodexVisibleAccount) async {
+        self.codexAccountsNotice = nil
+        self.settings.invalidateCodexAccountReconciliationSnapshotCache()
+        guard let state = self.codexAccountsSectionState(for: .codex),
+              let current = state.visibleAccounts.first(where: { $0.id == account.id }),
+              current.selectionSource == account.selectionSource,
+              current.storedAccountID == account.storedAccountID,
+              current.workspaceAccountID == account.workspaceAccountID,
+              state.canReauthenticate(current)
+        else { return }
+        if case let .managedAccount(accountID) = current.selectionSource {
+            do {
+                _ = try await self.managedCodexAccountCoordinator
+                    .authenticateManagedAccount(existingAccountID: accountID)
+                await self.refreshCodexProvider()
+            } catch {
+                self.codexAccountsNotice = self.codexAccountsNotice(for: error)
+            }
+            return
+        }
+
+        guard current.selectionSource == .liveSystem else { return }
+
+        self.isAuthenticatingLiveCodexAccount = true
+        self.codexAccountPromotionCoordinator.setLiveReauthenticationInProgress(true)
+        defer {
+            self.isAuthenticatingLiveCodexAccount = false
+            self.codexAccountPromotionCoordinator.setLiveReauthenticationInProgress(false)
+        }
+
+        let result = await self.codexAmbientLoginRunner.run(timeout: 120)
+        if let info = CodexLoginAlertPresentation.alertInfo(for: result) {
+            self.presentLoginAlert(title: info.title, message: info.message)
+            return
+        }
+
+        await self.refreshCodexProvider()
+    }
+
+    func removeManagedCodexAccount(id: UUID) async {
+        self.codexAccountsNotice = nil
+        do {
+            try await self.managedCodexAccountCoordinator.removeManagedAccount(id: id)
+            await self.refreshCodexProvider()
+        } catch {
+            self.codexAccountsNotice = self.codexAccountsNotice(for: error)
+        }
+    }
+
+    func requestManagedCodexAccountRemoval(_ account: CodexVisibleAccount) {
+        guard let accountID = account.storedAccountID else { return }
+        self.activeConfirmation = ProviderSettingsConfirmation(
+            title: L("remove_codex_account_title"),
+            message: String(format: L("remove_account_message"), account.email),
+            confirmTitle: L("remove"),
+            onConfirm: {
+                Task { @MainActor in
+                    await self.removeManagedCodexAccount(id: accountID)
+                }
+            })
+    }
+
+    func providerErrorDisplay(_ provider: UsageProvider) -> ProviderErrorDisplay? {
+        guard let full = self.store.error(for: provider) ?? self.store.diagnostic(for: provider),
+              !full.isEmpty
+        else { return nil }
+        let preview = (self.store.userFacingError(for: provider) ?? full)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let prefix = preview.prefix(160)
+        return ProviderErrorDisplay(
+            preview: prefix.endIndex == preview.endIndex ? preview : "\(prefix)…",
+            full: full)
+    }
+
+    private func extraSettingsToggles(for provider: UsageProvider) -> [ProviderSettingsToggleDescriptor] {
+        guard let impl = ProviderCatalog.implementation(for: provider) else { return [] }
+        let context = self.makeSettingsContext(provider: provider)
+        return impl.settingsToggles(context: context)
+            .filter { $0.isVisible?() ?? true }
+    }
+
+    func tokenAccountDescriptor(for provider: UsageProvider) -> ProviderSettingsTokenAccountsDescriptor? {
+        guard let support = TokenAccountSupportCatalog.support(for: provider) else { return nil }
+        let context = self.makeSettingsContext(provider: provider)
+        let implementation = ProviderCatalog.implementation(for: provider)
+        var descriptor = ProviderSettingsTokenAccountsDescriptor(
+            id: "token-accounts-\(provider.rawValue)",
+            title: support.title,
+            subtitle: support.subtitle,
+            placeholder: support.placeholder,
+            provider: provider,
+            isVisible: {
+                ProviderCatalog.implementation(for: provider)?
+                    .tokenAccountsVisibility(context: context, support: support)
+                    ?? (!support.requiresManualCookieSource ||
+                        !context.settings.tokenAccounts(for: provider).isEmpty)
+            },
+            accounts: { self.settings.tokenAccounts(for: provider) },
+            activeIndex: {
+                let data = self.settings.tokenAccountsData(for: provider)
+                return data?.clampedActiveIndex() ?? 0
+            },
+            setActiveIndex: { index in
+                self.settings.setActiveTokenAccountIndex(index, for: provider)
+                self.triggerTokenAccountRefresh(for: provider)
+            },
+            showsOrganizationField: support.showsOrganizationField,
+            showsTeamModeControls: support.showsTeamModeControls,
+            addAccount: { label, token, usageScope, organizationID, workspaceID, claudeConfigDirectory in
+                self.settings.addTokenAccount(
+                    provider: provider,
+                    label: label,
+                    token: token,
+                    usageScope: usageScope,
+                    organizationID: organizationID,
+                    workspaceID: workspaceID,
+                    claudeConfigDirectory: claudeConfigDirectory)
+                self.triggerTokenAccountRefresh(for: provider)
+            },
+            updateAccount: { accountID, usageScope, organizationID, workspaceID in
+                self.settings.updateTokenAccount(
+                    provider: provider,
+                    accountID: accountID,
+                    usageScope: usageScope,
+                    organizationID: organizationID,
+                    workspaceID: workspaceID)
+                self.triggerTokenAccountRefresh(for: provider)
+            },
+            removeAccount: { accountID in
+                self.settings.removeTokenAccount(provider: provider, accountID: accountID)
+                self.triggerTokenAccountRefresh(for: provider)
+            },
+            primaryAddActionTitle: support.primaryAddActionTitle,
+            primaryAddAction: support.primaryAddActionTitle.map { _ in {
+                await implementation?.runTokenAccountPrimaryAction(context: context)
+                await ProviderInteractionContext.$current.withValue(.userInitiated) {
+                    await self.store.refreshProvider(provider, allowDisabled: true)
+                }
+            } },
+            openConfigFile: {
+                if implementation?.openTokenFile(context: context) == true {
+                    return
+                }
+                self.settings.openTokenAccountsFile()
+            },
+            reloadFromDisk: {
+                self.settings.reloadTokenAccounts()
+                self.triggerTokenAccountRefresh(for: provider)
+            })
+        descriptor.editAccount = { accountID, label, token in
+            self.settings.updateTokenAccount(provider: provider, accountID: accountID, label: label, token: token)
+        }
+        descriptor.moveAccount = { accountID, destination in
+            self.settings.moveTokenAccount(provider: provider, accountID: accountID, to: destination)
+        }
+        // Provider-specific by design: only Claude accounts declare local transcript ownership.
+        if provider == .claude {
+            descriptor.claudeConfigDirectory = { accountID in
+                Binding(
+                    get: { self.settings.tokenAccounts(for: provider)
+                        .first(where: { $0.id == accountID })?.claudeConfigDirectory
+                    },
+                    set: { directory in
+                        self.settings.updateTokenAccount(
+                            provider: provider, accountID: accountID, claudeConfigDirectory: .some(directory))
+                    })
+            }
+        }
+        return descriptor
+    }
+
+    private func triggerTokenAccountRefresh(for provider: UsageProvider) {
+        Task { @MainActor in
+            await ProviderInteractionContext.$current.withValue(.userInitiated) {
+                await self.store.refreshProvider(provider, allowDisabled: true)
+            }
+        }
+    }
+
+    private func makeSettingsContext(provider: UsageProvider) -> ProviderSettingsContext {
+        ProviderSettingsContext(
+            provider: provider,
+            settings: self.settings,
+            store: self.store,
+            statusText: { id in
+                self.settingsStatusTextByID[id]
+            },
+            setStatusText: { id, text in
+                self.settingsStatusTextByID[id] = text
+            },
+            lastAppActiveRunAt: { id in
+                self.settingsLastAppActiveRunAtByID[id]
+            },
+            setLastAppActiveRunAt: { id, date in
+                self.settingsLastAppActiveRunAtByID[id] = date
+            },
+            requestConfirmation: { confirmation in
+                self.activeConfirmation = ProviderSettingsConfirmation(
+                    title: L(confirmation.title),
+                    message: L(confirmation.message),
+                    confirmTitle: L(confirmation.confirmTitle),
+                    onConfirm: confirmation.onConfirm)
+            },
+            runLoginFlow: {
+                await self.runProviderLoginFlow(provider)
+            })
+    }
+
+    func openAIWebDiagnostic(for provider: UsageProvider) -> String? {
+        // Provider-specific by design: the OpenAI dashboard diagnostic comes from Codex's app-only web session.
+        guard provider == .codex else { return nil }
+        let diagnostic = self.store.codexConsumerProjectionIfNeeded(
+            for: provider,
+            surface: .liveCard)?.userFacingErrors.dashboard
+        return PersonalInfoRedactor.redactEmails(in: diagnostic, isEnabled: self.settings.hidePersonalInfo)
+    }
+
+    private func refreshCodexProvider() async {
+        await ProviderInteractionContext.$current.withValue(.userInitiated) {
+            await self.store.refreshCodexAccountScopedState(allowDisabled: true)
+        }
+    }
+
+    private func codexAccountsNotice(for error: Error) -> CodexAccountsSectionNotice {
+        if let error = error as? ManagedCodexAccountCoordinatorError,
+           error == .authenticationInProgress
+        {
+            return CodexAccountsSectionNotice(
+                text: L("managed_login_already_running"),
+                tone: .warning)
+        }
+
+        if let error = error as? ManagedCodexAccountServiceError {
+            return CodexAccountsSectionNotice(text: error.userFacingMessage, tone: .warning)
+        }
+
+        return CodexAccountsSectionNotice(
+            text: error.localizedDescription,
+            tone: .warning)
+    }
+
+    private func presentLoginAlert(title: String, message: String) {
+        let alert = NSAlert()
+        alert.messageText = L(title)
+        alert.informativeText = L(message)
+        alert.alertStyle = .warning
+        alert.runModal()
+    }
+
+    private func runSettingsDidBecomeActiveHooks() {
+        for provider in UsageProvider.allCases {
+            for toggle in self.extraSettingsToggles(for: provider) {
+                guard let hook = toggle.onAppDidBecomeActive else { continue }
+                Task { @MainActor in
+                    await hook()
+                }
+            }
+        }
+    }
+}

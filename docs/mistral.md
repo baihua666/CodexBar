@@ -16,15 +16,19 @@ page does not expose a Vibe allowance.
 
 1. Open **Settings -> Providers**.
 2. Enable **Mistral**.
-3. Sign in to [Mistral Admin](https://admin.mistral.ai/organization/usage) in Chrome, Firefox, or Safari.
+3. Sign in to [Mistral Admin](https://admin.mistral.ai/organization/usage) in a supported browser.
 4. Leave Cookie source on **Automatic**, or switch to **Manual** and paste a `Cookie:` header from a request to
    `admin.mistral.ai`.
 
 Manual cookies must include an `ory_session_*` cookie. A `csrftoken` cookie enables fallback Vibe requests that
 require the `X-CSRFTOKEN` header.
 
-Automatic import tries Chrome, Firefox (including Developer Edition), then Safari. Safari requires Full Disk Access.
-Other Chromium browsers remain available through Manual mode. Automatic import reads only unexpired cookies from
+On Linux, browser import is unavailable. For browser-backed billing, set the provider's `cookieSource` to
+`manual` and its `cookieHeader` to the pasted header in `~/.config/codexbar/config.json`. For allowances
+without cookies, use the explicit API source below.
+
+Automatic import follows the shared supported-browser order. Safari requires Full Disk Access.
+The shared access gate bounds Keychain prompts. Automatic import reads only unexpired cookies from
 the documented Mistral domains.
 
 ## Data Sources
@@ -47,8 +51,12 @@ For the console request, CodexBar forwards only the `csrftoken` and `ory_session
 
 - **Included API** shows the subscription allowance's used percentage, used / total / remaining amount, and reset time.
 - The optional **Monthly Plan** window shows the separate Vibe Code allowance with the same details.
-- API spend is computed locally from the billing usage response's token counts and pricing table; it remains separate
-  from the included allowance and any pay-as-you-go spend.
+- API spend is computed from billed units (`value_paid`, falling back to `value`) and the pricing table. Each unit takes
+  the price with the same event type, metric, group, API zone, and service tier; the table lists one metric under
+  several of these, and audio-second and priority prices are far higher than standard token prices. Token totals
+  and daily buckets use consumed units (`value`, falling back to `value_paid`), so plan-covered usage still counts.
+  Legacy tables that omit both API zone and service tier use the unqualified price for the same event type, metric, and group.
+- Token totals include API completions, Le Chat, and Vibe Code completions from the billing usage response.
 - Daily usage buckets feed the inline usage dashboard.
 - The provider card can show credit balance when the credits endpoint returns it.
 - Allowance amounts derive from Mistral's reported percentage and allowance size, independently of billed API spend. Zero or malformed allowances are omitted without discarding a valid sibling allowance.
@@ -59,27 +67,74 @@ For the console request, CodexBar forwards only the `csrftoken` and `ory_session
 - Final input, cached, and output totals allow signed adjustments in any lane while rejecting totals outside the
   supported integer range.
 
+## Widgets
+
+Usage widgets follow the **Menu bar metric** picker in Mistral's provider settings. The picker appears in every menu bar
+style, so Critters and Meter bars users can still pick the widget allowance. Choosing a percentage metric pins
+Mistral’s layout against later global layout edits. Without a percentage, the picker changes only the stored metric
+and keeps following the global layout:
+
+- **Automatic** and **Included API** show only the API allowance, preserving the existing default.
+- **Monthly Plan** shows only the Vibe allowance, falling back to Included API when the plan is missing or unknown.
+
+Automatic still shows API spend in the menu bar. Changing the metric updates widget rows from the existing snapshot,
+without another request. After a failed refresh, widgets reselect from the last published usage snapshot and keep its
+original measurement time, including across repeated metric changes. This in-memory source is cleared when provider
+or account ownership is invalidated. Burn Down eligibility still requires a known window duration and reset.
+
 ## CLI Usage
 
 ```bash
 codexbar usage --provider mistral --verbose
 ```
 
+Text output includes both Included API and the optional Monthly Plan, each with its percentage, reset date when
+available, and used / total / remaining amounts. Amounts are shown as detail, never as a reset time. This uses the
+existing snapshot; no additional requests are made. JSON output is unchanged: the Monthly Plan remains in
+`extraRateWindows` with the ID `mistral-monthly-plan`.
+
+### Allowances with an API key
+
+With `MISTRAL_API_KEY` set (or `apiKey` configured for the Mistral provider), run:
+
+```bash
+codexbar usage --provider mistral --source api
+```
+
+This works without browser cookies, including on Linux. It reads the current API and Vibe allowances from
+Mistral's [Beta Billing API](https://docs.mistral.ai/api/endpoint/beta/billing). The key must grant
+`see_org_inference_usage`. API mode does not report billed spend, credit balance, or token history and
+cannot be combined with a saved cookie account. Auto and Web retain the existing browser-session path.
+
+Store the key with `codexbar config set-api-key --provider mistral --stdin`. A command-line `--source api`
+override applies only to that command. Persisting `"source": "api"` in Mistral's shared config also selects API
+allowances in the app and leaves saved cookie accounts inactive. Selecting a saved cookie account in the app
+returns to Web; editing an inactive saved account does not change the selected source.
+
 ## Troubleshooting
 
 ### "No Mistral session cookies found"
 
-Sign in to [Mistral Admin](https://admin.mistral.ai/organization/usage) in Chrome, Firefox, or Safari, then refresh.
+Sign in to [Mistral Admin](https://admin.mistral.ai/organization/usage) in a supported browser, then refresh.
 
 ### "Mistral cookie header is invalid"
 
 In manual mode, paste a full `Cookie:` header from an `admin.mistral.ai` request. The header must include an
 `ory_session_*` cookie.
 
+### "Mistral session expired or invalid"
+
+Mistral answers an expired `ory_session_*` cookie with a redirect to `auth.mistral.ai/self-service/login`. CodexBar
+treats that redirect like HTTP 401/403: in Automatic mode it clears the cached cookie and tries the browser sessions
+again. If every browser session is expired too, sign in to Mistral Admin again.
+
 ### Included allowance, credits, or Vibe plan usage are missing
 
-The billing usage request is required. Subscription allowances, credits, and Vibe usage are best-effort; if an
-optional source fails or does not expose data for the account, CodexBar keeps the main Mistral usage result.
+Subscription allowances, credits, and Vibe usage are best-effort; if an optional source fails, CodexBar keeps
+valid billing usage. If billing returns an unavailable endpoint (404/410), a server error, or an unreadable report,
+CodexBar keeps usable allowances or credits from the same browser session instead. Missing spend and token history
+stay unavailable, never zero. If no supplemental data is usable, the refresh still fails; rejected sessions retain
+normal browser recovery. Authentication and rate-limit errors do not trigger these supplemental requests.
 
 ## Related Files
 

@@ -120,195 +120,51 @@ struct CursorStatusProbeTests {
 
     // MARK: - Snapshot Conversion
 
-    @Test
-    func `prefers plan ratio over percent field`() {
-        let snapshot = CursorStatusProbe(browserDetection: BrowserDetection(cacheTTL: 0))
-            .parseUsageSummary(
-                CursorUsageSummary(
-                    billingCycleStart: nil,
-                    billingCycleEnd: nil,
-                    membershipType: "enterprise",
-                    limitType: nil,
-                    isUnlimited: false,
-                    autoModelSelectedDisplayMessage: nil,
-                    namedModelSelectedDisplayMessage: nil,
-                    individualUsage: CursorIndividualUsage(
-                        plan: CursorPlanUsage(
-                            enabled: true,
-                            used: 4900,
-                            limit: 50000,
-                            remaining: nil,
-                            breakdown: nil,
-                            autoPercentUsed: nil,
-                            apiPercentUsed: nil,
-                            totalPercentUsed: 0.40625),
-                        onDemand: nil),
-                    teamUsage: nil),
-                userInfo: nil,
-                rawJSON: nil)
-
-        // totalPercentUsed is already expressed in percentage units.
-        #expect(snapshot.planPercentUsed == 0.40625)
+    private struct PercentageCase: Sendable {
+        var membership = "pro"
+        var used = 0
+        var limit: Int? = 2000
+        var auto: Double?
+        var api: Double?
+        var total: Double?
+        let expected: Double
     }
 
-    @Test
-    func `plan ratio caps at 100 percent when usage exceeds the limit`() {
-        // Usage-based plan reporting only used/limit (no precomputed percent lanes), with the plan
-        // cap exceeded (on-demand billing engaged). The headline percent must stay within [0, 100]
-        // like every other planPercentUsed branch — overage is surfaced separately via on-demand USD.
+    @Test(arguments: [
+        PercentageCase(membership: "enterprise", used: 4900, limit: 50000, total: 0.40625, expected: 0.40625),
+        PercentageCase(used: 15000, limit: 10000, expected: 100),
+        PercentageCase(limit: nil, total: 0.5, expected: 0.5),
+        PercentageCase(used: 5400, auto: 0, api: 0.01, total: 0.27, expected: 0.27),
+        PercentageCase(auto: 12.5, api: 3, expected: 7.75),
+        PercentageCase(auto: 35, api: 97, total: 66, expected: 66),
+    ])
+    private func `plan percentage preserves supplied totals lane blends and capped ratios`(_ fixture: PercentageCase) {
+        let summary = CursorUsageSummary(
+            billingCycleStart: nil,
+            billingCycleEnd: nil,
+            membershipType: fixture.membership,
+            limitType: nil,
+            isUnlimited: false,
+            autoModelSelectedDisplayMessage: nil,
+            namedModelSelectedDisplayMessage: nil,
+            individualUsage: CursorIndividualUsage(
+                plan: CursorPlanUsage(
+                    enabled: true,
+                    used: fixture.used,
+                    limit: fixture.limit,
+                    remaining: nil,
+                    breakdown: nil,
+                    autoPercentUsed: fixture.auto,
+                    apiPercentUsed: fixture.api,
+                    totalPercentUsed: fixture.total),
+                onDemand: nil),
+            teamUsage: nil)
         let snapshot = CursorStatusProbe(browserDetection: BrowserDetection(cacheTTL: 0))
-            .parseUsageSummary(
-                CursorUsageSummary(
-                    billingCycleStart: nil,
-                    billingCycleEnd: nil,
-                    membershipType: "pro",
-                    limitType: nil,
-                    isUnlimited: false,
-                    autoModelSelectedDisplayMessage: nil,
-                    namedModelSelectedDisplayMessage: nil,
-                    individualUsage: CursorIndividualUsage(
-                        plan: CursorPlanUsage(
-                            enabled: true,
-                            used: 15000,
-                            limit: 10000,
-                            remaining: nil,
-                            breakdown: nil,
-                            autoPercentUsed: nil,
-                            apiPercentUsed: nil,
-                            totalPercentUsed: nil),
-                        onDemand: nil),
-                    teamUsage: nil),
-                userInfo: nil,
-                rawJSON: nil)
+            .parseUsageSummary(summary, userInfo: nil, rawJSON: nil)
 
-        #expect(snapshot.planPercentUsed == 100)
-    }
-
-    @Test
-    func `uses percent field when limit missing`() {
-        let snapshot = CursorStatusProbe(browserDetection: BrowserDetection(cacheTTL: 0))
-            .parseUsageSummary(
-                CursorUsageSummary(
-                    billingCycleStart: nil,
-                    billingCycleEnd: nil,
-                    membershipType: "pro",
-                    limitType: nil,
-                    isUnlimited: false,
-                    autoModelSelectedDisplayMessage: nil,
-                    namedModelSelectedDisplayMessage: nil,
-                    individualUsage: CursorIndividualUsage(
-                        plan: CursorPlanUsage(
-                            enabled: true,
-                            used: 0,
-                            limit: nil,
-                            remaining: nil,
-                            breakdown: nil,
-                            autoPercentUsed: nil,
-                            apiPercentUsed: nil,
-                            totalPercentUsed: 0.5),
-                        onDemand: nil),
-                    teamUsage: nil),
-                userInfo: nil,
-                rawJSON: nil)
-
-        #expect(snapshot.planPercentUsed == 0.5)
-    }
-
-    @Test
-    func `headline total prefers provided total percent over lane average`() {
-        let snapshot = CursorStatusProbe(browserDetection: BrowserDetection(cacheTTL: 0))
-            .parseUsageSummary(
-                CursorUsageSummary(
-                    billingCycleStart: nil,
-                    billingCycleEnd: nil,
-                    membershipType: "pro",
-                    limitType: nil,
-                    isUnlimited: false,
-                    autoModelSelectedDisplayMessage: nil,
-                    namedModelSelectedDisplayMessage: nil,
-                    individualUsage: CursorIndividualUsage(
-                        plan: CursorPlanUsage(
-                            enabled: true,
-                            used: 5400,
-                            limit: 2000,
-                            remaining: nil,
-                            breakdown: nil,
-                            autoPercentUsed: 0,
-                            apiPercentUsed: 0.01,
-                            totalPercentUsed: 0.27),
-                        onDemand: nil),
-                    teamUsage: nil),
-                userInfo: nil,
-                rawJSON: nil)
-
-        #expect(snapshot.planPercentUsed == 0.27)
-        #expect(snapshot.autoPercentUsed == 0)
-        #expect(snapshot.apiPercentUsed == 0.01)
-    }
-
-    @Test
-    func `sub pool percents accept plain percent scale`() {
-        let snapshot = CursorStatusProbe(browserDetection: BrowserDetection(cacheTTL: 0))
-            .parseUsageSummary(
-                CursorUsageSummary(
-                    billingCycleStart: nil,
-                    billingCycleEnd: nil,
-                    membershipType: "pro",
-                    limitType: nil,
-                    isUnlimited: false,
-                    autoModelSelectedDisplayMessage: nil,
-                    namedModelSelectedDisplayMessage: nil,
-                    individualUsage: CursorIndividualUsage(
-                        plan: CursorPlanUsage(
-                            enabled: true,
-                            used: 0,
-                            limit: 2000,
-                            remaining: nil,
-                            breakdown: nil,
-                            autoPercentUsed: 12.5,
-                            apiPercentUsed: 3.0,
-                            totalPercentUsed: nil),
-                        onDemand: nil),
-                    teamUsage: nil),
-                userInfo: nil,
-                rawJSON: nil)
-
-        #expect(snapshot.autoPercentUsed == 12.5)
-        #expect(snapshot.apiPercentUsed == 3.0)
-        // Dashboard-style total ≈ average of Auto and API lanes
-        #expect(snapshot.planPercentUsed == 7.75)
-    }
-
-    @Test
-    func `headline total matches dashboard blend when lanes match totalPercentUsed`() {
-        let snapshot = CursorStatusProbe(browserDetection: BrowserDetection(cacheTTL: 0))
-            .parseUsageSummary(
-                CursorUsageSummary(
-                    billingCycleStart: nil,
-                    billingCycleEnd: nil,
-                    membershipType: "pro",
-                    limitType: nil,
-                    isUnlimited: false,
-                    autoModelSelectedDisplayMessage: nil,
-                    namedModelSelectedDisplayMessage: nil,
-                    individualUsage: CursorIndividualUsage(
-                        plan: CursorPlanUsage(
-                            enabled: true,
-                            used: 0,
-                            limit: 2000,
-                            remaining: nil,
-                            breakdown: nil,
-                            autoPercentUsed: 35,
-                            apiPercentUsed: 97,
-                            totalPercentUsed: 66),
-                        onDemand: nil),
-                    teamUsage: nil),
-                userInfo: nil,
-                rawJSON: nil)
-
-        #expect(snapshot.planPercentUsed == 66)
-        #expect(snapshot.autoPercentUsed == 35)
-        #expect(snapshot.apiPercentUsed == 97)
+        #expect(snapshot.planPercentUsed == fixture.expected)
+        #expect(snapshot.autoPercentUsed == fixture.auto)
+        #expect(snapshot.apiPercentUsed == fixture.api)
     }
 
     @Test
@@ -489,6 +345,7 @@ struct CursorStatusProbeTests {
             ("custom", "Cursor custom"),
             ("custom_plan", "Cursor custom_plan"),
             ("custom-tier", "Cursor custom-tier"),
+            ("unified_ultra", "Cursor unified_ultra"),
             ("Custom_Plan", "Cursor Custom_Plan"),
         ]
 
@@ -1200,7 +1057,8 @@ extension CursorStatusProbeTests {
             browserDetection: BrowserDetection(cacheTTL: 0),
             urlSession: testSession.urlSession)
 
-        let snapshot = try await probe.fetchWithAppAuthSession(CursorAppAuthSession(accessToken: accessToken))
+        let session = CursorAppAuthSession(accessToken: accessToken)
+        let snapshot = try await probe.fetchWithCookieHeader(session.cookieHeader(), identityFallback: session.identity)
         #expect(snapshot.requestsUsed == 240)
         #expect(snapshot.requestsLimit == 500)
         #expect(snapshot.toUsageSnapshot().primary?.usedPercent == 48)
@@ -1230,19 +1088,39 @@ extension CursorStatusProbeTests {
         }
 
         let accessToken = try makeCursorAppAuthToken(expiration: Date(timeIntervalSinceNow: -60))
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cursor-expired-app-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let databaseURL = directory.appendingPathComponent("state.vscdb")
+        var database: OpaquePointer?
+        try #require(sqlite3_open(databaseURL.path, &database) == SQLITE_OK)
+        defer { sqlite3_close(database) }
+        let sql = """
+        CREATE TABLE ItemTable(key TEXT PRIMARY KEY, value TEXT);
+        INSERT INTO ItemTable VALUES('cursorAuth/accessToken', '\(accessToken)');
+        INSERT INTO ItemTable VALUES('cursorAuth/refreshToken', '\(accessToken)');
+        """
+        try #require(sqlite3_exec(database, sql, nil, nil, nil) == SQLITE_OK)
+        let databaseBefore = try Data(contentsOf: databaseURL)
         let baseURL = try #require(URL(string: "https://cursor-web.test"))
         let probe = CursorStatusProbe(
             baseURL: baseURL,
             browserDetection: BrowserDetection(cacheTTL: 0),
             browserCookieImportOrder: [],
             urlSession: testSession.urlSession,
-            appAuthStore: CursorAppAuthSessionProviderStub(session: CursorAppAuthSession(
-                accessToken: accessToken)))
+            appAuthStore: CursorAppAuthStore(dbPath: databaseURL.path),
+            sessionStore: CursorSessionStore(fileURL: directory.appendingPathComponent("session.json")))
 
-        await #expect(throws: CursorStatusProbeError.self) {
+        do {
             _ = try await probe.fetch(allowCachedSessions: false)
+            Issue.record("Expected the expired app session diagnostic")
+        } catch {
+            #expect(error.localizedDescription == "Grok Build app session expired — open Grok Build to sign in again, "
+                + "or sign in to cursor.com in your browser.")
         }
         #expect(testSession.requestCount == 0)
+        #expect(try Data(contentsOf: databaseURL) == databaseBefore)
     }
 
     @Test

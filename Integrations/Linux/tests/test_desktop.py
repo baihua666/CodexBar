@@ -33,11 +33,16 @@ with (root/'calls.jsonl').open('a') as log: log.write(json.dumps({'pid':os.getpi
 time.sleep(state.get('delay',0))
 if state.get('invalid') or state.get('failProvider')==provider: print('broken'); sys.exit(1)
 if args[0]=='cost':
- print(json.dumps([{'provider':'codex','historyCoverageIsEstablished':True,'last30DaysCostUSD':12,
- 'daily':[{'date':datetime.date.today().isoformat(),'totalCost':3}], 'totals':{'inputTokens':100}}]))
+ costs=[{'provider':'codex','historyCoverageIsEstablished':not state.get('partialCost',False),
+ 'last30DaysCostUSD':state.get('costMonth',12),
+ 'daily':[{'date':datetime.date.today().isoformat(),'totalCost':3}], 'totals':{'inputTokens':100}}]
+ if state.get('claudeCostError'): costs.append({'provider':'claude','error':'Synthetic failure'})
+ print(json.dumps(costs)); sys.exit(1 if state.get('claudeCostError') else 0)
 else:
- print(json.dumps([{'provider':provider,'usage':{'identity':{'accountEmail':'private@example.com'},
- 'primary':{'usedPercent':40,'windowMinutes':300,'resetsAt':'2030-01-01T00:00:00Z'}}}]))
+ usage=state.get('usage',{'identity':{'accountEmail':'private@example.com'},
+ 'primary':{'usedPercent':40,'windowMinutes':300,'resetsAt':'2030-01-01T00:00:00Z'}})
+ answered=state.get('answerAs',{}).get(provider,provider)
+ print(json.dumps([{'provider':answered,'usage':usage,'rateWindowLabels':state.get('rateWindowLabels'),'pace':state.get('pace'),'resetCredits':state.get('resetCredits'),'status':state.get('status')}]))
 ''')
         self.fake.chmod(0o755)
         self.log = (self.root / 'desktop.log').open('w+')
@@ -65,8 +70,8 @@ else:
             self.fail(result.stderr + result.stdout)
         return json.loads(result.stdout) if result.stdout.strip() else {}
 
-    def wait_for(self, predicate):
-        end = time.monotonic() + 12
+    def wait_for(self, predicate, timeout=12):
+        end = time.monotonic() + timeout
         last = {}
         while time.monotonic() < end:
             if self.process.poll() is not None:
@@ -84,6 +89,7 @@ else:
         for _ in range(3):
             self.assertEqual(self.client('--background')['pid'], first['pid'])
         self.assertEqual(first['summary'], 'CX 60%')
+        self.assertEqual(first['barEntries'], [{'provider': 'codex', 'tag': 'CX', 'text': '60%'}])
         self.assertNotIn('private@example.com', json.dumps(first))
         self.assertNotIn('executable', first)
         socket = self.runtime / 'codexbar-linux' / 'desktop.sock'
@@ -99,6 +105,244 @@ else:
         settings = self.root / 'config/codexbar/linux.json'
         self.assertEqual(json.loads(settings.read_text())['refreshSeconds'], 900)
         self.assertEqual(settings.stat().st_mode & 0o077, 0)
+
+    def test_scoped_windows_reach_private_snapshots_without_exporting_identifiers(self):
+        usage = {
+            'identity': {'accountEmail': 'private@example.invalid'},
+            'primary': {'usedPercent': 0, 'windowMinutes': 300, 'isSyntheticPlaceholder': True},
+            'secondary': {'usedPercent': 39, 'windowMinutes': 10080},
+            'extraRateWindows': [
+                {'id': 'private@example.invalid', 'title': 'Model cap (private@example.invalid)',
+                 'window': {'usedPercent': 93, 'windowMinutes': 10080}},
+                {'id': 'unknown', 'title': 'Unmeasured billing', 'usageKnown': False,
+                 'window': {'usedPercent': 100}},
+                {'id': 'placeholder', 'title': 'Synthetic extra',
+                 'window': {'usedPercent': 0, 'isSyntheticPlaceholder': True}}
+            ]
+        }
+        (self.root / 'state.json').write_text(json.dumps({'usage': usage}))
+        self.client('--configure', '{"provider":"claude","showIdentity":true}')
+        value = self.wait_for(lambda value: value.get('entries') and value['entries'][0]['provider'] == 'claude'
+                              and not value['busy'])
+        self.assertNotIn('private@example.invalid', json.dumps(value))
+        windows = value['entries'][0]['windows']
+        self.assertEqual(len(windows), 2)
+        self.assertEqual(windows[0]['key'], 'secondary')
+        self.assertRegex(windows[1]['key'], r'^extra:[a-f0-9]{64}$')
+        self.assertEqual(windows[1]['label'], 'Model cap [hidden email]')
+        self.assertEqual(windows[1]['remaining'], 7)
+        self.assertEqual(value['summary'], 'CL 61%')
+        self.client('--usage')
+        self.client('--refresh')
+        refreshed = self.wait_for(lambda value: not value['busy'])
+        self.assertEqual(refreshed['entries'][0]['windows'][1]['key'], windows[1]['key'])
+
+    def test_antigravity_pools_reach_snapshots_once_with_representatives_first(self):
+        # Core copies the tightest pool of each model family into the positional windows and also
+        # lists every pool as a quota-summary extra.
+        def pool(used, minutes, reset):
+            return {'usedPercent': used, 'windowMinutes': minutes, 'resetsAt': reset}
+        gemini_weekly = pool(95, 10080, '2030-01-03T00:00:00Z')
+        claude_session = pool(100, 300, '2030-01-01T05:00:00Z')
+        usage = {'primary': gemini_weekly, 'secondary': claude_session, 'extraRateWindows': [
+            {'id': 'antigravity-quota-summary-' + key, 'title': title, 'usageKnown': True, 'window': window}
+            for key, title, window in [
+                ('gemini-5h', 'Gemini 5-hour', pool(3, 300, '2030-01-01T03:00:00Z')),
+                ('gemini-weekly', 'Gemini weekly', gemini_weekly),
+                ('claude-5h', 'Claude/GPT 5-hour', claude_session),
+                ('claude-weekly', 'Claude/GPT weekly', pool(0, 10080, '2030-01-07T00:00:00Z'))]]}
+        (self.root / 'state.json').write_text(json.dumps({'usage': usage}))
+        self.client('--configure', '{"provider":"antigravity"}')
+        value = self.wait_for(lambda value: value.get('entries') and value['entries'][0]['provider'] == 'antigravity'
+                              and not value['busy'])
+        windows = value['entries'][0]['windows']
+        self.assertEqual([(window['label'], window['remaining']) for window in windows], [
+            ('Gemini weekly', 5), ('Claude/GPT 5-hour', 0), ('Gemini 5-hour', 97), ('Claude/GPT weekly', 100)])
+        self.assertEqual(len({window['key'] for window in windows}), 4)
+        self.assertEqual(value['summary'], 'antigravity 5%')
+
+    def test_provider_window_labels_reach_private_snapshot(self):
+        (self.root / 'state.json').write_text(json.dumps({
+            'usage': {'secondary': {'usedPercent': 20}},
+            'rateWindowLabels': {'secondary': 'Rate limit'}
+        }))
+        self.client('--configure', '{"provider":"claude"}')
+        value = self.wait_for(lambda value: value.get('entries') and not value['busy']
+                              and value['entries'][0]['provider'] == 'claude')
+        windows = value['entries'][0]['windows']
+        self.assertEqual(len(windows), 1)
+        self.assertEqual(windows[0]['key'], 'secondary')
+        self.assertEqual(windows[0]['label'], 'Rate limit')
+        self.assertEqual(windows[0]['remaining'], 80)
+
+    def test_panel_details_reach_snapshot_without_identity(self):
+        (self.root / 'state.json').write_text(json.dumps({
+            'usage': {'identity': {'accountEmail': 'private@example.com', 'loginMethod': 'Max'},
+                      'primary': {'usedPercent': 25, 'windowMinutes': 300},
+                      'providerCost': {'period': 'Extra usage', 'currencyCode': 'Credits', 'balance': 500, 'used': 0},
+                      # The CLI owns expiry/status filtering. Raw credit IDs must never reach IPC.
+                      'codexResetCredits': {'availableCount': 99, 'credits': [
+                          {'id': 'private-credit-id', 'status': 'available', 'expires_at': '2030-01-01T05:00:00Z'},
+                          {'id': 'private-credit-id', 'status': 'available', 'expires_at': '2030-01-01T09:00:00+09:00'},
+                          {'id': 'private-credit-id', 'status': 'available', 'expires_at': '2020-01-01T00:00:00Z'},
+                          {'id': 'private-credit-id', 'status': 'redeemed', 'expires_at': '2030-01-01T00:00:00Z'},
+                          {'id': 'private-credit-id', 'status': 'available'}]}},
+            'resetCredits': {'available': 3, 'nextExpiresAt': '2030-01-01T00:00:00Z'},
+            'pace': {'primary': {'summary': 'On pace', 'expectedUsedPercent': 30}}
+        }))
+        self.client('--configure', '{"provider":"claude"}')
+        value = self.wait_for(lambda value: value.get('entries') and not value['busy']
+                              and value['entries'][0].get('plan') == 'Max')
+        entry = value['entries'][0]
+        self.assertEqual(entry['windows'][0]['paceExpected'], 30)
+        self.assertEqual(entry['extraUsage']['balance'], 500)
+        self.assertEqual(entry['resetCredits'], {'available': 3, 'nextExpiresAt': '2030-01-01T00:00:00Z'})
+        self.assertNotIn('private-credit-id', json.dumps(value))
+        self.assertEqual(value['spending'], [])
+        self.assertNotIn('private@example.com', json.dumps(value))
+        self.client('--snapshot', '--with-spending')
+        value = self.wait_for(lambda value: bool(value.get('spending')))
+        self.assertEqual(value['spending'][0]['month'], 12)
+
+    def test_snapshot_redacts_provider_labels_even_when_identity_is_visible(self):
+        (self.root / 'state.json').write_text(json.dumps({
+            'usage': {'identity': {'loginMethod': 'Max private@example.com'},
+                      'primary': {'usedPercent': 25, 'windowMinutes': 300}},
+            'status': {'description': 'Incident for private@example.com', 'indicator': 'minor'}
+        }))
+        self.client('--configure', '{"provider":"claude","showIdentity":true}')
+        value = self.wait_for(lambda value: value.get('entries') and not value['busy']
+                              and value['entries'][0].get('statusLevel') == 'minor')
+        self.assertEqual(value['entries'][0]['plan'], 'Max [hidden email]')
+        self.assertEqual(value['entries'][0]['status'], 'Incident for [hidden email]')
+        self.assertNotIn('private@example.com', json.dumps(value))
+
+    def test_spending_snapshot_recovers_after_failed_scan(self):
+        state = self.root / 'state.json'
+        state.write_text('{"failProvider":"both"}')
+        self.client('--snapshot', '--with-spending')
+        self.wait_for(lambda value: bool(value.get('costError')) and not value['costBusy'])
+        state.unlink()
+        time.sleep(5.2)
+        self.client('--snapshot', '--with-spending')
+        value = self.wait_for(lambda value: bool(value.get('spending')) and not value['costBusy'])
+        self.assertEqual(value['costError'], '')
+        self.assertEqual(value['spending'][0]['month'], 12)
+
+    def test_manual_spending_refresh_continues_partial_codex_history(self):
+        state = self.root / 'state.json'
+        state.write_text('{"partialCost":true,"costMonth":4,"claudeCostError":true}')
+        self.client('--snapshot', '--with-spending')
+        initial = self.wait_for(lambda value: value.get('spending') and not value['costBusy'])
+        self.assertFalse(initial.get('costRetryPending'))
+
+        self.client('--refresh')
+        partial = self.wait_for(lambda value: value.get('spending') and value['spending'][0]['month'] == 4
+                                and not value['costBusy'] and value.get('costRetryPending'))
+        self.assertEqual(partial['costError'], '')
+        self.assertEqual(partial['spending'][1]['error'], 'Local cost history unavailable')
+
+        state.write_text('{"costMonth":12}')
+        finished = self.wait_for(lambda value: value.get('spending') and value['spending'][0]['month'] == 12
+                                 and not value['costBusy'], timeout=75)
+        self.assertFalse(finished['costRetryPending'])
+        calls = [json.loads(line)['args'] for line in (self.root / 'calls.jsonl').read_text().splitlines()]
+        self.assertEqual([args for args in calls if args[0] == 'cost'],
+                         [['cost', '--provider', 'both', '--format', 'json', '--days', '30']] * 3)
+
+    def test_spending_continuations_stop_after_three_retries(self):
+        (self.root / 'state.json').write_text('{"partialCost":true,"costMonth":4}')
+        self.client('--refresh')
+        self.wait_for(lambda value: value.get('costRetryPending') and not value['costBusy'])
+        value = self.wait_for(lambda value: not value['costRetryPending'] and not value['costBusy'], timeout=195)
+        self.assertEqual(value['spending'][0]['month'], 4)
+        calls = [json.loads(line)['args'] for line in (self.root / 'calls.jsonl').read_text().splitlines()]
+        self.assertEqual(sum(args[0] == 'cost' for args in calls), 4)
+        self.client('--refresh')
+        self.wait_for(lambda value: value['costRetryPending'] and not value['costBusy'])
+
+    def test_query_changes_cancel_spending_continuations(self):
+        (self.root / 'state.json').write_text('{"partialCost":true,"costMonth":4}')
+        self.client('--refresh')
+        self.wait_for(lambda value: value.get('costRetryPending') and not value['costBusy'])
+        self.assertTrue(self.client('--configure', '{"showCosts":false}')['ok'])
+        self.assertFalse(self.client('--snapshot')['costRetryPending'])
+        self.assertTrue(self.client('--configure', '{"showCosts":true}')['ok'])
+        self.client('--snapshot', '--with-spending')
+        value = self.wait_for(lambda value: value.get('spending') and not value['costBusy'])
+        self.assertFalse(value['costRetryPending'])
+
+    def test_bar_detail_caps_and_pace_are_independent_preferences(self):
+        usage = {'primary': {'usedPercent': 63, 'windowMinutes': 300, 'resetsAt': '2030-01-01T05:00:00Z'},
+                 'secondary': {'usedPercent': 39, 'windowMinutes': 10080, 'resetsAt': '2030-01-03T00:00:00Z'},
+                 'extraRateWindows': [{'id': 'claude-weekly-scoped-fable', 'title': 'Fable only',
+                                       'window': {'usedPercent': 100, 'windowMinutes': 10080}}]}
+        (self.root / 'state.json').write_text(json.dumps({
+            'usage': usage, 'pace': {'secondary': {'deltaPercent': 14, 'expectedUsedPercent': 25}}}))
+        self.client('--refresh')
+        value = self.wait_for(lambda value: value.get('entries') and not value['busy'])
+        # Default: the single leading percentage this adapter has always drawn.
+        self.assertEqual([entry['text'] for entry in value['barEntries']], ['37%'])
+        self.assertTrue(self.client('--configure', '{"showBarDetail":true}')['ok'])
+        value = self.wait_for(lambda value: value['barEntries'][0]['text'] != '37%')
+        self.assertEqual([entry['text'] for entry in value['barEntries']], ['5H 37% · 7D 61% · +14%'])
+        self.assertTrue(self.client('--configure', '{"showScopedCaps":true}')['ok'])
+        value = self.wait_for(lambda value: 'Fable' in value['barEntries'][0]['text'])
+        self.assertEqual([entry['text'] for entry in value['barEntries']], ['5H 37% · 7D 61% · Fable 0% · +14%'])
+        self.assertEqual(value['entries'][0]['windows'][1]['paceExpected'], 25)
+        self.assertTrue(self.client('--configure', '{"showPace":false}')['ok'])
+        self.assertEqual(self.client('--snapshot')['barEntries'][0]['text'], '5H 37% · 7D 61% · Fable 0%')
+        self.assertTrue(self.client('--configure', '{"showBarDetail":false}')['ok'])
+        self.assertEqual(self.client('--snapshot')['barEntries'][0]['text'], '37% · Fable 0%')
+        # The tray tooltip keeps its own compact form.
+        self.assertEqual(value['summary'], 'CX 37%')
+
+    def test_bar_provider_limit_validates_and_only_changes_display(self):
+        providers = ['codex', 'claude', 'acme']
+        self.assertTrue(self.client('--configure', json.dumps({
+            'provider': 'custom', 'providerOrder': providers}))['ok'])
+        value = self.wait_for(lambda value: len(value.get('entries', [])) == 3 and not value['busy'])
+        self.assertEqual([row['provider'] for row in value['barEntries']], providers[:2])
+        self.assertEqual(value['summary'], 'CX 60%  ·  CL 60%  +1')
+        calls = (self.root / 'calls.jsonl').read_text()
+        for limit in [1, 0, 80, 2]:
+            self.assertTrue(self.client('--configure', json.dumps({'barProviders': limit}))['ok'])
+            value = self.client('--snapshot')
+            self.assertEqual([row['provider'] for row in value['barEntries']], providers[:limit or None])
+            self.assertEqual([row['provider'] for row in value['entries']], providers)
+            self.assertEqual(value['summary'], 'CX 60%  ·  CL 60%  +1')
+        self.assertEqual((self.root / 'calls.jsonl').read_text(), calls)
+        settings = self.root / 'config/codexbar/linux.json'
+        saved = settings.read_bytes()
+        for limit in [-1, 81, 'invalid', None]:
+            self.assertFalse(self.client('--configure', json.dumps({'barProviders': limit}), check=False)['ok'])
+            self.assertEqual(settings.read_bytes(), saved)
+        self.client('--refresh')
+        self.wait_for(lambda value: not value['busy'])
+        calls = [json.loads(line)['args'] for line in (self.root / 'calls.jsonl').read_text().splitlines()]
+        polled = [args[args.index('--provider') + 1] for args in calls if args[0] == 'usage']
+        self.assertEqual(polled[-3:], providers)
+
+    def test_settings_from_before_the_bar_preferences_survive_an_upgrade(self):
+        self.client('--quit')
+        self.process.wait(timeout=4)
+        settings = self.root / 'config/codexbar/linux.json'
+        settings.parent.mkdir(parents=True, exist_ok=True)
+        # Written by a release without showBarDetail, showScopedCaps or barProviders.
+        settings.write_text(json.dumps({'provider': 'custom', 'providerOrder': ['claude', 'codex'],
+                                        'quotaDisplay': 'used', 'showPace': False, 'refreshSeconds': 600}))
+        self.process = subprocess.Popen([str(APP), '--background', '--no-tray', '--cli', str(self.fake)],
+                                        env=self.environment, stdout=self.log, stderr=self.log)
+        value = self.wait_for(lambda value: len(value.get('entries', [])) == 2 and not value['busy'])
+        self.assertEqual([entry['provider'] for entry in value['entries']], ['claude', 'codex'])
+        self.assertEqual(value['quotaDisplay'], 'used')
+        self.assertEqual([entry['text'] for entry in value['barEntries']], ['40%', '40%'])
+        self.assertTrue(self.client('--configure', '{"notifyThreshold":20}')['ok'])
+        saved = json.loads(settings.read_text())
+        self.assertEqual({key: saved[key] for key in ['provider', 'providerOrder', 'quotaDisplay', 'showPace', 'refreshSeconds']},
+                         {'provider': 'custom', 'providerOrder': ['claude', 'codex'], 'quotaDisplay': 'used',
+                          'showPace': False, 'refreshSeconds': 600})
+        self.assertEqual((saved['showBarDetail'], saved['showScopedCaps'], saved['barProviders']), (False, False, 2))
 
     def test_invalid_config_is_not_overwritten(self):
         self.client('--quit')
@@ -128,21 +372,29 @@ else:
         self.assertTrue(value['stale'])
         self.assertEqual(value['summary'], 'CX 60%')
 
-    def test_refresh_on_open_is_optional_and_does_not_scan_spending(self):
+    def test_quick_view_is_opt_in_and_never_scans_cost_on_open(self):
         calls = self.root / 'calls.jsonl'
-        self.client('--usage')
-        time.sleep(0.15)
-        self.assertEqual(len(calls.read_text().splitlines()), 1)
+        self.client('--configure', '{}')
+        settings = self.root / 'config/codexbar/linux.json'
+        self.assertFalse(json.loads(settings.read_text())['compactQuickView'])
+        for enabled in [False, True]:
+            self.client('--configure', json.dumps({'compactQuickView': enabled}))
+            self.assertEqual(json.loads(settings.read_text())['compactQuickView'], enabled)
+            for command in ['--usage', '--quick-view']:
+                self.client(command)
+                snapshot = self.client('--snapshot')
+                self.assertFalse(snapshot['costBusy'])
+                self.assertEqual(snapshot['costProviders'], 0)
+        self.assertEqual([json.loads(line)['args'][0] for line in calls.read_text().splitlines()], ['usage'])
         self.client('--configure', '{"refreshOnOpen":true}')
-        self.wait_for(lambda value: bool(value.get('entries')) and not value['busy'])
-        previous = len(calls.read_text().splitlines())
-        self.client('--usage')
-        end = time.monotonic() + 4
-        while len(calls.read_text().splitlines()) == previous and time.monotonic() < end:
-            time.sleep(0.05)
-        self.assertEqual(len(calls.read_text().splitlines()), previous + 1)
-        for line in calls.read_text().splitlines():
-            self.assertEqual(json.loads(line)['args'][0], 'usage')
+        self.client('--quick-view')
+        self.wait_for(lambda value: not value['busy'] and len(calls.read_text().splitlines()) >= 2)
+        self.assertEqual([json.loads(line)['args'][0] for line in calls.read_text().splitlines()],
+                         ['usage', 'usage'])
+        self.client('--spending')
+        self.wait_for(lambda value: value['costProviders'] == 1 and not value['costBusy'])
+        self.client('--quick-view')
+        self.assertEqual([json.loads(line)['args'][0] for line in calls.read_text().splitlines()].count('cost'), 1)
 
     def test_failed_spending_preserves_previous_scan(self):
         self.client('--spending')
@@ -172,6 +424,15 @@ else:
         self.assertEqual([row['provider'] for row in value['entries']], ['claude', 'codex'])
         self.assertTrue(value['stale'])
 
+    def test_custom_provider_ignores_usage_answered_for_another_provider(self):
+        # An older CLI answers an unrecognised ID with its enabled providers instead of failing.
+        (self.root / 'state.json').write_text('{"answerAs":{"alibabatokenplan":"codex"}}')
+        self.client('--configure', '{"provider":"custom","providerOrder":["codex","alibabatokenplan"]}')
+        value = self.wait_for(lambda value: len(value.get('entries', [])) == 2 and not value['busy'])
+        self.assertEqual([row['provider'] for row in value['entries']], ['codex', 'alibabatokenplan'])
+        self.assertEqual(value['entries'][1]['windows'], [])
+        self.assertEqual(value['entries'][1]['error'], 'Usage unavailable')
+
     def test_selection_change_during_custom_batch(self):
         (self.root / 'state.json').write_text('{"delay":0.3}')
         self.client('--configure', '{"provider":"custom","providerOrder":["claude","codex"]}')
@@ -194,6 +455,7 @@ else:
         self.client('--configure', '{"quotaDisplay":"used","resetDisplay":"absolute"}')
         value = self.client('--snapshot')
         self.assertEqual(value['summary'], 'CX 40%')
+        self.assertEqual(value['barEntries'], [{'provider': 'codex', 'tag': 'CX', 'text': '40%'}])
         self.assertEqual(value['entries'][0]['windows'][0]['displayValue'], 40)
         self.assertEqual(value['entries'][0]['windows'][0]['displaySuffix'], 'used')
         self.assertFalse(value['busy'])

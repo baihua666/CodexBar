@@ -11,9 +11,14 @@ read_when:
 Alibaba Coding Plan supports both browser-session and API-key paths, but the supported baseline is browser-session fetching from the Model Studio/Bailian console. API mode remains secondary and may still be limited by account/region behavior.
 
 ## Cookie sources (web mode)
-1) Automatic browser import (Model Studio/Bailian cookies).
+1) Automatic browser import in the shared supported-browser order (Model Studio/Bailian cookies), subject to the shared access gate.
 2) Manual cookie header from Settings.
 3) Environment variable `ALIBABA_CODING_PLAN_COOKIE`.
+
+Automatic browser sessions are cached separately for China mainland and International. The old shared
+cache lost cookie domains, so CodexBar rebuilds it from the browser on the next permitted import. If the
+session is missing after an upgrade, sign in to the selected console and refresh manually or paste its
+Cookie header. An International retry uses China mainland browser cookies only when available.
 
 Browser quota requests use form encoding that preserves reserved characters in the security token and JSON parameters, including cookie-derived anonymous IDs.
 

@@ -3,8 +3,6 @@ import Testing
 @testable import CodexBarCore
 
 struct CodexPaginatedHistoryAccountingTests {
-    private typealias Usage = (input: Int, cached: Int, output: Int)
-
     @Test
     func `paginated continuation does not bill the original ancestor's whole thread`() throws {
         let env = try CostUsageTestEnvironment()
@@ -37,13 +35,13 @@ struct CodexPaginatedHistoryAccountingTests {
                         ],
                     ],
                 ],
-                self.turnContext(timestamp: timestamp, model: model),
-                self.tokenCount(
+                CodexCompactSubagentFixture.turnContext(timestamp: timestamp, model: model),
+                CodexCompactSubagentFixture.tokenCount(
                     timestamp: env.isoString(for: day.addingTimeInterval(1)),
                     model: model,
                     total: (input: 740_012_153, cached: 725_510_144, output: 1_564_472),
                     last: (input: 188_393, cached: 188_288, output: 1616)),
-                self.tokenCount(
+                CodexCompactSubagentFixture.tokenCount(
                     timestamp: env.isoString(for: day.addingTimeInterval(2)),
                     model: model,
                     total: (input: 757_818_385, cached: 742_942_720, output: 1_616_068),
@@ -76,22 +74,18 @@ struct CodexPaginatedHistoryAccountingTests {
             day: day,
             filename: "rollout-\(timestamp)-child-session.jsonl",
             contents: env.jsonl([
-                [
-                    "type": "session_meta",
-                    "timestamp": timestamp,
-                    "payload": [
-                        "id": "child-session",
-                        "forked_from_id": "parent-session",
-                        "timestamp": timestamp,
-                    ],
-                ],
-                self.turnContext(timestamp: timestamp, model: model),
-                self.tokenCount(
+                CodexCompactSubagentFixture.sessionMeta(
+                    timestamp: timestamp,
+                    id: "child-session",
+                    forkedFromID: "parent-session",
+                    payloadTimestamp: timestamp),
+                CodexCompactSubagentFixture.turnContext(timestamp: timestamp, model: model),
+                CodexCompactSubagentFixture.tokenCount(
                     timestamp: env.isoString(for: day.addingTimeInterval(1)),
                     model: model,
                     total: (input: 1100, cached: 920, output: 110),
                     last: (input: 100, cached: 20, output: 10)),
-                self.tokenCount(
+                CodexCompactSubagentFixture.tokenCount(
                     timestamp: env.isoString(for: day.addingTimeInterval(2)),
                     model: model,
                     total: (input: 1250, cached: 940, output: 125),
@@ -123,22 +117,18 @@ struct CodexPaginatedHistoryAccountingTests {
             day: day,
             filename: "rollout-\(timestamp)-ordinary-fork.jsonl",
             contents: env.jsonl([
-                [
-                    "type": "session_meta",
-                    "timestamp": timestamp,
-                    "payload": [
-                        "id": "child-session",
-                        "forked_from_id": "parent-session",
-                        "timestamp": timestamp,
-                    ],
-                ],
-                self.turnContext(timestamp: timestamp, model: model),
-                self.tokenCount(
+                CodexCompactSubagentFixture.sessionMeta(
+                    timestamp: timestamp,
+                    id: "child-session",
+                    forkedFromID: "parent-session",
+                    payloadTimestamp: timestamp),
+                CodexCompactSubagentFixture.turnContext(timestamp: timestamp, model: model),
+                CodexCompactSubagentFixture.tokenCount(
                     timestamp: env.isoString(for: day.addingTimeInterval(1)),
                     model: model,
                     total: (input: 1100, cached: 920, output: 110),
                     last: (input: 40, cached: 20, output: 5)),
-                self.tokenCount(
+                CodexCompactSubagentFixture.tokenCount(
                     timestamp: env.isoString(for: day.addingTimeInterval(2)),
                     model: model,
                     total: (input: 1200, cached: 940, output: 120),
@@ -184,13 +174,13 @@ struct CodexPaginatedHistoryAccountingTests {
                         ],
                     ],
                 ],
-                self.turnContext(timestamp: timestamp, model: model),
-                self.tokenCount(
+                CodexCompactSubagentFixture.turnContext(timestamp: timestamp, model: model),
+                CodexCompactSubagentFixture.tokenCount(
                     timestamp: env.isoString(for: day.addingTimeInterval(1)),
                     model: model,
                     total: (input: 1100, cached: 920, output: 110),
                     last: (input: 40, cached: 20, output: 5)),
-                self.tokenCount(
+                CodexCompactSubagentFixture.tokenCount(
                     timestamp: env.isoString(for: day.addingTimeInterval(2)),
                     model: model,
                     total: (input: 1200, cached: 940, output: 120),
@@ -227,16 +217,12 @@ struct CodexPaginatedHistoryAccountingTests {
             day: day,
             filename: "rollout-\(timestamp)-\(ancestorID).jsonl",
             contents: env.jsonl([
-                [
-                    "type": "session_meta",
-                    "timestamp": timestamp,
-                    "payload": [
-                        "id": ancestorID,
-                        "timestamp": timestamp,
-                    ],
-                ],
-                self.turnContext(timestamp: timestamp, model: model),
-                self.tokenCount(
+                CodexCompactSubagentFixture.sessionMeta(
+                    timestamp: timestamp,
+                    id: ancestorID,
+                    payloadTimestamp: timestamp),
+                CodexCompactSubagentFixture.turnContext(timestamp: timestamp, model: model),
+                CodexCompactSubagentFixture.tokenCount(
                     timestamp: env.isoString(for: day.addingTimeInterval(1)),
                     model: model,
                     total: (input: 50, cached: 40, output: 5),
@@ -263,13 +249,13 @@ struct CodexPaginatedHistoryAccountingTests {
                         ],
                     ],
                 ],
-                self.turnContext(timestamp: pageOneFork, model: model),
-                self.tokenCount(
+                CodexCompactSubagentFixture.turnContext(timestamp: pageOneFork, model: model),
+                CodexCompactSubagentFixture.tokenCount(
                     timestamp: env.isoString(for: day.addingTimeInterval(3)),
                     model: model,
                     total: (input: 150, cached: 120, output: 15),
                     last: (input: 100, cached: 80, output: 10)),
-                self.tokenCount(
+                CodexCompactSubagentFixture.tokenCount(
                     timestamp: env.isoString(for: day.addingTimeInterval(4)),
                     model: model,
                     total: (input: 1000, cached: 800, output: 80),
@@ -307,18 +293,17 @@ struct CodexPaginatedHistoryAccountingTests {
                         ],
                     ],
                 ],
-                self.turnContext(timestamp: pageTwoStarted, model: model),
-                self.tokenCount(
+                CodexCompactSubagentFixture.turnContext(timestamp: pageTwoStarted, model: model),
+                CodexCompactSubagentFixture.tokenCount(
                     timestamp: env.isoString(for: day.addingTimeInterval(6)),
                     model: model,
                     total: (input: 1100, cached: 880, output: 90),
                     last: (input: 100, cached: 80, output: 10)),
-                [
-                    "type": "session_meta",
-                    "timestamp": pageTwoStarted,
-                    "payload": ["id": ancestorID, "timestamp": timestamp],
-                ],
-                self.tokenCount(
+                CodexCompactSubagentFixture.sessionMeta(
+                    timestamp: pageTwoStarted,
+                    id: ancestorID,
+                    payloadTimestamp: timestamp),
+                CodexCompactSubagentFixture.tokenCount(
                     timestamp: env.isoString(for: day.addingTimeInterval(7)),
                     model: model,
                     total: (input: 1300, cached: 1000, output: 110),
@@ -346,7 +331,8 @@ struct CodexPaginatedHistoryAccountingTests {
                 options: &options)
         }
         for pass in 201...220 {
-            let reopened = CostUsageStore(cacheRoot: env.cacheRoot).syncLoadCodexCache(calendar: .current)
+            let reopened = CostUsageStore(cacheRoot: env.cacheRoot, home: env.codexStoreHome)
+                .syncLoadCodexCache(calendar: .current)
             if reopened.codexScanCatchUpPending != true { break }
             report = CostUsageScanner.loadDailyReport(
                 provider: .codex, since: day, until: day, now: day.addingTimeInterval(Double(pass)), options: options)
@@ -356,7 +342,8 @@ struct CodexPaginatedHistoryAccountingTests {
         // with each page owning only its suffix: 50 + 950 + 300 = 1,300.
         #expect(self.inputTokens(report) == 1300)
         #expect(report.data.map(\.outputTokens).reduce(0) { $0 + ($1 ?? 0) } == 110)
-        let completed = CostUsageStore(cacheRoot: env.cacheRoot).syncLoadCodexCache(calendar: .current)
+        let completed = CostUsageStore(cacheRoot: env.cacheRoot, home: env.codexStoreHome)
+            .syncLoadCodexCache(calendar: .current)
         #expect(completed.files[pageTwoFile.path]?.codexRows?.map(\.input) == [100, 200])
         #expect(completed.files[pageTwoFile.path]?.codexScanComplete == true)
         #expect(completed.codexScanCatchUpPending != true)
@@ -383,13 +370,12 @@ struct CodexPaginatedHistoryAccountingTests {
             day: day,
             filename: "rollout-\(timestamp)-\(ancestorID).jsonl",
             contents: env.jsonl([
-                [
-                    "type": "session_meta",
-                    "timestamp": timestamp,
-                    "payload": ["id": ancestorID, "timestamp": timestamp],
-                ],
-                self.turnContext(timestamp: timestamp, model: model),
-                self.tokenCount(
+                CodexCompactSubagentFixture.sessionMeta(
+                    timestamp: timestamp,
+                    id: ancestorID,
+                    payloadTimestamp: timestamp),
+                CodexCompactSubagentFixture.turnContext(timestamp: timestamp, model: model),
+                CodexCompactSubagentFixture.tokenCount(
                     timestamp: env.isoString(for: day.addingTimeInterval(1)),
                     model: model,
                     total: (input: 50, cached: 40, output: 5),
@@ -416,13 +402,13 @@ struct CodexPaginatedHistoryAccountingTests {
                         ],
                     ],
                 ],
-                self.turnContext(timestamp: pageOneFork, model: model),
-                self.tokenCount(
+                CodexCompactSubagentFixture.turnContext(timestamp: pageOneFork, model: model),
+                CodexCompactSubagentFixture.tokenCount(
                     timestamp: env.isoString(for: day.addingTimeInterval(3)),
                     model: model,
                     total: (input: 150, cached: 120, output: 15),
                     last: (input: 100, cached: 80, output: 10)),
-                self.tokenCount(
+                CodexCompactSubagentFixture.tokenCount(
                     timestamp: env.isoString(for: day.addingTimeInterval(4)),
                     model: model,
                     total: (input: 1000, cached: 800, output: 80),
@@ -450,13 +436,13 @@ struct CodexPaginatedHistoryAccountingTests {
                         ],
                     ],
                 ],
-                self.turnContext(timestamp: pageTwoStarted, model: model),
-                self.tokenCount(
+                CodexCompactSubagentFixture.turnContext(timestamp: pageTwoStarted, model: model),
+                CodexCompactSubagentFixture.tokenCount(
                     timestamp: env.isoString(for: day.addingTimeInterval(6)),
                     model: model,
                     total: (input: 1100, cached: 880, output: 90),
                     last: (input: 100, cached: 80, output: 10)),
-                self.tokenCount(
+                CodexCompactSubagentFixture.tokenCount(
                     timestamp: env.isoString(for: day.addingTimeInterval(7)),
                     model: model,
                     total: (input: 1300, cached: 1000, output: 110),
@@ -477,7 +463,7 @@ struct CodexPaginatedHistoryAccountingTests {
             options: options)
         #expect(self.inputTokens(cold) == 1300)
 
-        var legacy = CostUsageStoreAccess.read(cacheRoot: env.cacheRoot)
+        var legacy = CostUsageStoreAccess.read(cacheRoot: env.cacheRoot, home: env.codexStoreHome)
         let pageTwoPath = try #require(legacy.files.keys.first { $0.contains("_page-two") })
         var pageTwo = try #require(legacy.files[pageTwoPath])
         let dayKey = CostUsageScanner.CostUsageDayRange.dayKey(from: day)
@@ -486,7 +472,7 @@ struct CodexPaginatedHistoryAccountingTests {
         pageTwo.codexParserRevision = CostUsageFileUsage.currentCodexParserRevision - 1
         legacy.files[pageTwoPath] = pageTwo
         legacy.days = [dayKey: [normalized: [2250, 1760, 185]]]
-        CostUsageStoreAccess.replace(cacheRoot: env.cacheRoot, cache: legacy)
+        CostUsageStoreAccess.replace(cacheRoot: env.cacheRoot, home: env.codexStoreHome, cache: legacy)
 
         options.forceRescan = false
         let warm = CostUsageScanner.loadDailyReport(
@@ -497,7 +483,8 @@ struct CodexPaginatedHistoryAccountingTests {
             options: options)
         #expect(self.inputTokens(warm) == 1300)
         #expect(
-            CostUsageStoreAccess.read(cacheRoot: env.cacheRoot).files[pageTwoPath]?.hasCurrentCodexParser
+            CostUsageStoreAccess.read(cacheRoot: env.cacheRoot, home: env.codexStoreHome).files[pageTwoPath]?
+                .hasCurrentCodexParser
                 == true)
     }
 
@@ -508,7 +495,8 @@ struct CodexPaginatedHistoryAccountingTests {
         sessionID: String,
         options: inout CostUsageScanner.Options) throws
     {
-        var partial = CostUsageStore(cacheRoot: env.cacheRoot).syncLoadCodexCache(calendar: .current)
+        var partial = CostUsageStore(cacheRoot: env.cacheRoot, home: env.codexStoreHome)
+            .syncLoadCodexCache(calendar: .current)
         #expect(partial.files[file.path]?.hasBufferedCodexUnresolvedForkLines == true)
         let byteLimit = options.maxCodexSessionFileBytes
         // Hydration resolves the parent on a later refresh; stop immediately after replaying the first event.
@@ -521,13 +509,15 @@ struct CodexPaginatedHistoryAccountingTests {
                 until: day,
                 now: day.addingTimeInterval(Double(pass)),
                 options: options)
-            partial = CostUsageStore(cacheRoot: env.cacheRoot).syncLoadCodexCache(calendar: .current)
+            partial = CostUsageStore(cacheRoot: env.cacheRoot, home: env.codexStoreHome)
+                .syncLoadCodexCache(calendar: .current)
         }
         options.maxCodexSessionFileBytes = 1
         options.maxCodexScanBytesPerRefresh = 1
         _ = CostUsageScanner.loadDailyReport(
             provider: .codex, since: day, until: day, now: day.addingTimeInterval(200), options: options)
-        partial = CostUsageStore(cacheRoot: env.cacheRoot).syncLoadCodexCache(calendar: .current)
+        partial = CostUsageStore(cacheRoot: env.cacheRoot, home: env.codexStoreHome)
+            .syncLoadCodexCache(calendar: .current)
         let page = try #require(partial.files[file.path])
         #expect(page.codexScanComplete == false)
         #expect(page.codexRows?.map(\.input) == [100])
@@ -542,46 +532,5 @@ struct CodexPaginatedHistoryAccountingTests {
 
     private func inputTokens(_ report: CostUsageDailyReport) -> Int {
         report.data.map(\.inputTokens).reduce(0) { $0 + ($1 ?? 0) }
-    }
-
-    private func turnContext(timestamp: String, model: String) -> [String: Any] {
-        [
-            "type": "turn_context",
-            "timestamp": timestamp,
-            "payload": [
-                "model": model,
-            ],
-        ]
-    }
-
-    private func tokenCount(
-        timestamp: String,
-        model: String,
-        total: Usage,
-        last: Usage?) -> [String: Any]
-    {
-        var info: [String: Any] = [
-            "model": model,
-            "total_token_usage": [
-                "input_tokens": total.input,
-                "cached_input_tokens": total.cached,
-                "output_tokens": total.output,
-            ],
-        ]
-        if let last {
-            info["last_token_usage"] = [
-                "input_tokens": last.input,
-                "cached_input_tokens": last.cached,
-                "output_tokens": last.output,
-            ]
-        }
-        return [
-            "type": "event_msg",
-            "timestamp": timestamp,
-            "payload": [
-                "type": "token_count",
-                "info": info,
-            ],
-        ]
     }
 }

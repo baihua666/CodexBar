@@ -130,6 +130,7 @@ struct CostUsagePricingRaceTests {
         cache.timeZoneIdentifier = range.calendar.timeZone.identifier
         _ = CostUsageStoreAccess.replace(
             cacheRoot: environment.cacheRoot,
+            home: environment.codexStoreHome,
             cache: cache,
             calendar: range.calendar)
 
@@ -140,6 +141,7 @@ struct CostUsagePricingRaceTests {
             cacheRead: 999)
         let restored = CostUsageStoreAccess.read(
             cacheRoot: environment.cacheRoot,
+            home: environment.codexStoreHome,
             calendar: range.calendar)
         let report = CostUsageScanner.buildCodexReportFromCache(
             cache: restored,
@@ -181,7 +183,8 @@ private struct PricingRaceFixture {
 
     init() throws {
         let environment = try CostUsageTestEnvironment()
-        let day = try environment.makeLocalNoon(year: 2026, month: 8, day: 7)
+        // After the 2026-08-21 Sol repricing, so catalog rates apply instead of historical bundled rates.
+        let day = try environment.makeLocalNoon(year: 2026, month: 9, day: 7)
         let timestamp = environment.isoString(for: day)
         let entries: [[String: Any]] = [
             ["type": "turn_context", "timestamp": timestamp, "payload": ["model": "gpt-5.6-sol"]],
@@ -231,6 +234,7 @@ private struct PricingRaceFixture {
     func readReport() -> CostUsageDailyReport {
         let cache = CostUsageStoreAccess.read(
             cacheRoot: self.environment.cacheRoot,
+            home: self.environment.codexStoreHome,
             calendar: self.range.calendar)
         return CostUsageScanner.buildCodexReportFromCache(
             cache: cache,

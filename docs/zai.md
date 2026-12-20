@@ -142,7 +142,8 @@ Copy each value once, on one line. Multi-line or duplicated IDs can make the API
   - A single Coding Plan limit becomes primary. With multiple limits, the first becomes primary and the last becomes secondary after sorting by duration; unknown durations sort last.
   - `TIME_LIMIT` → a separate MCP lane when a Coding Plan window is available, otherwise the primary MCP window; never a fabricated monthly Coding Plan window.
 - Usage percentage:
-  - Empty or unrecognized quota limits remain unavailable; they never imply 0% used. Reported zero usage remains visible, and plan details and optional analytics are retained without a quota window.
+  - Empty or wholly unrecognized quota limits show Coding Plan usage as unavailable and direct users to Usage Dashboard; they never imply 0% used. Unknown string limit types are skipped without requiring legacy window fields. Mixed responses retain recognized windows and explain that additional quota is unavailable. Malformed entries and unsupported response envelopes fail with Dashboard guidance. Reported zero usage, plan details, and optional analytics remain supported.
+  - `CREDIT_LIMIT` supports points-based quotas using the supplied counts. An unknown plan shape is not treated as verified GLM Coding Plan V3 compatibility.
   - An integer `percentage` is required. When a positive `usage` limit and a `currentValue` or `remaining` count are present, the counts determine the used percentage. The result is clamped to 0–100%.
 - Window duration:
   - Unit + number → minutes/hours/days.
@@ -157,5 +158,15 @@ Copy each value once, on one line. Multi-line or duplicated IDs can make the API
 - `Sources/CodexBarCore/Resources/Plugins/zai.js` (quota parsing and window mapping)
 - `Sources/CodexBarCore/Providers/Zai/ZaiProviderDescriptor.swift`
 - `Sources/CodexBarCore/Providers/Zai/ZaiSettingsReader.swift`
-- `Sources/CodexBar/ZaiTokenStore.swift` (legacy migration helper)
+- `Sources/CodexBar/Providers/Zai/ZaiTokenStore.swift` (legacy migration helper)
 - `Tests/CodexBarTests/ProviderPluginDetailsParityTests.swift` (quota fixtures, including credit limits)
+
+## Prepaid-only accounts
+
+BigModel CN personal accounts without a Coding Plan can report their prepaid CNY balance using the same API key.
+When the quota endpoint explicitly reports no Coding Plan, CodexBar reads the existing account-balance endpoint
+and shows a balance-only snapshot. If that lookup fails, the provider remains unavailable. Other quota errors
+retain their normal failure behavior. International z.ai balances remain unsupported until an endpoint is verified.
+
+The **Balance** menu-bar element uses the account balance. Automatic text also uses it for balance-only accounts;
+accounts with subscription quotas keep their quota percentage alongside the optional Balance element.

@@ -22,10 +22,9 @@ struct PluginFetchOptions: CommanderParsable {
 
 extension CodexBarCLI {
     static func runPlugins(path: [String], values: ParsedValues) async {
-        let results = UserProviderPluginRegistry.refresh()
         switch path {
         case ["plugins", "list"]:
-            for result in results {
+            for result in UserProviderPluginRegistry.allResults {
                 if let plugin = result.plugin {
                     print("\(plugin.manifest.id.rawValue)\t\(plugin.manifest.name)\t\(plugin.fileURL.path)")
                 } else {
@@ -35,7 +34,7 @@ extension CodexBarCLI {
         case ["plugins", "fetch"]:
             await self.fetchPlugin(values: values)
         default:
-            Self.exit(code: .failure, message: "Unknown plugins command", kind: .args)
+            exit(code: .failure, message: "Unknown plugins command", kind: .args)
         }
     }
 
@@ -104,6 +103,9 @@ extension CodexBarCLI {
         for origin in binding.origins {
             writeStderr("  origin: \(origin)\n")
         }
+        if let dashboardURL = binding.dashboardURL {
+            writeStderr("  \(UsageFormatter.localized("Usage Dashboard")): \(dashboardURL)\n")
+        }
         writeStderr("  auth: \(binding.authMode)\n")
         writeStderr("  capabilities: \(binding.capabilities.joined(separator: ", "))\n")
         writeStderr("  secrets: \(binding.secretNames.joined(separator: ", "))\n")
@@ -120,11 +122,12 @@ extension CodexBarCLI {
 
     static func pluginSnapshotLines(plugin: UserProviderPlugin, snapshot: UsageSnapshot) -> [String] {
         var lines = [plugin.manifest.name]
-        if let primary = snapshot.primary {
-            lines.append("Primary: \(Int(primary.usedPercent.rounded()))% used")
-        }
-        if let secondary = snapshot.secondary {
-            lines.append("Secondary: \(Int(secondary.usedPercent.rounded()))% used")
+        for (fallback, window) in [
+            ("Primary", snapshot.primary), ("Secondary", snapshot.secondary), ("Tertiary", snapshot.tertiary),
+        ] {
+            if let window {
+                lines.append("\(window.title ?? fallback): \(Int(window.usedPercent.rounded()))% used")
+            }
         }
         if let cost = snapshot.providerCost {
             lines.append("Cost: \(cost.used) \(cost.currencyCode)")

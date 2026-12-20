@@ -21,51 +21,58 @@ extension CostUsageStoreReadWorkTests {
         let expected = fixture.fullCachedSnapshot(cache: fixture.canonical)
 
         let recorder = CostUsageStoreReadWorkRecorder(databaseURL: fixture.store.databaseURL)
-        CostUsageStore.readWorkRecorderForTesting = recorder
-        defer { CostUsageStore.readWorkRecorderForTesting = nil }
-        let fetcher = CostUsageFetcher(scannerOptions: fixture.options)
-        let status = await fetcher.codexScanCatchUpStatus()
-        let statusWork = recorder.snapshot()
-        #expect(status.pending)
-        #expect(status.totalFiles == 2)
-        #expect(status.completedFiles == 2)
-        #expect(statusWork.retryPresenceRows == 1)
-        #expect(statusWork.usageRows == 0)
-        #expect(statusWork.usageRowDecodeAttempts == 0)
-        #expect(statusWork.bufferedLines == 0)
-        #expect(statusWork.bufferedPayloadBytes == 0)
-        #expect(statusWork.readViewConversions == 1)
-        #expect(statusWork.readViewConversionsInTransaction == 0)
-        #expect(await fetcher.codexScanCatchUpStatus() == status)
+        var recordingHooks = CostUsageStoreTestHooks.current
+        recordingHooks.readWorkRecorder = recorder
+        try await CostUsageStoreTestHooks.$current.withValue(recordingHooks) {
+            let fetcher = CostUsageFetcher(scannerOptions: fixture.options)
+            let status = await fetcher.codexScanCatchUpStatus()
+            let statusWork = recorder.snapshot()
+            #expect(status.pending)
+            #expect(status.totalFiles == 2)
+            #expect(status.completedFiles == 2)
+            #expect(statusWork.retryPresenceRows == 1)
+            #expect(statusWork.usageRows == 0)
+            #expect(statusWork.usageRowDecodeAttempts == 0)
+            #expect(statusWork.bufferedLines == 0)
+            #expect(statusWork.bufferedPayloadBytes == 0)
+            #expect(statusWork.readViewConversions == 1)
+            #expect(statusWork.readViewConversionsInTransaction == 0)
+            #expect(await fetcher.codexScanCatchUpStatus() == status)
 
-        recorder.reset()
-        let result = try #require(await fixture.cachedSnapshot(details: true))
-        let reportWork = recorder.snapshot()
-        #expect(!result.snapshot.historyCoverageIsEstablished)
-        #expect(result.snapshot.last30DaysTokens == 104)
-        #expect(result.snapshot.last30DaysCostUSD == 0.008)
-        #expect(result.snapshot.daily == expected.daily)
-        #expect(result.snapshot.projects == expected.projects)
-        #expect(result.snapshot.sessions == expected.sessions)
-        // The metadata precheck and detail fallback both inspect presence without loading replay bodies.
-        #expect(reportWork.retryPresenceRows == 3)
-        #expect(reportWork.usageRows == 8)
-        #expect(reportWork.usageRowDecodeAttempts == 8)
-        #expect(reportWork.usagePayloadBytes > 0)
-        #expect(reportWork.bufferedLines == 0)
-        #expect(reportWork.bufferedPayloadBytes == 0)
-        #expect(reportWork.tokenSnapshotRows == 0)
-        #expect(reportWork.accumulatorRows == 0)
-        #expect(reportWork.readViewConversions == 3)
-        #expect(reportWork.integrityChecks == 1)
-        #expect(reportWork.readViewConversionsInTransaction == 0)
-        print("[cost-store-read-proof] malformed-replay pending=\(status.pending) " +
-            "coverage=\(result.snapshot.historyCoverageIsEstablished) " +
-            "status_usage_rows=\(statusWork.usageRows) report_usage_rows=\(reportWork.usageRows) " +
-            "status_replay_bytes=\(statusWork.bufferedPayloadBytes) " +
-            "report_replay_bytes=\(reportWork.bufferedPayloadBytes)")
-        CostUsageStore.readWorkRecorderForTesting = nil
-        #expect(await fixture.store.readSnapshot() == persisted)
+            recorder.reset()
+            let result = try #require(await fixture.cachedSnapshot(details: true))
+            let reportWork = recorder.snapshot()
+            #expect(!result.snapshot.historyCoverageIsEstablished)
+            #expect(result.snapshot.last30DaysTokens == 104)
+            #expect(result.snapshot.last30DaysCostUSD == 0.008)
+            #expect(result.snapshot.daily == expected.daily)
+            #expect(result.snapshot.projects == expected.projects)
+            #expect(result.snapshot.sessions == expected.sessions)
+            // Without a retained previous report, the report read runs once on the shared read store
+            // without loading replay bodies or re-running integrity checks.
+            #expect(reportWork.fileRows == fixture.fileCount)
+            #expect(reportWork.retryPresenceRows == 1)
+            #expect(reportWork.usageRows == 8)
+            #expect(reportWork.usageRowDecodeAttempts == 8)
+            #expect(reportWork.usagePayloadBytes > 0)
+            #expect(reportWork.bufferedLines == 0)
+            #expect(reportWork.bufferedPayloadBytes == 0)
+            #expect(reportWork.tokenSnapshotRows == 0)
+            #expect(reportWork.accumulatorRows == 0)
+            #expect(reportWork.readViewConversions == 1)
+            #expect(reportWork.integrityChecks == 0)
+            #expect(reportWork.readViewConversionsInTransaction == 0)
+            print("[cost-store-read-proof] malformed-replay pending=\(status.pending) " +
+                "coverage=\(result.snapshot.historyCoverageIsEstablished) " +
+                "status_usage_rows=\(statusWork.usageRows) report_usage_rows=\(reportWork.usageRows) " +
+                "status_replay_bytes=\(statusWork.bufferedPayloadBytes) " +
+                "report_replay_bytes=\(reportWork.bufferedPayloadBytes)")
+            var unrecordedHooks = CostUsageStoreTestHooks.current
+            unrecordedHooks.readWorkRecorder = nil
+            try await CostUsageStoreTestHooks.$current.withValue(unrecordedHooks) {
+                #expect(await fixture.store.readSnapshot() == persisted)
+            }
+        }
     }
 
     @Test(arguments: [false, true])
@@ -86,23 +93,25 @@ extension CostUsageStoreReadWorkTests {
         #expect(baseline.files[path]?.hasBufferedCodexForkRetryLines == true)
         try fixture.expectProjectionParity(baseline)
         let recorder = CostUsageStoreReadWorkRecorder(databaseURL: fixture.store.databaseURL)
-        CostUsageStore.readWorkRecorderForTesting = recorder
-        defer { CostUsageStore.readWorkRecorderForTesting = nil }
-        _ = fixture.store.syncLoadCodexReadView(calendar: fixture.calendar, purpose: .report)
-        #expect(recorder.snapshot().retryPresenceRows == 1)
-        #expect(recorder.snapshot().bufferedPayloadBytes == 0)
-        recorder.reset()
-        let buffers = await fixture.store.fetchBufferedLines(path: path)
-        #expect(buffers.count == 1)
-        #expect(recorder.snapshot().bufferedLines == 1)
-        #expect(recorder.snapshot().bufferedPayloadBytes == buffers.reduce(0) { $0 + $1.payload.count })
-        #expect(await fixture.store.fetchAccumulator(path: path) != nil)
-        #expect(recorder.snapshot().accumulatorRows == 1)
-        #expect(baseline.files[path]?.lastCountedTotals != nil)
-        #expect(baseline.files[path]?.codexTokenSnapshots?.count == 4)
-        #expect(baseline.files[path]?.codexReadRetryBufferPresence == nil)
-        #expect(!fixture.save(baseline).catchUpRequired)
-        #expect(fixture.store.syncLoadCodexCache(calendar: fixture.calendar) == baseline)
+        var recordingHooks = CostUsageStoreTestHooks.current
+        recordingHooks.readWorkRecorder = recorder
+        try await CostUsageStoreTestHooks.$current.withValue(recordingHooks) {
+            _ = fixture.store.syncLoadCodexReadView(calendar: fixture.calendar, purpose: .report)
+            #expect(recorder.snapshot().retryPresenceRows == 1)
+            #expect(recorder.snapshot().bufferedPayloadBytes == 0)
+            recorder.reset()
+            let buffers = await fixture.store.fetchBufferedLines(path: path)
+            #expect(buffers.count == 1)
+            #expect(recorder.snapshot().bufferedLines == 1)
+            #expect(recorder.snapshot().bufferedPayloadBytes == buffers.reduce(0) { $0 + $1.payload.count })
+            #expect(await fixture.store.fetchAccumulator(path: path) != nil)
+            #expect(recorder.snapshot().accumulatorRows == 1)
+            #expect(baseline.files[path]?.lastCountedTotals != nil)
+            #expect(baseline.files[path]?.codexTokenSnapshots?.count == 4)
+            #expect(baseline.files[path]?.codexReadRetryBufferPresence == nil)
+            #expect(!fixture.save(baseline).catchUpRequired)
+            #expect(fixture.store.syncLoadCodexCache(calendar: fixture.calendar) == baseline)
+        }
     }
 
     @Test(arguments: [false, true])
@@ -229,7 +238,11 @@ extension CostUsageStoreReadWorkTests {
             completedCurrentWindowRootPaths: roots,
             completedCurrentWindowFlatRootPaths: roots,
             cacheWideMigrationQueueActive: metadataOnlyPending ? nil : true)
-        CostUsageStoreAccess.replace(cacheRoot: fixture.env.cacheRoot, cache: cache, calendar: fixture.calendar)
+        CostUsageStoreAccess.replace(
+            cacheRoot: fixture.env.cacheRoot,
+            home: fixture.env.codexStoreHome,
+            cache: cache,
+            calendar: fixture.calendar)
 
         let status = await CostUsageFetcher(scannerOptions: fixture.options).codexScanCatchUpStatus()
         let cached = try #require(await fixture.cachedSnapshot())
@@ -289,9 +302,49 @@ extension CostUsageStoreReadWorkTests {
         #expect(try #require(breakdown.costUSD) > 0.006)
     }
 
-    @Test
-    func `missing parent forks retain unmetered coverage in project and session reports`() async throws {
-        let fixture = try ReadWorkFixture(fileCount: 2, rowsPerFile: 4, incomplete: true)
+    @Test(arguments: [false, true])
+    func `settled fork only cache retains unmetered rows and session details`(startsBeforeWindow: Bool) async throws {
+        let fixture = try ReadWorkFixture(fileCount: 1, rowsPerFile: 4)
+        defer { fixture.remove() }
+        var cache = fixture.canonical
+        cache.codexPreviousReport = CostUsageCodexPreviousReport(
+            report: fixture.fullReport(cache),
+            cache: cache,
+            reportSinceKey: fixture.range.sinceKey,
+            reportUntilKey: fixture.range.untilKey)
+        let path = try #require(cache.files.keys.first)
+        cache.files[path]?.days = [:]
+        cache.files[path]?.codexRows = []
+        cache.files[path]?.forkedFromId = "missing-fixture-parent"
+        cache.files[path]?.forkBaselineDependencyKey = "missing|fixture-parent"
+        cache.files[path]?.codexSession?.startedAtUnixMs = cache.lastScanUnixMs
+            - (startsBeforeWindow ? 86_400_000 : 0)
+        cache.days = [:]
+        #expect(!fixture.save(cache).catchUpRequired)
+        let baseline = fixture.store.syncLoadCodexCache(calendar: fixture.calendar)
+        let report = fixture.fullReport(baseline)
+        #expect(report.data.first?.unmeteredRequestCount == (startsBeforeWindow ? nil : 1))
+        let cached = try #require(await CostUsageFetcher.loadCachedCodexTokenSnapshotResult(
+            now: fixture.now,
+            historyDays: 1,
+            includePiSessions: false,
+            requireCompleteHistory: true,
+            scannerOptions: fixture.options,
+            environment: [:]))
+        #expect(cached.snapshot.daily.first?.coverageCounts == report.data.first?.coverageCounts)
+        #expect(cached.snapshot.summary(forLastDays: 1, calendar: fixture.calendar).coverage.unmetered
+            == (startsBeforeWindow ? 0 : 1))
+        #expect(cached.snapshot.sessions.count == 1)
+        #expect(cached.snapshot.detailsAreComplete)
+        #expect(cached.snapshot.hasSettledMissingParentGap)
+        #expect(!cached.snapshot.historyCoverageIsEstablished)
+    }
+
+    @Test(arguments: [false, true])
+    func `missing parent forks retain unmetered coverage in project and session reports`(
+        pending: Bool) async throws
+    {
+        let fixture = try ReadWorkFixture(fileCount: 2, rowsPerFile: 4, incomplete: pending)
         defer { fixture.remove() }
         var cache = fixture.canonical
         let path = try #require(cache.files.keys.min())
@@ -312,6 +365,17 @@ extension CostUsageStoreReadWorkTests {
         let cached = try #require(await fixture.cachedSnapshot(details: true))
         #expect(cached.snapshot.daily.first?.coverageCounts == report.data.first?.coverageCounts)
         #expect(cached.snapshot.summary(forLastDays: 1, calendar: fixture.calendar).coverage.unmetered == 1)
+        #expect(!cached.snapshot.historyCoverageIsEstablished)
+        #expect(cached.snapshot.historyScanIsPartial == !pending)
+        #expect(cached.snapshot.hasSettledMissingParentGap == !pending)
+        // Settled details carry the fork as unmetered coverage, so they replace older retained details.
+        #expect(cached.snapshot.detailsAreComplete == !pending)
+        let previous = try #require(CostUsageCodexPreviousReport(
+            report: report,
+            cache: cache,
+            reportSinceKey: fixture.range.sinceKey,
+            reportUntilKey: fixture.range.untilKey))
+        #expect(previous.hasMissingParentGap(sinceKey: fixture.range.sinceKey, untilKey: fixture.range.untilKey))
         #expect(report.summary?.totalTokens == 52)
         let view = fixture.store.syncLoadCodexReadView(calendar: fixture.calendar, purpose: .report)
         let sessions = view.sessions(
@@ -349,10 +413,14 @@ extension CostUsageStoreReadWorkTests {
 
 extension ReadWorkFixture {
     /// The pre-projection full-load path, including the fetcher's existing merge normalization.
+    /// Full details are complete only when this fixture's scan is complete.
     func fullCachedSnapshot(cache: CostUsageCache? = nil) -> CostUsageTokenSnapshot {
         let roots = CostUsageScanner.codexSessionsRoots(options: self.options)
         let full = CostUsageScanner.codexCache(
-            cache ?? CostUsageStoreAccess.read(cacheRoot: self.env.cacheRoot, calendar: self.calendar), scopedTo: roots)
+            cache ?? CostUsageStoreAccess.read(
+                cacheRoot: self.env.cacheRoot,
+                home: self.env.codexStoreHome,
+                calendar: self.calendar), scopedTo: roots)
         return CostUsageFetcher.tokenSnapshot(
             from: .merged([self.fullReport(full)]),
             now: self.now,
@@ -365,6 +433,7 @@ extension ReadWorkFixture {
                     cache: full, range: self.range, modelsDevCacheRoot: self.env.cacheRoot)),
             sessions: CostUsageScanner.buildCodexSessionBreakdownsFromCache(
                 cache: full, range: self.range, modelsDevCacheRoot: self.env.cacheRoot, sessionRoots: roots),
+            detailsAreComplete: !self.incomplete,
             updatedAt: self.now)
     }
 

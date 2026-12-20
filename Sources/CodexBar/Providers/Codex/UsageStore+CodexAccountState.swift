@@ -43,7 +43,7 @@ extension UsageStore {
         async
     {
         let refreshStartedAt = Date()
-        self.prepareRefreshState(for: .codex)
+        self.prepareRefreshState(for: .codex, allowDisabled: allowDisabled)
         if self.prepareCodexAccountScopedRefreshIfNeeded() {
             phaseDidChange?(.invalidated)
         }
@@ -99,14 +99,7 @@ extension UsageStore {
         self.clearCodexPublishedUsageState(
             preserveSessionQuotaTransitionState: preserveSessionQuotaTransitionState)
 
-        self.credits = nil
-        self.lastCreditsError = nil
-        self.lastCreditsSnapshot = nil
-        self.lastCreditsSnapshotAccountKey = nil
-        self.lastCreditsSnapshotOwnerGuard = nil
-        self.lastCreditsSource = .none
-        self.creditsFailureStreak = 0
-
+        self.clearCodexPublishedCredits()
         self.clearCodexOpenAIWebStateForAccountTransition(targetEmail: self.codexAccountEmailForOpenAIDashboard())
 
         self.persistWidgetSnapshot(reason: "codex-account-invalidate")
@@ -131,7 +124,18 @@ extension UsageStore {
         return true
     }
 
+    func clearCodexPublishedCredits() {
+        self.credits = nil
+        self.lastCreditsError = nil
+        self.lastCreditsSnapshot = nil
+        self.lastCreditsSnapshotAccountKey = nil
+        self.lastCreditsSnapshotOwnerGuard = nil
+        self.lastCreditsSource = .none
+        self.creditsFailureStreak = 0
+    }
+
     func clearCodexPublishedUsageState(preserveSessionQuotaTransitionState: Bool = false) {
+        self.invalidateGenericWidgetUsage(for: .codex)
         self.snapshots.removeValue(forKey: .codex)
         self.errors[.codex] = nil
         self.lastSourceLabels.removeValue(forKey: .codex)
@@ -200,7 +204,7 @@ extension UsageStore {
             currentIdentity == .unresolved ? CodexIdentityResolver.resolve(accountId: nil, email: resolvedEmail) :
                 currentIdentity,
             fallbackEmail: resolvedEmail ?? "")
-        let accountKey = Self.normalizeCodexAccountScopedKey(resolvedEmail ?? Self.email(for: resolvedIdentity))
+        let accountKey = CodexIdentityResolver.normalizeEmail(resolvedEmail ?? Self.email(for: resolvedIdentity))
         guard resolvedIdentity != .unresolved || accountKey != nil else { return }
         self.lastCodexAccountScopedRefreshGuard = CodexAccountScopedRefreshGuard(
             source: resolvedSource,
@@ -219,7 +223,7 @@ extension UsageStore {
                 source: self.settings.codexResolvedActiveSource,
                 preferCurrentSnapshot: preferCurrentSnapshot,
                 allowLastKnownLiveFallback: allowLastKnownLiveFallback),
-            accountKey: self.codexAccountScopedRefreshKey(
+            accountKey: self.codexAccountScopedRefreshEmail(
                 preferCurrentSnapshot: preferCurrentSnapshot,
                 allowLastKnownLiveFallback: allowLastKnownLiveFallback),
             authFingerprint: self.currentCodexAuthFingerprint(source: self.settings.codexResolvedActiveSource))
@@ -227,19 +231,13 @@ extension UsageStore {
 
     func currentCodexOpenAIWebRefreshGuard() -> CodexAccountScopedRefreshGuard {
         let source = self.settings.codexResolvedActiveSource
-        let accountKey: String? = switch self.settings.codexResolvedActiveSource {
-        case .liveSystem:
-            Self
-                .normalizeCodexAccountScopedKey(self.settings.codexAccountReconciliationSnapshot.liveSystemAccount?
-                    .email)
-        case .managedAccount:
-            Self.normalizeCodexAccountScopedKey(self.currentManagedCodexRuntimeEmail())
-        case let .profileHome(path):
-            Self.normalizeCodexAccountScopedKey(self.currentProfileCodexRuntimeEmail(path: path))
-        }
+        let accountKey = self.currentCodexDashboardExpectedScopedEmail()
         return CodexAccountScopedRefreshGuard(
             source: source,
-            identity: self.currentCodexOpenAIWebIdentity(source: source),
+            identity: self.currentCodexRuntimeIdentity(
+                source: source,
+                preferCurrentSnapshot: false,
+                allowLastKnownLiveFallback: false),
             accountKey: accountKey,
             authFingerprint: self.currentCodexAuthFingerprint(source: source))
     }
@@ -268,19 +266,15 @@ extension UsageStore {
         let fingerprintsAllowApply = Self.codexGuardAuthFingerprintAllowsUsageApply(
             currentGuard,
             expectedGuard)
-        let expectedAuthFingerprint = CodexAuthFingerprint.normalize(expectedGuard.authFingerprint)
-        let currentAuthFingerprint = CodexAuthFingerprint.normalize(currentGuard.authFingerprint)
-        let canProveNilToCurrentAuth = expectedAuthFingerprint == nil && currentAuthFingerprint != nil
-        let resultIdentity = CodexIdentityResolver.resolve(accountId: nil, email: usage.accountEmail(for: .codex))
-        let resultAccountKey = Self.normalizeCodexAccountScopedKey(usage.accountEmail(for: .codex))
-        let resultMatchesCurrentAccountKey = Self.codexUsageResultAccountKeyMatchesCurrentGuard(
-            resultAccountKey,
-            expectedGuard: expectedGuard,
-            currentGuard: currentGuard)
+        let canProveNilToCurrentAuth = expectedGuard.authFingerprint == nil && currentGuard.authFingerprint != nil
+        let resultEmail = usage.accountEmail(for: .codex)
+        let resultIdentity = CodexIdentityResolver.resolve(accountId: nil, email: resultEmail)
+        let resultAccountKey = CodexIdentityResolver.normalizeEmail(resultEmail)
 
         if expectedGuard.identity != .unresolved {
             guard Self.codexGuardIdentityAndEmailMatch(currentGuard, expectedGuard) else { return false }
-            guard resultMatchesCurrentAccountKey else { return false }
+            if let currentKey = currentGuard.accountKey, let resultKey = resultAccountKey ?? expectedGuard.accountKey,
+               currentKey != resultKey { return false }
             if fingerprintsAllowApply {
                 return true
             }
@@ -303,9 +297,7 @@ extension UsageStore {
             guard canProveNilToCurrentAuth else { return false }
             guard let currentAccountKey = currentGuard.accountKey else { return true }
             return resultAccountKey == currentAccountKey
-        case .managedAccount:
-            return false
-        case .profileHome:
+        case .managedAccount, .profileHome:
             return false
         }
     }
@@ -333,48 +325,35 @@ extension UsageStore {
         return currentGuard
     }
 
-    func shouldApplyCodexScopedNonUsageResult(expectedGuard: CodexAccountScopedRefreshGuard) -> Bool {
-        self.codexScopedNonUsageSuccessApplyGuard(expectedGuard: expectedGuard) != nil
-    }
-
     func shouldApplyCodexScopedNonUsageFailure(expectedGuard: CodexAccountScopedRefreshGuard) -> Bool {
-        let currentGuard = self.freshCodexAccountScopedRefreshGuard()
-        guard currentGuard.source == expectedGuard.source else { return false }
-        guard Self.codexGuardAuthFingerprintMatches(currentGuard, expectedGuard) else { return false }
-        guard expectedGuard.identity != .unresolved else { return false }
-        return Self.codexGuardIdentityAndEmailMatch(currentGuard, expectedGuard)
+        self.shouldApplyCodexScopedFailure(expectedGuard: expectedGuard) && expectedGuard.identity != .unresolved
     }
 
     func shouldApplyOpenAIDashboardRefreshGuard(
         expectedGuard: CodexAccountScopedRefreshGuard,
         routingTargetEmail: String?) -> Bool
     {
-        let normalizedRoutingTargetEmail = CodexIdentityResolver.normalizeEmail(routingTargetEmail)
         let currentGuard = self.freshCodexOpenAIWebRefreshGuard()
         guard currentGuard.source == expectedGuard.source else { return false }
         guard Self.codexGuardAuthFingerprintAllowsUsageApply(currentGuard, expectedGuard) else { return false }
-
-        if expectedGuard.identity != .unresolved {
-            return Self.codexGuardIdentityAndEmailMatch(currentGuard, expectedGuard)
-        }
-
-        guard case .liveSystem = expectedGuard.source else { return false }
-        guard currentGuard.identity == .unresolved else { return false }
-        return CodexIdentityResolver.normalizeEmail(
-            self.currentCodexOpenAIWebTargetEmail(
-                allowCurrentSnapshotFallback: true,
-                allowLastKnownLiveFallback: false)) == normalizedRoutingTargetEmail
+        return self.matchesOpenAIWebTarget(currentGuard, expectedGuard, routingTargetEmail: routingTargetEmail)
     }
 
     func shouldApplyOpenAIWebNonSuccessResult(
         expectedGuard: CodexAccountScopedRefreshGuard,
         routingTargetEmail: String?) -> Bool
     {
-        let normalizedRoutingTargetEmail = CodexIdentityResolver.normalizeEmail(routingTargetEmail)
         let currentGuard = self.freshCodexOpenAIWebRefreshGuard()
         guard currentGuard.source == expectedGuard.source else { return false }
         guard Self.codexGuardAuthFingerprintMatches(currentGuard, expectedGuard) else { return false }
+        return self.matchesOpenAIWebTarget(currentGuard, expectedGuard, routingTargetEmail: routingTargetEmail)
+    }
 
+    private func matchesOpenAIWebTarget(
+        _ currentGuard: CodexAccountScopedRefreshGuard,
+        _ expectedGuard: CodexAccountScopedRefreshGuard,
+        routingTargetEmail: String?) -> Bool
+    {
         if expectedGuard.identity != .unresolved {
             return Self.codexGuardIdentityAndEmailMatch(currentGuard, expectedGuard)
         }
@@ -382,34 +361,26 @@ extension UsageStore {
         guard case .liveSystem = expectedGuard.source else { return false }
         guard currentGuard.identity == .unresolved else { return false }
         return CodexIdentityResolver.normalizeEmail(
-            self.currentCodexOpenAIWebTargetEmail(
-                allowCurrentSnapshotFallback: true,
-                allowLastKnownLiveFallback: false)) == normalizedRoutingTargetEmail
+            self.codexAccountScopedRefreshEmail(allowLastKnownLiveFallback: false)) == CodexIdentityResolver
+            .normalizeEmail(routingTargetEmail)
     }
 
     func shouldApplyOpenAIDashboardPolicyResult(
         expectedGuard: CodexAccountScopedRefreshGuard,
         routingTargetEmail: String?) -> Bool
     {
-        let normalizedRoutingTargetEmail = CodexIdentityResolver.normalizeEmail(routingTargetEmail)
         let currentGuard = self.freshCodexOpenAIWebRefreshGuard()
         guard currentGuard.source == expectedGuard.source else { return false }
 
         if expectedGuard.identity != .unresolved {
             if Self.codexGuardIdentityAndEmailMatch(currentGuard, expectedGuard) {
-                return Self.codexGuardAuthFingerprintMatches(currentGuard, expectedGuard) ||
-                    Self.codexGuardAuthFingerprintAllowsUsageApply(currentGuard, expectedGuard)
+                return Self.codexGuardAuthFingerprintAllowsUsageApply(currentGuard, expectedGuard)
             }
             return Self.codexGuardAuthFingerprintAllowsProviderTransitionCleanup(currentGuard, expectedGuard)
         }
 
-        guard case .liveSystem = expectedGuard.source else { return false }
-        guard currentGuard.identity == .unresolved else { return false }
         guard Self.codexGuardAuthFingerprintMatches(currentGuard, expectedGuard) else { return false }
-        return CodexIdentityResolver.normalizeEmail(
-            self.currentCodexOpenAIWebTargetEmail(
-                allowCurrentSnapshotFallback: true,
-                allowLastKnownLiveFallback: false)) == normalizedRoutingTargetEmail
+        return self.matchesOpenAIWebTarget(currentGuard, expectedGuard, routingTargetEmail: routingTargetEmail)
     }
 
     func codexDashboardKnownOwnerCandidates() -> [CodexDashboardKnownOwnerCandidate] {
@@ -444,7 +415,10 @@ extension UsageStore {
         return CodexDashboardAuthorityInput(
             sourceKind: sourceKind,
             proof: CodexDashboardOwnershipProofContext(
-                currentIdentity: self.currentCodexOpenAIWebIdentity(source: source),
+                currentIdentity: self.currentCodexRuntimeIdentity(
+                    source: source,
+                    preferCurrentSnapshot: false,
+                    allowLastKnownLiveFallback: false),
                 expectedScopedEmail: self.currentCodexDashboardExpectedScopedEmail(),
                 trustedCurrentUsageEmail: self.trustedCurrentCodexUsageEmailForDashboardAuthority(),
                 dashboardSignedInEmail: dashboard.signedInEmail,
@@ -486,12 +460,7 @@ extension UsageStore {
         _ lhs: CodexAccountScopedRefreshGuard,
         _ rhs: CodexAccountScopedRefreshGuard) -> Bool
     {
-        let lhsFingerprint = CodexAuthFingerprint.normalize(lhs.authFingerprint)
-        let rhsFingerprint = CodexAuthFingerprint.normalize(rhs.authFingerprint)
-        if lhsFingerprint != nil || rhsFingerprint != nil {
-            return lhsFingerprint == rhsFingerprint
-        }
-        return true
+        lhs.authFingerprint == rhs.authFingerprint
     }
 
     nonisolated static func codexGuardAuthFingerprintAllowsUsageApply(
@@ -501,27 +470,21 @@ extension UsageStore {
         if self.codexGuardAuthFingerprintMatches(lhs, rhs) {
             return true
         }
-        let lhsFingerprint = CodexAuthFingerprint.normalize(lhs.authFingerprint)
-        let rhsFingerprint = CodexAuthFingerprint.normalize(rhs.authFingerprint)
-        guard lhsFingerprint != nil, rhsFingerprint != nil else { return false }
-        guard case .providerAccount = rhs.identity,
-              self.codexGuardIdentityAndEmailMatch(lhs, rhs)
-        else { return false }
-        guard case .liveSystem = lhs.source else { return true }
-        return true
+        guard lhs.authFingerprint != nil, rhs.authFingerprint != nil,
+              case .providerAccount = rhs.identity else { return false }
+        return self.codexGuardIdentityAndEmailMatch(lhs, rhs)
     }
 
     private nonisolated static func codexGuardAuthFingerprintAllowsProviderTransitionCleanup(
         _ lhs: CodexAccountScopedRefreshGuard,
         _ rhs: CodexAccountScopedRefreshGuard) -> Bool
     {
-        let lhsFingerprint = CodexAuthFingerprint.normalize(lhs.authFingerprint)
-        let rhsFingerprint = CodexAuthFingerprint.normalize(rhs.authFingerprint)
-        guard let lhsFingerprint, let rhsFingerprint, lhsFingerprint != rhsFingerprint else { return false }
+        guard let lhsFingerprint = lhs.authFingerprint, let rhsFingerprint = rhs.authFingerprint,
+              lhsFingerprint != rhsFingerprint else { return false }
         guard case .providerAccount = rhs.identity else { return false }
         guard lhs.identity == rhs.identity else { return false }
-        guard let lhsEmail = CodexIdentityResolver.normalizeEmail(lhs.accountKey),
-              let rhsEmail = CodexIdentityResolver.normalizeEmail(rhs.accountKey)
+        guard let lhsEmail = lhs.accountKey,
+              let rhsEmail = rhs.accountKey
         else { return false }
         return lhsEmail != rhsEmail
     }
@@ -550,23 +513,7 @@ extension UsageStore {
     {
         guard lhs.identity == rhs.identity else { return false }
         guard case .providerAccount = lhs.identity else { return true }
-        guard let lhsEmail = CodexIdentityResolver.normalizeEmail(lhs.accountKey),
-              let rhsEmail = CodexIdentityResolver.normalizeEmail(rhs.accountKey)
-        else { return false }
-        return lhsEmail == rhsEmail
-    }
-
-    private nonisolated static func codexUsageResultAccountKeyMatchesCurrentGuard(
-        _ resultAccountKey: String?,
-        expectedGuard: CodexAccountScopedRefreshGuard,
-        currentGuard: CodexAccountScopedRefreshGuard) -> Bool
-    {
-        guard let currentAccountKey = currentGuard.accountKey else { return true }
-        guard let resultAccountKey else {
-            guard let expectedAccountKey = expectedGuard.accountKey else { return true }
-            return expectedAccountKey == currentAccountKey
-        }
-        return resultAccountKey == currentAccountKey
+        return lhs.accountKey != nil && lhs.accountKey == rhs.accountKey
     }
 
     func currentCodexAuthFingerprint(source: CodexActiveSource) -> String? {
@@ -584,16 +531,6 @@ extension UsageStore {
             }
             return CodexAuthFingerprint.normalize(profileAccount.authFingerprint)
         }
-    }
-
-    func codexAccountScopedRefreshKey(
-        preferCurrentSnapshot: Bool = true,
-        allowLastKnownLiveFallback: Bool = true) -> String?
-    {
-        Self.normalizeCodexAccountScopedKey(
-            self.codexAccountScopedRefreshEmail(
-                preferCurrentSnapshot: preferCurrentSnapshot,
-                allowLastKnownLiveFallback: allowLastKnownLiveFallback))
     }
 
     func codexAccountScopedRefreshEmail(
@@ -617,17 +554,9 @@ extension UsageStore {
                 return snapshotEmail
             }
 
-            if allowLastKnownLiveFallback,
-               let lastKnown = Self.normalizeCodexAccountScopedEmail(self.lastKnownLiveSystemCodexEmail)
-            {
-                return lastKnown
-            }
-
-            return nil
+            return allowLastKnownLiveFallback ? Self
+                .normalizeCodexAccountScopedEmail(self.lastKnownLiveSystemCodexEmail) : nil
         case .managedAccount:
-            if self.settings.codexSettingsSnapshot(tokenOverride: nil).managedAccountStoreUnreadable {
-                return nil
-            }
             return self.currentManagedCodexRuntimeEmail()
         case let .profileHome(path):
             return self.currentProfileCodexRuntimeEmail(path: path)
@@ -661,31 +590,7 @@ extension UsageStore {
 
             return .unresolved
         case .managedAccount:
-            guard !self.settings.codexSettingsSnapshot(tokenOverride: nil).managedAccountStoreUnreadable else {
-                return .unresolved
-            }
-            guard let activeStoredAccount = self.settings.codexAccountReconciliationSnapshot.activeStoredAccount else {
-                return .unresolved
-            }
-            return self.settings.codexAccountReconciliationSnapshot.managedRemoteIdentity(for: activeStoredAccount)
-        case let .profileHome(path):
-            guard let profileAccount = self.settings.codexAccountReconciliationSnapshot.profileHomeAccount(path: path)
-            else {
-                return .unresolved
-            }
-            return self.settings.codexAccountReconciliationSnapshot.runtimeIdentity(for: profileAccount)
-        }
-    }
-
-    private func currentCodexOpenAIWebIdentity(source: CodexActiveSource) -> CodexIdentity {
-        switch source {
-        case .liveSystem:
-            guard let liveSystem = self.settings.codexAccountReconciliationSnapshot.liveSystemAccount else {
-                return .unresolved
-            }
-            return self.settings.codexAccountReconciliationSnapshot.runtimeIdentity(for: liveSystem)
-        case .managedAccount:
-            guard !self.settings.codexSettingsSnapshot(tokenOverride: nil).managedAccountStoreUnreadable else {
+            guard !self.settings.codexSettingsSnapshot().managedAccountStoreUnreadable else {
                 return .unresolved
             }
             guard let activeStoredAccount = self.settings.codexAccountReconciliationSnapshot.activeStoredAccount else {
@@ -702,7 +607,7 @@ extension UsageStore {
     }
 
     func currentManagedCodexRuntimeEmail() -> String? {
-        guard !self.settings.codexSettingsSnapshot(tokenOverride: nil).managedAccountStoreUnreadable else {
+        guard !self.settings.codexSettingsSnapshot().managedAccountStoreUnreadable else {
             return nil
         }
         guard let activeStoredAccount = self.settings.codexAccountReconciliationSnapshot.activeStoredAccount else {
@@ -745,14 +650,9 @@ extension UsageStore {
             self.openAIDashboardCookieImportStatus = nil
         }
 
-        self.openAIDashboard = nil
-        self.openAIDashboardAttachmentAuthorized = false
-        self.lastOpenAIDashboardSnapshot = nil
-        self.lastOpenAIDashboardAttachmentAuthorized = false
+        self.clearOpenAIDashboardSnapshots()
         self.lastOpenAIDashboardError = nil
         self.openAIDashboardCookieImportDebugLog = nil
-        self.lastOpenAIDashboardCookieImportAttemptAt = nil
-        self.lastOpenAIDashboardCookieImportEmail = nil
     }
 
     static func normalizeCodexAccountScopedEmail(_ email: String?) -> String? {
@@ -760,10 +660,6 @@ extension UsageStore {
             return nil
         }
         return trimmed
-    }
-
-    static func normalizeCodexAccountScopedKey(_ email: String?) -> String? {
-        self.normalizeCodexAccountScopedEmail(email)?.lowercased()
     }
 
     static func codexIdentityGuardKey(_ identity: CodexIdentity) -> String? {

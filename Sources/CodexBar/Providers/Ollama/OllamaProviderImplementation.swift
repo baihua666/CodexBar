@@ -5,27 +5,15 @@ struct OllamaProviderImplementation: ProviderImplementation {
     let id: UsageProvider = .ollama
 
     @MainActor
-    func observeSettings(_ settings: SettingsStore) {
-        _ = settings.ollamaUsageDataSource
-        _ = settings.ollamaAPIToken
-        _ = settings.ollamaCookieSource
-        _ = settings.ollamaCookieHeader
-    }
-
-    @MainActor
     func sourceMode(context: ProviderSourceModeContext) -> ProviderSourceMode {
         context.settings.ollamaUsageDataSource
     }
 
     @MainActor
     func isAvailable(context: ProviderAvailabilityContext) -> Bool {
-        if OllamaAPISettingsReader.apiKey(environment: context.environment) != nil {
-            return true
-        }
-        if !context.settings.ollamaAPIToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            return true
-        }
-        return context.settings.ollamaCookieSource != .off
+        OllamaAPISettingsReader.apiKey(environment: context.environment) != nil
+            || !context.settings[providerConfig: .ollama, field: .apiKey].isEmpty
+            || context.settings.ollamaCookieSource != .off
     }
 
     @MainActor
@@ -44,6 +32,12 @@ struct OllamaProviderImplementation: ProviderImplementation {
 
     @MainActor
     func settingsPickers(context: ProviderSettingsContext) -> [ProviderSettingsPickerDescriptor] {
+        let manualCookieMissing = {
+            context.settings.ollamaUsageDataSource != .api
+                && context.settings.ollamaCookieSource == .manual
+                && context.settings.ollamaCookieHeader.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                && context.settings.tokenAccounts(for: .ollama).isEmpty
+        }
         let sourceBinding = context.rawValueBinding(\.ollamaUsageDataSource, fallback: .auto)
         let sourceOptions: [ProviderSettingsPickerOption] = [
             ProviderSettingsPickerOption(id: ProviderSourceMode.auto.rawValue, title: "Auto"),
@@ -54,7 +48,7 @@ struct OllamaProviderImplementation: ProviderImplementation {
             ProviderSettingsPickerDescriptor(
                 id: "ollama-usage-source",
                 title: "Usage source",
-                subtitle: "API key verifies Ollama Cloud access; cookies still expose quota limits.",
+                subtitle: "",
                 binding: sourceBinding,
                 options: sourceOptions,
                 isVisible: nil,
@@ -72,6 +66,9 @@ struct OllamaProviderImplementation: ProviderImplementation {
                 },
                 trailingText: {
                     guard context.settings.ollamaUsageDataSource != .api else { return nil }
+                    if manualCookieMissing() {
+                        return L("No cookie header pasted.")
+                    }
                     return ProviderCookieRefreshAction.trailingText(
                         provider: .ollama,
                         cookieSource: context.settings.ollamaCookieSource,
@@ -83,6 +80,12 @@ struct OllamaProviderImplementation: ProviderImplementation {
                         cookieSource: { context.settings.ollamaCookieSource },
                         additionalVisibility: { context.settings.ollamaUsageDataSource != .api },
                         context: context),
+                    ProviderSettingsActionDescriptor(
+                        id: "ollama-use-auto-cookie",
+                        title: "Use automatic cookies",
+                        style: .bordered,
+                        isVisible: { manualCookieMissing() && !context.settings.debugDisableKeychainAccess },
+                        perform: { context.settings.ollamaCookieSource = .auto }),
                 ]),
         ]
     }
@@ -96,7 +99,7 @@ struct OllamaProviderImplementation: ProviderImplementation {
                 subtitle: "Stored in ~/.codexbar/config.json. Get your key from Ollama settings.",
                 kind: .secure,
                 placeholder: "ollama-...",
-                binding: context.binding(\.ollamaAPIToken),
+                binding: context.providerConfigBinding(.apiKey),
                 actions: [
                     ProviderSettingsActionDescriptor.openURL(
                         id: "ollama-open-api-keys",

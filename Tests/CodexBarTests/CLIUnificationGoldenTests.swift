@@ -7,6 +7,89 @@ struct CLIUnificationGoldenTests {
     private static let now = Date(timeIntervalSince1970: 1_700_000_000)
 
     @Test
+    func `brief table preserves narrow borders and active account clipping byte for byte`() {
+        let row = CLICardsBriefRow(
+            provider: .kiro,
+            providerName: "Kiro",
+            sourceLabel: "cli",
+            planBadge: nil,
+            accountLabel: "Work",
+            isActive: true,
+            accountProblem: nil,
+            metricLabel: "Session",
+            usedPercent: 50,
+            resetLabel: "2h",
+            resetAt: nil)
+        let output = CLICardsBriefRenderer.render(
+            rows: [row], failures: [], terminalWidth: 46, useColor: false, now: Self.now)
+        let expected = """
+        codexbar • AI Usage & Limits
+        Next reset: Kiro in 2h
+
+        ┌──────────┬──────────────────────┬──────────┐
+        │ Provider │ Usage                │    Reset │
+        ├──────────┼──────────────────────┼──────────┤
+        │ [active] │ 50% ████████░░░░░░░░ │       2h │
+        └──────────┴──────────────────────┴──────────┘
+        """
+        #expect(output.utf8.elementsEqual(expected.utf8))
+    }
+
+    @Test
+    func `missing and placeholder primary windows preserve fallback and note output`() {
+        let placeholder = RateWindow(
+            usedPercent: 0,
+            windowMinutes: 300,
+            resetsAt: nil,
+            resetDescription: nil,
+            isSyntheticPlaceholder: true)
+        let context = RenderContext(
+            header: "fixture",
+            status: nil,
+            useColor: false,
+            resetStyle: .countdown,
+            notes: ["  fixture note \n", " \t "])
+        for primary in [nil, placeholder] {
+            let snapshot = UsageSnapshot(
+                primary: primary,
+                secondary: Self.window(used: 20, minutes: nil),
+                tertiary: Self.window(used: 30, minutes: nil),
+                providerCost: ProviderCostSnapshot(
+                    used: 2,
+                    limit: 10,
+                    currencyCode: "Quota",
+                    period: "Monthly",
+                    updatedAt: Self.now),
+                updatedAt: Self.now)
+            let text = CLIRenderer.renderText(
+                provider: .codex,
+                snapshot: snapshot,
+                credits: nil,
+                context: context,
+                now: Self.now)
+            #expect(text == """
+            == fixture ==
+            Quota: 2.0 / 10.0
+            Weekly: 80% left [=========---]
+            Note: fixture note
+            """)
+            let extras = CLIRenderer.collectCardExtraLines(
+                provider: .codex,
+                snapshot: snapshot,
+                context: context)
+            #expect(extras == (primary == nil ? ["Quota: 2.0 / 10.0"] : []))
+        }
+        let info = CLIRenderer.collectCardInfoLines(
+            provider: .codex,
+            snapshot: Self.snapshot(),
+            credits: CreditsSnapshot(remaining: 42, events: [], updatedAt: Self.now),
+            notes: context.notes,
+            useColor: false,
+            now: Self.now)
+        #expect(info == ["Credits: 42 left", "Note: fixture note"])
+    }
+
+    @Test
     func `affected provider text output golden`() {
         let output = Self.textFixtures.map { fixture in
             CLIRenderer.renderText(
@@ -29,9 +112,6 @@ struct CLIUnificationGoldenTests {
         ---
         == grok ==
         Credits: 89% left [==========--]
-        ---
-        == crof ==
-        Credits: 88% left [==========--]
         ---
         == sub2api ==
         Daily quota: 87% left [==========--]
@@ -148,13 +228,6 @@ struct CLIUnificationGoldenTests {
         ╰────────────────────────────────────────╯
         ---
         ╭────────────────────────────────────────╮
-        │ Crof [fixture]                         │
-        │ ────────────────────────────────────── │
-        │ Credits                       88% left │
-        │ [ ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━      ] │
-        ╰────────────────────────────────────────╯
-        ---
-        ╭────────────────────────────────────────╮
         │ sub2api [fixture]                      │
         │ ────────────────────────────────────── │
         │ Daily quota                   87% left │
@@ -240,6 +313,10 @@ struct CLIUnificationGoldenTests {
               }
             },
             "provider" : "codex",
+            "rateWindowLabels" : {
+              "primary" : "Session",
+              "secondary" : "Weekly"
+            },
             "source" : "fixture",
             "usage" : {
               "primary" : {
@@ -276,6 +353,10 @@ struct CLIUnificationGoldenTests {
               }
             },
             "provider" : "claude",
+            "rateWindowLabels" : {
+              "primary" : "Session",
+              "secondary" : "Weekly"
+            },
             "source" : "fixture",
             "usage" : {
               "primary" : {
@@ -304,6 +385,9 @@ struct CLIUnificationGoldenTests {
               }
             },
             "provider" : "opencode",
+            "rateWindowLabels" : {
+              "secondary" : "Weekly"
+            },
             "source" : "fixture",
             "usage" : {
               "primary" : null,
@@ -327,6 +411,10 @@ struct CLIUnificationGoldenTests {
               }
             },
             "provider" : "ollama",
+            "rateWindowLabels" : {
+              "primary" : "Session",
+              "secondary" : "Weekly"
+            },
             "source" : "fixture",
             "usage" : {
               "primary" : {
@@ -360,6 +448,10 @@ struct CLIUnificationGoldenTests {
               }
             },
             "provider" : "kimi",
+            "rateWindowLabels" : {
+              "primary" : "7-day usage",
+              "secondary" : "5-hour usage"
+            },
             "source" : "fixture",
             "usage" : {
               "primary" : {
@@ -388,6 +480,9 @@ struct CLIUnificationGoldenTests {
               }
             },
             "provider" : "notion",
+            "rateWindowLabels" : {
+              "primary" : "Rolling"
+            },
             "source" : "fixture",
             "usage" : {
               "primary" : {
@@ -420,8 +515,6 @@ struct CLIUnificationGoldenTests {
                 tertiary: window(used: 30, minutes: 43200))),
             Fixture(provider: .grok, snapshot: snapshot(
                 primary: window(used: 11, minutes: 120))),
-            Fixture(provider: .crof, snapshot: snapshot(
-                primary: window(used: 12, minutes: nil))),
             Fixture(provider: .sub2api, snapshot: snapshot(
                 primary: window(used: 13, minutes: 1440),
                 secondary: window(used: 14, minutes: 10080))),
@@ -462,7 +555,7 @@ struct CLIUnificationGoldenTests {
     }
 
     private static var cardFixtures: [Fixture] {
-        Array(textFixtures.prefix(7))
+        Array(textFixtures.prefix(6))
     }
 
     private static var paceFixtures: [Fixture] {

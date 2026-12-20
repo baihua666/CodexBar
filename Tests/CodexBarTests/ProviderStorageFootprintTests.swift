@@ -73,6 +73,33 @@ struct ProviderStorageFootprintTests {
         #expect(footprint.components.isEmpty)
     }
 
+    @Test(arguments: [false, true])
+    func `scanner groups files without changing literal component names`(usesUnnormalizedRoot: Bool) throws {
+        let root = try Self.makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let unused = root.appendingPathComponent("unused", isDirectory: true)
+        try FileManager.default.createDirectory(at: unused, withIntermediateDirectories: true)
+        let directory = root.appendingPathComponent("group %2F 空格", isDirectory: true)
+        let nested = directory.appendingPathComponent("nested", isDirectory: true)
+        try FileManager.default.createDirectory(at: nested, withIntermediateDirectories: true)
+        try Data(repeating: 1, count: 5).write(to: directory.appendingPathComponent("first.jsonl"))
+        try Data(repeating: 2, count: 7).write(to: nested.appendingPathComponent("second.jsonl"))
+        try Data(repeating: 3, count: 3).write(to: root.appendingPathComponent("top level.bin"))
+        let candidatePath = usesUnnormalizedRoot ? unused.path + "/../" : root.path
+
+        let footprint = ProviderStorageScanner().scan(provider: .codex, candidatePaths: [candidatePath])
+
+        #expect(footprint.totalBytes == 15)
+        #expect(footprint.paths == [candidatePath])
+        #expect(footprint.unreadablePaths.isEmpty)
+        #expect(footprint.components.map(\.name) == ["group %2F 空格", "top level.bin"])
+        #expect(footprint.components.map(\.totalBytes) == [12, 3])
+        #expect(footprint.components.map(\.path) == [
+            directory.standardizedFileURL.path,
+            root.appendingPathComponent("top level.bin").standardizedFileURL.path,
+        ])
+    }
+
     @Test
     func `scanner records missing paths without failing`() throws {
         let root = try Self.makeTemporaryDirectory()
@@ -346,11 +373,13 @@ struct ProviderStorageFootprintTests {
         settings.backgroundWorkLowPowerModePreference = .on
         store.managedCodexAccountsForStorageOverride = []
 
-        await store.refreshStorageFootprintsForOverviewNow()
+        store.scheduleStorageFootprintRefreshForOverview(force: true)
+        await store.storageRefreshTask?.value
         #expect(store.storageFootprint(for: .codex)?.totalBytes == 32)
 
         try FileManager.default.removeItem(at: sessions)
-        await store.refreshStorageFootprintsForOverviewNow()
+        store.scheduleStorageFootprintRefreshForOverview(force: true)
+        await store.storageRefreshTask?.value
 
         #expect(store.storageFootprint(for: .codex)?.totalBytes == 0)
         #expect(store.storageFootprintText(for: .codex) == "No local data found")
@@ -386,7 +415,8 @@ struct ProviderStorageFootprintTests {
         settings.providerStorageFootprintsEnabled = true
         store.managedCodexAccountsForStorageOverride = []
 
-        await store.refreshStorageFootprintsNow(for: [.codex])
+        store.scheduleStorageFootprintRefresh(for: [.codex], force: true)
+        await store.storageRefreshTask?.value
         #expect(store.storageFootprint(for: .codex)?.totalBytes == 32)
 
         // A second scan over identical on-disk data must not re-assign the observable property.
@@ -398,8 +428,8 @@ struct ProviderStorageFootprintTests {
         } onChange: {
             didRepublish.set()
         }
-        await store.refreshStorageFootprintsNow(for: [.codex])
-        try? await Task.sleep(for: .milliseconds(50))
+        store.scheduleStorageFootprintRefresh(for: [.codex], force: true)
+        await store.storageRefreshTask?.value
 
         #expect(didRepublish.get() == false)
         #expect(store.storageFootprint(for: .codex)?.totalBytes == 32)
@@ -433,15 +463,18 @@ struct ProviderStorageFootprintTests {
             environmentBase: ["CODEX_HOME": codexHome.path])
         store.managedCodexAccountsForStorageOverride = []
 
-        await store.refreshStorageFootprintsForOverviewNow()
+        store.scheduleStorageFootprintRefreshForOverview(force: true)
+        await store.storageRefreshTask?.value
         #expect(store.storageFootprint(for: .codex) == nil)
 
         settings.providerStorageFootprintsEnabled = true
-        await store.refreshStorageFootprintsForOverviewNow()
+        store.scheduleStorageFootprintRefreshForOverview(force: true)
+        await store.storageRefreshTask?.value
         #expect(store.storageFootprint(for: .codex)?.totalBytes == 16)
 
         settings.providerStorageFootprintsEnabled = false
-        await store.refreshStorageFootprintsForOverviewNow()
+        store.scheduleStorageFootprintRefreshForOverview(force: true)
+        await store.storageRefreshTask?.value
         #expect(store.storageFootprint(for: .codex) == nil)
         #expect(store.providerStorageFootprints.isEmpty)
     }
@@ -470,14 +503,12 @@ struct ProviderStorageFootprintTests {
             environmentBase: ["CODEX_HOME": codexHome.path])
         settings.providerStorageFootprintsEnabled = true
         store.storageRefreshGeneration = 41
-        store.storageRefreshInFlightSignature = "codex=\(codexHome.path)"
         store.storageRefreshTask = Task.detached {
             try? await Task.sleep(for: .seconds(30))
         }
         defer {
             store.storageRefreshTask?.cancel()
             store.storageRefreshTask = nil
-            store.storageRefreshInFlightSignature = nil
         }
 
         store.scheduleStorageFootprintRefresh(for: [.codex], force: true)
@@ -522,18 +553,14 @@ struct ProviderStorageFootprintTests {
         ]
 
         store.scheduleStorageFootprintRefresh(for: [.codex])
-        for _ in 0..<100 where store.isStorageRefreshInFlight {
-            try await Task.sleep(for: .milliseconds(10))
-        }
+        await store.storageRefreshTask?.value
         #expect(store.storageFootprint(for: .codex)?.totalBytes == 16)
 
         store.managedCodexAccountsForStorageOverride = [
             Self.managedCodexAccount(homePath: secondManagedHome.path),
         ]
         store.scheduleStorageFootprintRefresh(for: [.codex])
-        for _ in 0..<100 where store.isStorageRefreshInFlight {
-            try await Task.sleep(for: .milliseconds(10))
-        }
+        await store.storageRefreshTask?.value
 
         #expect(store.storageFootprint(for: .codex)?.totalBytes == 32)
     }

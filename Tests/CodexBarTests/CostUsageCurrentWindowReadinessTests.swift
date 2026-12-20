@@ -47,7 +47,9 @@ extension CostUsageStoreReadWorkTests {
         defer { fixture.base.remove() }
         #expect(await fixture.strictSnapshot() != nil)
         var cache = CostUsageStoreAccess.read(
-            cacheRoot: fixture.base.env.cacheRoot, calendar: fixture.base.calendar)
+            cacheRoot: fixture.base.env.cacheRoot,
+            home: fixture.base.env.codexStoreHome,
+            calendar: fixture.base.calendar)
         let roots = try #require(cache.roots).keys.sorted()
         cache.codexSessionDiscovery = .init(
             roots: roots,
@@ -64,7 +66,10 @@ extension CostUsageStoreReadWorkTests {
             validationDirectoryIndex: 0,
             isComplete: false)
         CostUsageStoreAccess.replace(
-            cacheRoot: fixture.base.env.cacheRoot, cache: cache, calendar: fixture.base.calendar)
+            cacheRoot: fixture.base.env.cacheRoot,
+            home: fixture.base.env.codexStoreHome,
+            cache: cache,
+            calendar: fixture.base.calendar)
         let before = await fixture.base.store.readSnapshot()
         let bytes = try Data(contentsOf: fixture.pendingURL)
         let strict = await fixture.strictSnapshot()
@@ -83,7 +88,10 @@ extension CostUsageStoreReadWorkTests {
         cache.codexSessionDiscovery?.pendingSessionIds = []
         cache.codexSessionDiscovery?.headScan = nil
         CostUsageStoreAccess.replace(
-            cacheRoot: fixture.base.env.cacheRoot, cache: cache, calendar: fixture.base.calendar)
+            cacheRoot: fixture.base.env.cacheRoot,
+            home: fixture.base.env.codexStoreHome,
+            cache: cache,
+            calendar: fixture.base.calendar)
         #expect(await fixture.strictSnapshot()?.snapshot.last30DaysTokens == 52)
     }
 
@@ -120,41 +128,44 @@ extension CostUsageStoreReadWorkTests {
         let writes = LockIsolated(0)
         let inTransaction = LockIsolated(-1)
         let failure = LockIsolated<String?>(nil)
-        CostUsageStore.readWorkRecorderForTesting = recorder
-        CostUsageStore.codexCatchUpReconciliationVisitForTesting = {
+        var recordingHooks = CostUsageStoreTestHooks.current
+        recordingHooks.readWorkRecorder = recorder
+        try await CostUsageStoreTestHooks.$current.withValue(recordingHooks) {
+            var hooks = CostUsageStoreTestHooks.current
+            hooks.codexCatchUpReconciliationVisit = {
+                let work = recorder.snapshot()
+                guard work.readViewConversions == 1, writes.value == 0 else { return }
+                writes.setValue(1)
+                inTransaction.setValue(work.readViewConversionsInTransaction)
+                do {
+                    try writer.execute("UPDATE files SET scan_complete = 0 WHERE session_id = 'fixture-session-0'")
+                } catch {
+                    failure.setValue(error.localizedDescription)
+                }
+            }
+
+            let result = await CostUsageStoreTestHooks.$current.withValue(hooks) {
+                await fixture.strictSnapshot()
+            }
             let work = recorder.snapshot()
-            guard work.readViewConversions == 2, writes.value == 0 else { return }
-            writes.setValue(1)
-            inTransaction.setValue(work.readViewConversionsInTransaction)
-            do {
-                try writer.execute("UPDATE files SET scan_complete = 0 WHERE session_id = 'fixture-session-0'")
-            } catch {
-                failure.setValue(error.localizedDescription)
+            var unrecordedHooks = CostUsageStoreTestHooks.current
+            unrecordedHooks.readWorkRecorder = nil
+            try await CostUsageStoreTestHooks.$current.withValue(unrecordedHooks) {
+                #expect(result == nil)
+                #expect(writes.value == 1)
+                #expect(failure.value == nil)
+                #expect(inTransaction.value == 0)
+                #expect(work.readViewConversions == 2)
+                #expect(work.readViewConversionsInTransaction == 0)
+                #expect(work.usageRowDecodeAttempts > 0)
+                #expect(work.tokenSnapshotRows == 0)
+                #expect(work.bufferedLines == 0)
+                #expect(work.bufferedPayloadBytes == 0)
+                let retained = try #require(await fixture.base.cachedSnapshot())
+                #expect(retained.snapshot.last30DaysTokens == 13)
+                #expect(retained.staleSnapshotUpdatedAt == fixture.previousTime)
             }
         }
-        defer {
-            CostUsageStore.codexCatchUpReconciliationVisitForTesting = nil
-            CostUsageStore.readWorkRecorderForTesting = nil
-        }
-
-        let result = await fixture.strictSnapshot()
-        let work = recorder.snapshot()
-        CostUsageStore.codexCatchUpReconciliationVisitForTesting = nil
-        CostUsageStore.readWorkRecorderForTesting = nil
-
-        #expect(result == nil)
-        #expect(writes.value == 1)
-        #expect(failure.value == nil)
-        #expect(inTransaction.value == 0)
-        #expect(work.readViewConversions == 3)
-        #expect(work.readViewConversionsInTransaction == 0)
-        #expect(work.usageRowDecodeAttempts > 0)
-        #expect(work.tokenSnapshotRows == 0)
-        #expect(work.bufferedLines == 0)
-        #expect(work.bufferedPayloadBytes == 0)
-        let retained = try #require(await fixture.base.cachedSnapshot())
-        #expect(retained.snapshot.last30DaysTokens == 13)
-        #expect(retained.staleSnapshotUpdatedAt == fixture.previousTime)
     }
 
     @Test
@@ -297,7 +308,11 @@ struct CodexCurrentWindowFixture {
                     reportSinceKey: base.range.sinceKey,
                     reportUntilKey: base.range.untilKey)
             }
-            CostUsageStoreAccess.replace(cacheRoot: base.env.cacheRoot, cache: cache, calendar: base.calendar)
+            CostUsageStoreAccess.replace(
+                cacheRoot: base.env.cacheRoot,
+                home: base.env.codexStoreHome,
+                cache: cache,
+                calendar: base.calendar)
             self.base = base
             self.pendingURL = url
         } catch {

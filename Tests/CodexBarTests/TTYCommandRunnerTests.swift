@@ -1,6 +1,11 @@
 import Foundation
 import Testing
 @testable import CodexBarCore
+#if canImport(Darwin)
+import Darwin
+#else
+import Glibc
+#endif
 
 @Suite(.serialized)
 struct TTYCommandRunnerEnvTests {
@@ -31,10 +36,7 @@ struct TTYCommandRunnerEnvTests {
     @Test
     func `shutdown fence drains tracked TTY processes`() {
         TTYCommandRunner.withIsolatedActiveProcessRegistryForTesting {
-            TTYCommandRunner._test_resetTrackedProcesses()
-            defer { TTYCommandRunner._test_resetTrackedProcesses() }
-
-            #expect(TTYCommandRunner._test_registerTrackedProcess(pid: 1001, binary: "codex"))
+            #expect(TTYCommandRunner.registerActiveProcessForAppShutdown(pid: 1001, binary: "codex"))
             #expect(TTYCommandRunner._test_trackedProcessCount() == 1)
 
             let drained = TTYCommandRunner._test_drainTrackedProcessesForShutdown()
@@ -47,9 +49,6 @@ struct TTYCommandRunnerEnvTests {
     @Test
     func `cached CLI sessions share shutdown tracking`() {
         TTYCommandRunner.withIsolatedActiveProcessRegistryForTesting {
-            TTYCommandRunner._test_resetTrackedProcesses()
-            defer { TTYCommandRunner._test_resetTrackedProcesses() }
-
             #expect(TTYCommandRunner.registerActiveProcessForAppShutdown(pid: 3001, binary: "codex"))
             TTYCommandRunner.updateActiveProcessGroupForAppShutdown(pid: 3001, processGroup: 3001)
             #expect(TTYCommandRunner._test_trackedProcessCount() == 1)
@@ -62,10 +61,7 @@ struct TTYCommandRunnerEnvTests {
     @Test
     func `tracked process helpers ignore invalid PID`() {
         TTYCommandRunner.withIsolatedActiveProcessRegistryForTesting {
-            TTYCommandRunner._test_resetTrackedProcesses()
-            defer { TTYCommandRunner._test_resetTrackedProcesses() }
-
-            TTYCommandRunner._test_trackProcess(pid: 0, binary: "codex", processGroup: nil)
+            #expect(!TTYCommandRunner.registerActiveProcessForAppShutdown(pid: 0, binary: "codex"))
             #expect(TTYCommandRunner._test_trackedProcessCount() == 0)
         }
     }
@@ -73,14 +69,11 @@ struct TTYCommandRunnerEnvTests {
     @Test
     func `shutdown fence rejects new registrations`() {
         TTYCommandRunner.withIsolatedActiveProcessRegistryForTesting {
-            TTYCommandRunner._test_resetTrackedProcesses()
-            defer { TTYCommandRunner._test_resetTrackedProcesses() }
-
-            #expect(TTYCommandRunner._test_registerTrackedProcess(pid: 2001, binary: "codex"))
+            #expect(TTYCommandRunner.registerActiveProcessForAppShutdown(pid: 2001, binary: "codex"))
             let drained = TTYCommandRunner._test_drainTrackedProcessesForShutdown()
             #expect(drained.count == 1)
 
-            #expect(TTYCommandRunner._test_registerTrackedProcess(pid: 2002, binary: "codex") == false)
+            #expect(TTYCommandRunner.registerActiveProcessForAppShutdown(pid: 2002, binary: "codex") == false)
             #expect(TTYCommandRunner._test_trackedProcessCount() == 0)
         }
     }
@@ -88,10 +81,7 @@ struct TTYCommandRunnerEnvTests {
     @Test
     func `shutdown waits for launch cleanup before draining`() {
         TTYCommandRunner.withIsolatedActiveProcessRegistryForTesting {
-            TTYCommandRunner._test_resetTrackedProcesses()
-            defer { TTYCommandRunner._test_resetTrackedProcesses() }
-
-            #expect(TTYCommandRunner._test_beginTrackedProcessLaunch())
+            #expect(TTYCommandRunner.beginActiveProcessLaunchForAppShutdown())
             let fenceSet = DispatchSemaphore(value: 0)
             let completed = DispatchSemaphore(value: 0)
             let drain = TTYCommandRunner._test_makeDrainTrackedProcessesForShutdownOperation {
@@ -104,8 +94,8 @@ struct TTYCommandRunnerEnvTests {
 
             #expect(fenceSet.wait(timeout: .now() + 1) == .success)
             #expect(completed.wait(timeout: .now() + 0.05) == .timedOut)
-            #expect(!TTYCommandRunner._test_registerTrackedProcess(pid: 2002, binary: "codex"))
-            TTYCommandRunner._test_endTrackedProcessLaunch()
+            #expect(!TTYCommandRunner.registerActiveProcessForAppShutdown(pid: 2002, binary: "codex"))
+            TTYCommandRunner.endActiveProcessLaunchForAppShutdown()
             #expect(completed.wait(timeout: .now() + 1) == .success)
         }
     }
@@ -119,7 +109,7 @@ struct TTYCommandRunnerEnvTests {
             (pid: 102, binary: "codex", processGroup: 7777),
         ]
 
-        let resolved = TTYCommandRunner._test_resolveShutdownTargets(
+        let resolved = TTYCommandRunner.resolveShutdownTargets(
             targets,
             hostProcessGroup: hostGroup,
             groupResolver: { pid in
@@ -218,40 +208,26 @@ struct TTYCommandRunnerEnvTests {
     }
 
     @Test
-    func `codex status probe uses non persistent thread storage`() {
-        let stateHome = URL(fileURLWithPath: "/tmp/codexbar status \"state\"", isDirectory: true)
-        let args = CodexStatusProbeIsolation.codexArguments(stateHome: stateHome)
-
-        #expect(args.starts(with: ["-s", "read-only", "-a", "never"]))
-        #expect(args.contains("history.persistence=\"none\""))
-        #expect(args.contains("experimental_thread_store={type=\"in_memory\",id=\"codexbar-status\"}"))
-        #expect(args.contains("sqlite_home=\"/tmp/codexbar status \\\"state\\\"\""))
-    }
-
-    @Test
-    func `codex status probe avoids root working directory when home exists`() {
-        let home = "/Users/tester"
-        let workingDirectory = CodexStatusProbeIsolation.workingDirectory(environment: ["HOME": home])
-        #expect(workingDirectory?.path == home)
-    }
-
-    @Test
     func `sets working directory when provided`() throws {
         let fm = FileManager.default
         let dir = fm.temporaryDirectory.appendingPathComponent("codexbar-tty-\(UUID().uuidString)", isDirectory: true)
         try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: dir) }
 
+        // Keep the slave open until the cwd is observed: Darwin can discard unread output on exit.
         let runner = TTYCommandRunner()
         let result = try runner.run(
-            binary: "/bin/pwd",
+            binary: "/bin/sh",
             send: "",
             options: .init(
                 timeout: Self.harnessPTYTimeout,
                 workingDirectory: dir,
-                stopOnSubstrings: [dir.path],
-                returnOnEmptyProcessExit: true))
-        let clean = result.text.replacingOccurrences(of: "\r", with: "")
-        #expect(clean.contains(dir.path))
+                extraArgs: ["-c", "/bin/pwd; read -r reply"],
+                baseEnvironment: [:],
+                stopOnSubstrings: [dir.lastPathComponent]))
+        let clean = result.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        #expect(URL(fileURLWithPath: clean).resolvingSymlinksInPath().path == dir.resolvingSymlinksInPath().path)
+        #expect(result.completion == .outputCondition)
     }
 
     @Test
@@ -291,6 +267,79 @@ struct TTYCommandRunnerEnvTests {
         #expect(outcomes.compactMap { $0.failureDetails == nil ? nil : $0.iteration } == [7])
     }
 
+    @Test(arguments: [EAGAIN, ENOENT, EMFILE])
+    func `openpty failure includes the captured POSIX error`(errorCode: Int32) throws {
+        let failAllocation: @Sendable (inout Int32, inout Int32, inout winsize) -> Int32 = { _, _, _ in
+            errno = errorCode
+            return -1
+        }
+        do {
+            _ = try TTYCommandRunner.$allocatePTY.withValue(failAllocation) {
+                try TTYCommandRunner().run(binary: "/bin/echo", send: "")
+            }
+            Issue.record("Expected PTY allocation to fail")
+        } catch let TTYCommandRunner.Error.launchFailed(message) {
+            #expect(message.contains("errno \(errorCode)"))
+            #expect(message.contains(String(cString: strerror(errorCode))))
+        }
+    }
+
+    @Test
+    func `repeated PTY launches release descriptors on exit failure cancellation and timeout`() throws {
+        func terminalDescriptorCount() throws -> Int {
+            #if canImport(Darwin)
+            let directory = "/dev/fd"
+            #else
+            let directory = "/proc/self/fd"
+            #endif
+            return try FileManager.default.contentsOfDirectory(atPath: directory)
+                .compactMap(Int32.init)
+                .filter { isatty($0) == 1 }.count
+        }
+
+        let baseline = try terminalDescriptorCount()
+        let missingDirectory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("missing-pty-directory-\(UUID().uuidString)")
+        for _ in 0..<10 {
+            let result = try TTYCommandRunner().run(
+                binary: "/bin/echo",
+                send: "",
+                options: .init(timeout: Self.harnessPTYTimeout, extraArgs: ["released"], initialDelay: 0))
+            #expect(result.completion == .processExited(status: 0))
+            #expect(try terminalDescriptorCount() <= baseline)
+
+            #expect(throws: TTYCommandRunner.Error.self) {
+                try TTYCommandRunner().run(
+                    binary: "/bin/echo",
+                    send: "",
+                    options: .init(workingDirectory: missingDirectory, initialDelay: 0))
+            }
+            #expect(try terminalDescriptorCount() <= baseline)
+
+            #expect(throws: CancellationError.self) {
+                try TTYCommandRunner().run(
+                    binary: "/bin/cat",
+                    send: "",
+                    options: .init(initialDelay: 0, cancellationCheck: { true }))
+            }
+            #expect(try terminalDescriptorCount() <= baseline)
+
+            do {
+                _ = try TTYCommandRunner().run(
+                    binary: "/bin/cat",
+                    send: "",
+                    options: .init(timeout: 0, initialDelay: 0))
+                Issue.record("Expected the PTY command to time out")
+            } catch TTYCommandRunner.Error.timedOut {}
+            // Hard-stop cleanup owns a bounded asynchronous lease on a duplicate master descriptor.
+            let cleanupDeadline = Date().addingTimeInterval(30)
+            while try terminalDescriptorCount() > baseline, Date() < cleanupDeadline {
+                usleep(20000)
+            }
+            #expect(try terminalDescriptorCount() <= baseline)
+        }
+    }
+
     private static func runFastExitIterations(
         iterationCount: Int,
         concurrencyLimit: Int,
@@ -326,22 +375,32 @@ struct TTYCommandRunnerEnvTests {
     private static func runFastExitIteration(_ iteration: Int) -> FastExitIterationOutcome {
         let expected = "pty-drain-race"
         let runner = TTYCommandRunner()
+        let waitForExit: @Sendable (SpawnedProcessGroup) throws -> Void = { process in
+            // Observe exit without reaping, before the runner has read any output.
+            var info = siginfo_t()
+            var result: Int32
+            repeat {
+                result = waitid(P_PID, id_t(process.pid), &info, WEXITED | WNOWAIT)
+            } while result == -1 && errno == EINTR
+            #expect(result == 0)
+        }
 
         do {
-            let result = try runner.run(
-                binary: "/bin/echo",
-                send: "",
-                options: .init(
-                    timeout: Self.harnessPTYTimeout,
-                    extraArgs: [expected],
-                    initialDelay: 0.05,
-                    stopOnSubstrings: [expected],
-                    settleAfterStop: 0,
-                    returnOnEmptyProcessExit: true))
+            let result = try TTYCommandRunner.$beforeInitialReadForTesting.withValue(waitForExit) {
+                try runner.run(
+                    binary: "/bin/echo",
+                    send: "",
+                    options: .init(
+                        timeout: Self.harnessPTYTimeout,
+                        extraArgs: [expected],
+                        baseEnvironment: [:],
+                        initialDelay: 0,
+                        returnOnEmptyProcessExit: true))
+            }
             let clean = result.text.replacingOccurrences(of: "\r", with: "")
             return FastExitIterationOutcome(
                 iteration: iteration,
-                failureDetails: clean.contains(expected)
+                failureDetails: clean == "\(expected)\n" && result.completion == .processExited(status: 0)
                     ? nil
                     : "PTY output was missing; completion: \(result.completion)")
         } catch {
@@ -396,6 +455,32 @@ struct TTYCommandRunnerEnvTests {
         let clean = result.text.replacingOccurrences(of: "\r", with: "")
 
         #expect(clean.contains("deep-link-disabled"))
+    }
+
+    @Test
+    func `status mode skips an update once and collects the retried command`() throws {
+        let script = #"""
+        read -r first
+        printf 'Update available!\n'
+        read -r choice
+        read -r confirm
+        read -r retry
+        read -r repeated
+        if [ "$first" = /status ] && [ "$choice" = "$(printf '\033[B')" ] &&
+           [ -z "$confirm" ] && [ "$retry" = /status ] && [ "$repeated" = /status ]; then
+            printf 'Update available!\nCredits: fixture\n'
+        fi
+        """#
+        let result = try TTYCommandRunner().run(
+            binary: "/bin/sh",
+            send: "/status",
+            options: .init(
+                timeout: Self.harnessPTYTimeout,
+                extraArgs: ["-c", script],
+                baseEnvironment: [:],
+                forceCodexStatusMode: true))
+        #expect(result.text.contains("Credits: fixture"))
+        #expect(result.completion == .processExited(status: 0))
     }
 
     @Test
@@ -654,5 +739,39 @@ struct TTYCommandRunnerEnvTests {
         let data = Data("UpDaTe".utf8)
         let lowered = StreamScanBuffer.lowercasedASCII(data)
         #expect(String(data: lowered, encoding: .utf8) == "update")
+    }
+
+    @Test
+    func `bundled helper resolves from app executable and symlinks`() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("helper-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: root) }
+        let contents = root.appendingPathComponent("Test.app/Contents", isDirectory: true)
+        let macOS = contents.appendingPathComponent("MacOS", isDirectory: true)
+        let helpers = contents.appendingPathComponent("Helpers", isDirectory: true)
+        try fm.createDirectory(at: macOS, withIntermediateDirectories: true)
+        try fm.createDirectory(at: helpers, withIntermediateDirectories: true)
+        let helper = helpers.appendingPathComponent("Watchdog")
+        let cli = helpers.appendingPathComponent("Tool")
+        let gui = macOS.appendingPathComponent("Test")
+        for url in [helper, cli, gui] {
+            try Data("#!/bin/sh\n".utf8).write(to: url)
+            try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
+        }
+        let link = root.appendingPathComponent("tool-link")
+        try fm.createSymbolicLink(at: link, withDestinationURL: cli)
+
+        let expected = helper.resolvingSymlinksInPath().path
+        for exe in [gui, cli, link] {
+            let found = TTYCommandRunner.bundledHelperPath("Watchdog", executableURL: exe)
+            #expect(found.map { URL(fileURLWithPath: $0).resolvingSymlinksInPath().path } == expected)
+        }
+        #expect(TTYCommandRunner.bundledHelperPath("Missing", executableURL: gui) == nil)
+        #expect(TTYCommandRunner
+            .bundledHelperPath("Watchdog", executableURL: root.appendingPathComponent("bare")) == nil)
+        for layout in ["Other/MacOS/Tool", "Contents/Other/Tool"] {
+            #expect(TTYCommandRunner.bundledHelperPath(
+                "Watchdog", executableURL: contents.deletingLastPathComponent().appendingPathComponent(layout)) == nil)
+        }
     }
 }

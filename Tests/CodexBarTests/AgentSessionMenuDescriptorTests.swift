@@ -19,7 +19,6 @@ struct AgentSessionMenuDescriptorTests {
             MenuDescriptor.build(
                 provider: .codex,
                 store: store,
-                settings: settings,
                 account: AccountInfo(email: nil, plan: nil),
                 updateReady: false,
                 agentSessionsEnabled: settings.agentSessionsEnabled,

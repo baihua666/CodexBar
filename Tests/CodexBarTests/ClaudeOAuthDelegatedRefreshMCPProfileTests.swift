@@ -18,7 +18,7 @@ private final class ClaudeDelegatedProfileTouchCounter: @unchecked Sendable {
 @Suite(.serialized)
 struct ClaudeOAuthDelegatedRefreshMCPProfileTests {
     @Test
-    func `selected profile file lets delegated refresh bypass unrelated global mcp O auth`() async throws {
+    func `selected profile file lets manual delegated refresh bypass unrelated global mcp O auth`() async throws {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString, isDirectory: true)
         let profile = root.appendingPathComponent("selected-profile", isDirectory: true)
@@ -26,12 +26,12 @@ struct ClaudeOAuthDelegatedRefreshMCPProfileTests {
         defer { try? FileManager.default.removeItem(at: root) }
 
         let environment = ["CLAUDE_CONFIG_DIR": profile.path]
-        try self.makeCredentialsData(
+        try ClaudeCredentialTestFixture.data(
             accessToken: "selected-profile-expired",
             expiresAt: Date(timeIntervalSinceNow: -3600))
             .write(to: ClaudeConfigPaths.credentialsURL(environment: environment))
         let mcpOAuthOnly = Data(#"{"mcpOAuth":{"plugin:test":{"accessToken":"other-profile"}}}"#.utf8)
-        let refreshedCredentials = self.makeCredentialsData(
+        let refreshedCredentials = ClaudeCredentialTestFixture.data(
             accessToken: "global-after-touch",
             expiresAt: Date(timeIntervalSinceNow: 3600))
         let touches = ClaudeDelegatedProfileTouchCounter()
@@ -57,7 +57,7 @@ struct ClaudeOAuthDelegatedRefreshMCPProfileTests {
                                             .dynamic { _ in
                                                 touches.count() > 0 ? refreshedCredentials : mcpOAuthOnly
                                             }) {
-                                                await ProviderInteractionContext.$current.withValue(.background) {
+                                                await ProviderInteractionContext.$current.withValue(.userInitiated) {
                                                     await ClaudeOAuthDelegatedRefreshCoordinator.attempt(
                                                         now: Date(timeIntervalSince1970: 64000),
                                                         timeout: 0.1,
@@ -74,18 +74,5 @@ struct ClaudeOAuthDelegatedRefreshMCPProfileTests {
 
         #expect(outcome == .attemptedSucceeded)
         #expect(touches.count() == 1)
-    }
-
-    private func makeCredentialsData(accessToken: String, expiresAt: Date) -> Data {
-        let millis = Int(expiresAt.timeIntervalSince1970 * 1000)
-        return Data("""
-        {
-          "claudeAiOauth": {
-            "accessToken": "\(accessToken)",
-            "expiresAt": \(millis),
-            "scopes": ["user:profile"]
-          }
-        }
-        """.utf8)
     }
 }

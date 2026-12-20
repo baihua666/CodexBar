@@ -1,3 +1,9 @@
+---
+summary: "Synthetic before/after proof for the Codex single-quota menu-bar icon."
+read_when:
+  - Reviewing single-quota icon rendering evidence
+---
+
 # Codex single-quota icon proof
 
 These screenshots use a fixed synthetic input: `46% remaining`, with no secondary quota and no credits.
@@ -14,11 +20,5 @@ The before image was rendered from upstream commit `27c7f334e3c46c96ff8c063afbe0
 accept an explicit quota-layout policy; with critters hidden, its relevant single-quota geometry was the same
 for `.codex` and `.combined`.
 
-Generate the after proof with:
-
-```sh
-CODEXBAR_ICON_SCREENSHOT_DIR=docs/screenshots \
-  swift test --filter IconRendererScreenshotRenderTests
-```
-
-The opt-in screenshot test is skipped during normal test runs.
+These are archived captures; the opt-in screenshot generator has been removed. Current single-quota
+rendering coverage remains in `IconRendererEmptySecondaryTests` and `MergedWarpIconRenderingTests`.

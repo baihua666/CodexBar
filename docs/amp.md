@@ -24,6 +24,8 @@ local Amp CLI, then an Amp access token, and finally browser cookies.
 - **Time-to-full reset**: Legacy dollar-based Amp Free output estimates when hourly replenishment reaches full.
 - **Individual credits**: Shows the remaining paid balance shared by agent and orb usage when Amp reports one.
 - **Workspace credits**: Shows each workspace's remaining paid credit balance separately.
+- **Enterprise workspaces**: Recognizes `usage paid by your enterprise` even when Amp reports no balance or quota.
+  The workspace appears as Enterprise without inventing a dollar amount, usage percentage, or cost history.
 - **CLI-first fetch**: Uses `amp usage` when the Amp CLI is installed and signed in.
 - **Access token support**: Uses `AMP_API_KEY` or the access token saved in CodexBar settings.
 - **Browser cookie fallback**: Reads the legacy settings-page payload when the CLI and access token are unavailable.
@@ -54,6 +56,8 @@ Create an access token in Amp settings, then paste it into **Amp → Access toke
   fields use UTC day boundaries, so renewal timing and pacing are approximate within a day. Legacy Subscription
   output retains its calendar-month estimate. Daily free usage resets at 8:00 PM New York time.
 - Computes time-to-full from the hourly replenishment rate for legacy dollar-based Amp Free output
+- Omits unrepresentable replenishment durations while retaining valid free usage. Invalid subscription renewal
+  arithmetic does not hide independent credit balances.
 
 ### “Amp access token is invalid or expired”
 

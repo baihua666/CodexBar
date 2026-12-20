@@ -1,14 +1,125 @@
+import AppKit
 import CodexBarCore
 import Foundation
 import SwiftUI
 
 struct GeminiProviderImplementation: ProviderImplementation {
+    private static let usageURL = URL(string: "https://gemini.google.com/usage")!
     let id: UsageProvider = .gemini
     let supportsLoginFlow: Bool = true
 
     @MainActor
+    func presentation(context: ProviderPresentationContext) -> ProviderPresentation {
+        let isWeb = context.settings.geminiUsesWeb
+        return ProviderPresentation(showsVersionInSettings: !isWeb) { context in
+            isWeb ? GeminiProviderDescriptor.webSourceLabel : ProviderPresentation.standardDetailLine(context: context)
+        }
+    }
+
+    @MainActor
+    func sourceMode(context: ProviderSourceModeContext) -> ProviderSourceMode {
+        context.settings.geminiUsesWeb ? .web : .api
+    }
+
+    @MainActor
+    func settingsSnapshot(context: ProviderSettingsSnapshotContext) -> ProviderSettingsSnapshotContribution? {
+        .init(
+            .init(
+                cookies: context.settings.resolvedCookieSettings(
+                    provider: .gemini,
+                    tokenOverride: context.tokenOverride),
+                accountIndex: context.settings.providerConfig(for: .gemini)?.geminiAccountIndex),
+            for: GeminiProviderSettingsKey.self)
+    }
+
+    @MainActor
+    func settingsPickers(context: ProviderSettingsContext) -> [ProviderSettingsPickerDescriptor] {
+        [
+            ProviderSettingsPickerDescriptor(
+                id: "gemini-usage-source",
+                title: "Usage source",
+                subtitle: "Gemini app limits use your browser account and are separate from Gemini CLI quotas.",
+                binding: Binding(
+                    get: { context.settings.geminiUsesWeb ? "web" : "api" },
+                    set: { value in
+                        let isWeb = value == "web"
+                        guard isWeb != context.settings.geminiUsesWeb else { return }
+                        context.store.clearProviderState(.gemini)
+                        context.settings.updateProviderConfig(provider: .gemini) {
+                            $0.source = isWeb ? .web : .api
+                        }
+                    }),
+                options: [.init(id: "api", title: "Gemini CLI"), .init(id: "web", title: "Gemini app")],
+                isVisible: nil,
+                onChange: nil),
+            ProviderCookieSourceUI.picker(
+                id: "gemini-cookie-source",
+                context: context,
+                source: \.geminiCookieSource,
+                allowsOff: true,
+                subtitles: {
+                    .init(
+                        auto: L(
+                            "Supported browsers: %@. Use Manual for other browsers.",
+                            BrowserCookieImportSupport.browserNames(for: .gemini)),
+                        manual: L("Paste a Cookie header from %@.", "gemini.google.com"),
+                        off: L("%@ cookies are disabled.", "Gemini app"))
+                },
+                isVisible: { context.settings.geminiUsesWeb },
+                trailingText: {
+                    ProviderCookieRefreshAction.trailingText(
+                        provider: .gemini, cookieSource: context.settings.geminiCookieSource, context: context)
+                },
+                trailingActions: [ProviderCookieRefreshAction.descriptor(
+                    provider: .gemini,
+                    cookieSource: { context.settings.geminiCookieSource },
+                    expectedSourceLabel: GeminiProviderDescriptor.webSourceLabel,
+                    context: context)]),
+            ProviderSettingsPickerDescriptor(
+                id: "gemini-account-index",
+                title: "Account",
+                subtitle: "",
+                binding: Binding(
+                    get: { context.settings.providerConfig(for: .gemini)?.geminiAccountIndex ?? "" },
+                    set: { value in
+                        let index = value.isEmpty ? nil : value
+                        guard index != context.settings.providerConfig(for: .gemini)?.geminiAccountIndex else { return }
+                        context.store.clearProviderState(.gemini)
+                        context.settings.updateProviderConfig(provider: .gemini) { $0.geminiAccountIndex = index }
+                    }),
+                options: [.init(id: "", title: "Automatic")] + (0...9).map {
+                    .init(id: String($0), title: "/u/\($0)", localizesTitle: false)
+                },
+                isVisible: {
+                    context.settings.geminiUsesWeb
+                        && context.settings.geminiCookieSource != .off
+                },
+                onChange: nil),
+        ]
+    }
+
+    @MainActor
+    func settingsFields(context: ProviderSettingsContext) -> [ProviderSettingsFieldDescriptor] {
+        [.init(
+            id: "gemini-cookie",
+            title: "Cookie header",
+            subtitle: "",
+            kind: .secure,
+            placeholder: "Cookie: …",
+            binding: context.binding(\.geminiCookieHeader),
+            actions: [.openURL(
+                id: "gemini-open-usage",
+                title: "Open Usage Page",
+                url: Self.usageURL)],
+            isVisible: {
+                context.settings.geminiUsesWeb
+                    && context.settings.geminiCookieSource == .manual
+            })]
+    }
+
+    @MainActor
     func settingsActions(context: ProviderSettingsContext) -> [ProviderSettingsActionsDescriptor] {
-        guard Self.showsAntigravityMigrationAction(context: context) else { return [] }
+        guard context.store.geminiObservedConsumerTierDeprecation, !context.settings.geminiUsesWeb else { return [] }
         return [
             ProviderSettingsActionsDescriptor(
                 id: "gemini-antigravity-migration",
@@ -36,12 +147,27 @@ struct GeminiProviderImplementation: ProviderImplementation {
 
     @MainActor
     func runLoginFlow(context: ProviderLoginContext) async -> Bool {
-        await context.controller.runGeminiLoginFlow()
+        if context.controller.settings.geminiUsesWeb {
+            NSWorkspace.shared.open(Self.usageURL)
+        } else {
+            await context.controller.runGeminiLoginFlow()
+        }
         return false
     }
+}
 
-    @MainActor
-    private static func showsAntigravityMigrationAction(context: ProviderSettingsContext) -> Bool {
-        context.store.geminiObservedConsumerTierDeprecation
+extension SettingsStore {
+    fileprivate var geminiUsesWeb: Bool {
+        self.providerConfig(for: .gemini)?.source == .web
+    }
+
+    var geminiCookieSource: ProviderCookieSource {
+        get { self.resolvedCookieSource(provider: .gemini, fallback: .auto) }
+        set { self.setCookieSource(newValue, provider: .gemini) }
+    }
+
+    var geminiCookieHeader: String {
+        get { self[providerConfig: .gemini, field: .cookieHeader] }
+        set { self[providerConfig: .gemini, field: .cookieHeader] = newValue }
     }
 }

@@ -7,7 +7,7 @@ import Testing
 /// Antigravity's per-bucket quota-summary lanes (Sources/CodexBarCore/Providers/Antigravity/
 /// AntigravityStatusProbe.swift) instead of the collapsed legacy "Gemini Models"/"Claude and GPT"
 /// lanes, mirroring what the menu bar already does via `hasAntigravityQuotaSummaryWindows`
-/// (Sources/CodexBar/MenuCardView+ModelHelpers.swift). Idle families drop out of both surfaces the
+/// (Sources/CodexBar/Menu/MenuCardView+ModelHelpers.swift). Idle families drop out of both surfaces the
 /// same way the widget and the web dashboard drop them.
 struct AntigravityCLILaneParityTests {
     private static let now = Date(timeIntervalSince1970: 1_800_000_000)
@@ -172,20 +172,11 @@ struct AntigravityCLILaneParityTests {
         let snapshot = try parsed.toUsageSnapshot()
         #expect(snapshot.extraRateWindows?.first?.usageKnown == false)
         let text = Self.renderedText(snapshot)
-        let compact = CLIRenderer.renderCardBodyLines(
-            provider: .antigravity,
-            snapshot: snapshot,
-            credits: nil,
-            context: Self.renderContext(),
-            includeIdentity: false,
-            now: Self.now).joined(separator: "\n")
-        for rendered in [text, compact] {
-            #expect(rendered.contains("Gemini 5-hour: Unavailable"))
-            #expect(rendered.contains("Fixture session reset"))
-            #expect(!rendered.contains("100% left"))
-            #expect(!rendered.contains("30% left"))
-            #expect(rendered.contains("Gemini weekly: 96% left"))
-        }
+        #expect(text.contains("Gemini 5-hour: Unavailable"))
+        #expect(text.contains("Fixture session reset"))
+        #expect(!text.contains("100% left"))
+        #expect(!text.contains("30% left"))
+        #expect(text.contains("Gemini weekly: 96% left"))
         let card = CLICardsRenderer.makeCard(CLICardBuildInput(
             provider: .antigravity,
             snapshot: snapshot,
@@ -313,22 +304,13 @@ struct AntigravityCLILaneParityTests {
     }
 
     @Test
-    func `unknown quota text and compact rows retain reset context without invented capacity`() {
+    func `unknown quota text retains reset context without invented capacity`() {
         let snapshot = Self.unknownSnapshot()
         let text = Self.renderedText(snapshot)
-        let compact = CLIRenderer.renderCardBodyLines(
-            provider: .antigravity,
-            snapshot: snapshot,
-            credits: nil,
-            context: Self.renderContext(),
-            includeIdentity: false,
-            now: Self.now).joined(separator: "\n")
-        for output in [text, compact] {
-            #expect(output.contains("Gemini weekly: Unavailable"))
-            #expect(output.contains("Resets in 7d"))
-            #expect(!output.contains("% left"))
-            #expect(!output.contains("[============]"))
-        }
+        #expect(text.contains("Gemini weekly: Unavailable"))
+        #expect(text.contains("Resets in 7d"))
+        #expect(!text.contains("% left"))
+        #expect(!text.contains("[============]"))
     }
 
     @Test(arguments: [false, true])

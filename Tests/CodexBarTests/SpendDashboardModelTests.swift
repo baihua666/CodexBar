@@ -44,20 +44,20 @@ struct SpendDashboardModelTests {
             canRemove: true)
 
         let persian = CodexBarLocalizationOverride.$appLanguage.withValue("fa") {
-            SpendDashboardSource.codexRequest(
+            SpendDashboardSource.codexSource(
                 account: account,
                 homePath: home.path,
                 providerName: "Codex",
                 index: 1,
-                count: 2)?.displayName
+                count: 2).displayName
         }
         let arabic = CodexBarLocalizationOverride.$appLanguage.withValue("ar") {
-            SpendDashboardSource.codexRequest(
+            SpendDashboardSource.codexSource(
                 account: account,
                 homePath: home.path,
                 providerName: "Codex",
                 index: 1,
-                count: 2)?.displayName
+                count: 2).displayName
         }
 
         #expect(persian == "Codex · #۲")
@@ -75,6 +75,7 @@ struct SpendDashboardModelTests {
             .vertexai,
             .openai,
             .mistral,
+            .deepseek,
             .bedrock,
             .cursor,
             .grok,
@@ -82,21 +83,18 @@ struct SpendDashboardModelTests {
             .openrouter,
             .xai,
             // Antigravity and Muse provide local token history without monetary values.
-            .antigravity, .muse,
+            .antigravity, .muse, .pi,
         ])
     }
 
     @Test
     func `native currencies stay separate and rank only within their currency`() throws {
-        let model = SpendDashboardModel.build(
+        let model = Self.model(
             inputs: [
                 Self.input(id: "usd-low", provider: .claude, currency: "usd", cost: 2),
                 Self.input(id: "eur", provider: .openai, currency: "EUR", cost: 100),
                 Self.input(id: "usd-high", provider: .codex, currency: "USD", cost: 8),
-            ],
-            requestedDays: 30,
-            now: Self.now,
-            calendar: Self.calendar)
+            ])
 
         #expect(model.groups.map(\.currencyCode) == ["EUR", "USD"])
         let eur = try #require(model.groups.first)
@@ -125,21 +123,16 @@ struct SpendDashboardModelTests {
             ])
         let input = SpendDashboardModel.ProviderInput(provider: .claude, displayName: "Claude", snapshot: snapshot)
 
-        let sevenDays = SpendDashboardModel.build(
+        let sevenDays = Self.model(
             inputs: [input],
-            requestedDays: 7,
-            now: Self.now,
-            calendar: Self.calendar)
+            requestedDays: 7)
         let group = try #require(sevenDays.groups.first)
         #expect(group.totalCost == 1)
         #expect(group.coveredDayCount == 7)
         #expect(group.providers.first?.coveredDayCount == 7)
 
-        let thirtyDays = SpendDashboardModel.build(
-            inputs: [input],
-            requestedDays: 30,
-            now: Self.now,
-            calendar: Self.calendar)
+        let thirtyDays = Self.model(
+            inputs: [input])
         #expect(thirtyDays.groups.first?.totalCost == 7)
         #expect(thirtyDays.groups.first?.coveredDayCount == 30)
 
@@ -157,40 +150,29 @@ struct SpendDashboardModelTests {
             provider: .claude,
             displayName: "Claude",
             snapshot: cumulativeSnapshot)
-        #expect(SpendDashboardModel.build(
+        #expect(Self.model(
+            inputs: [cumulativeInput]).groups.first?.totalCost == 7)
+        let allTime = Self.model(
             inputs: [cumulativeInput],
-            requestedDays: 30,
-            now: Self.now,
-            calendar: Self.calendar).groups.first?.totalCost == 7)
-        let allTime = SpendDashboardModel.build(
-            inputs: [cumulativeInput],
-            requestedDays: SpendDashboardSource.scanDays,
-            now: Self.now,
-            calendar: Self.calendar)
-        #expect(allTime.requestedDays == SpendDashboardSource.scanDays)
+            requestedDays: SpendDashboardSource.scanDays)
+        #expect(allTime.requestedDays == 41)
         #expect(allTime.groups.first?.totalCost == 15)
-        #expect(allTime.groups.first?.coveredDayCount == SpendDashboardSource.scanDays)
+        #expect(allTime.groups.first?.coveredDayCount == 41)
 
         let futureSnapshot = Self.snapshot(
             currency: "USD",
             entries: [Self.entry(day: "2026-07-16", cost: 1)],
             updatedAt: Date(timeIntervalSince1970: 1_900_000_000))
-        let futureModel = SpendDashboardModel.build(
-            inputs: [.init(provider: .claude, displayName: "Claude", snapshot: futureSnapshot)],
-            requestedDays: 30,
-            now: Self.now,
-            calendar: Self.calendar)
+        let futureModel = Self.model(
+            inputs: [.init(provider: .claude, displayName: "Claude", snapshot: futureSnapshot)])
         #expect(futureModel.groups.first?.coveredDayCount == 0)
 
         let shortSnapshot = Self.snapshot(
             currency: "USD",
             entries: [Self.entry(day: "2026-07-16", cost: 1)],
             historyDays: 7)
-        let shortModel = SpendDashboardModel.build(
-            inputs: [.init(provider: .claude, displayName: "Claude", snapshot: shortSnapshot)],
-            requestedDays: 30,
-            now: Self.now,
-            calendar: Self.calendar)
+        let shortModel = Self.model(
+            inputs: [.init(provider: .claude, displayName: "Claude", snapshot: shortSnapshot)])
         #expect(shortModel.groups.first?.coveredDayCount == 7)
     }
 
@@ -202,16 +184,11 @@ struct SpendDashboardModelTests {
             snapshot: Self.snapshot(
                 currency: "USD",
                 entries: [Self.entry(day: "2026-07-16", cost: 1)]))
-        let sevenDays = try #require(SpendDashboardModel.build(
+        let sevenDays = try #require(Self.model(
             inputs: [input],
-            requestedDays: 7,
-            now: Self.now,
-            calendar: Self.calendar).groups.first)
-        let thirtyDays = try #require(SpendDashboardModel.build(
-            inputs: [input],
-            requestedDays: 30,
-            now: Self.now,
-            calendar: Self.calendar).groups.first)
+            requestedDays: 7).groups.first)
+        let thirtyDays = try #require(Self.model(
+            inputs: [input]).groups.first)
         let anchor = Self.calendar.startOfDay(for: Self.now)
         let sevenDayStart = try #require(Self.calendar.date(byAdding: .day, value: -6, to: anchor))
         let thirtyDayStart = try #require(Self.calendar.date(byAdding: .day, value: -29, to: anchor))
@@ -223,17 +200,17 @@ struct SpendDashboardModelTests {
         #expect(thirtyDays.chartDomain == thirtyDayStart...end)
     }
 
-    @Test
-    func `currency coverage intersects disjoint provider windows`() throws {
+    @Test(arguments: [("2026-07-09", -7, 0), ("2026-07-12", -4, 3)])
+    func `currency coverage intersects provider windows`(earlierDay: String, age: Int, coveredDays: Int) throws {
         let earlier = try SpendDashboardModel.ProviderInput(
             id: "earlier",
             provider: .claude,
             displayName: "Earlier",
             snapshot: Self.snapshot(
                 currency: "USD",
-                entries: [Self.entry(day: "2026-07-09", cost: 2)],
+                entries: [Self.entry(day: earlierDay, cost: 2)],
                 historyDays: 7,
-                updatedAt: #require(Self.calendar.date(byAdding: .day, value: -7, to: Self.now))))
+                updatedAt: #require(Self.calendar.date(byAdding: .day, value: age, to: Self.now))))
         let later = SpendDashboardModel.ProviderInput(
             id: "later",
             provider: .codex,
@@ -242,47 +219,14 @@ struct SpendDashboardModelTests {
                 currency: "USD",
                 entries: [Self.entry(day: "2026-07-16", cost: 3)],
                 historyDays: 7))
-        let group = try #require(SpendDashboardModel.build(
-            inputs: [earlier, later],
-            requestedDays: 30,
-            now: Self.now,
-            calendar: Self.calendar).groups.first)
+        let group = try #require(Self.model(
+            inputs: [earlier, later]).groups.first)
 
-        #expect(group.coveredDayCount == 0)
+        #expect(group.coveredDayCount == coveredDays)
         #expect(group.providers.allSatisfy { $0.coveredDayCount == 7 })
         #expect(group.totalCost == 5)
         #expect(group.providers.map(\.id) == ["later", "earlier"])
         #expect(group.dailyPoints.map(\.sourceID) == ["earlier", "later"])
-    }
-
-    @Test
-    func `currency coverage counts only overlapping provider days`() throws {
-        let earlier = try SpendDashboardModel.ProviderInput(
-            id: "earlier",
-            provider: .claude,
-            displayName: "Earlier",
-            snapshot: Self.snapshot(
-                currency: "USD",
-                entries: [Self.entry(day: "2026-07-12", cost: 2)],
-                historyDays: 7,
-                updatedAt: #require(Self.calendar.date(byAdding: .day, value: -4, to: Self.now))))
-        let later = SpendDashboardModel.ProviderInput(
-            id: "later",
-            provider: .codex,
-            displayName: "Later",
-            snapshot: Self.snapshot(
-                currency: "USD",
-                entries: [Self.entry(day: "2026-07-16", cost: 3)],
-                historyDays: 7))
-        let group = try #require(SpendDashboardModel.build(
-            inputs: [earlier, later],
-            requestedDays: 30,
-            now: Self.now,
-            calendar: Self.calendar).groups.first)
-
-        #expect(group.coveredDayCount == 3)
-        #expect(group.providers.allSatisfy { $0.coveredDayCount == 7 })
-        #expect(group.totalCost == 5)
     }
 
     @Test
@@ -297,11 +241,9 @@ struct SpendDashboardModelTests {
                 entries: [Self.entry(day: "2026-08-01", cost: 10)],
                 historyDays: 1,
                 updatedAt: Date(timeIntervalSince1970: 1_785_542_400))) // 2026-08-01 00:00:00 UTC
-        let group = try #require(SpendDashboardModel.build(
+        let group = try #require(Self.model(
             inputs: [covered, uncovered],
-            requestedDays: 7,
-            now: Self.now,
-            calendar: Self.calendar).groups.first)
+            requestedDays: 7).groups.first)
 
         #expect(group.totalCost == 4)
         #expect(group.totalTokens == 10)
@@ -312,7 +254,6 @@ struct SpendDashboardModelTests {
         #expect(group.models.map(\.provider) == [.claude])
         #expect(group.models.map(\.modelName) == ["test-model"])
         #expect(group.models.map(\.totalCost) == [4])
-        #expect(spendDashboardModelHistoryPresentation(group) == .partial)
         CodexBarLocalizationOverride.$appLanguage.withValue("en") {
             #expect(spendDashboardGroupTokenText(group).hasPrefix("~"))
             #expect(spendDashboardHistoryCaption(group, requestedDays: 7).contains("Partial estimate"))
@@ -329,18 +270,15 @@ struct SpendDashboardModelTests {
                 entries: [Self.entry(day: "2026-08-01", cost: 10)],
                 historyDays: 1,
                 updatedAt: Date(timeIntervalSince1970: 1_785_542_400))) // 2026-08-01 00:00:00 UTC
-        let group = try #require(SpendDashboardModel.build(
+        let group = try #require(Self.model(
             inputs: [uncovered],
-            requestedDays: 7,
-            now: Self.now,
-            calendar: Self.calendar).groups.first)
+            requestedDays: 7).groups.first)
 
         #expect(group.coveredDayCount == 0)
         #expect(group.totalCost == nil)
         #expect(group.totalTokens == nil)
         #expect(group.modelHistoryCompleteness == .incomplete)
         #expect(group.models.isEmpty)
-        #expect(spendDashboardModelHistoryPresentation(group) == .unavailable)
     }
 
     @Test
@@ -355,11 +293,9 @@ struct SpendDashboardModelTests {
                 entries: [Self.entry(day: "2026-08-01", cost: 10)],
                 historyDays: 1,
                 updatedAt: Date(timeIntervalSince1970: 1_785_542_400))) // 2026-08-01 00:00:00 UTC
-        let groups = SpendDashboardModel.build(
+        let groups = Self.model(
             inputs: [covered, uncovered],
-            requestedDays: 7,
-            now: Self.now,
-            calendar: Self.calendar).groups
+            requestedDays: 7).groups
         let eur = try #require(groups.first(where: { $0.currencyCode == "EUR" }))
         let usd = try #require(groups.first(where: { $0.currencyCode == "USD" }))
 
@@ -411,11 +347,9 @@ struct SpendDashboardModelTests {
             provider: .codex,
             displayName: "Codex",
             snapshot: Self.snapshot(currency: "USD", entries: [Self.entry(day: "2026-07-16", cost: 4)]))
-        let group = try #require(SpendDashboardModel.build(
+        let group = try #require(Self.model(
             inputs: [second, first],
-            requestedDays: 7,
-            now: Self.now,
-            calendar: Self.calendar).groups.first)
+            requestedDays: 7).groups.first)
 
         #expect(group.dailyPoints.map(\.sourceID) == ["a", "b"])
         #expect(group.dailyPoints.map(\.cost) == [5, 4])
@@ -437,11 +371,8 @@ struct SpendDashboardModelTests {
             ]))
         let hugeA = Self.input(id: "huge-a", provider: .codex, currency: "USD", cost: .greatestFiniteMagnitude)
         let hugeB = Self.input(id: "huge-b", provider: .openai, currency: "USD", cost: .greatestFiniteMagnitude)
-        let group = try #require(SpendDashboardModel.build(
-            inputs: [invalid, hugeA, hugeB],
-            requestedDays: 30,
-            now: Self.now,
-            calendar: Self.calendar).groups.first)
+        let group = try #require(Self.model(
+            inputs: [invalid, hugeA, hugeB]).groups.first)
 
         #expect(group.providers.first(where: { $0.id == "invalid" })?.totalCost == nil)
         #expect(group.totalCost == nil)
@@ -456,11 +387,9 @@ struct SpendDashboardModelTests {
             Self.entry(day: "2026-07-16", cost: 4, tokens: 40),
             Self.entry(day: "not-a-day", cost: 2, tokens: 20),
         ])
-        let group = try #require(SpendDashboardModel.build(
+        let group = try #require(Self.model(
             inputs: [.init(provider: .claude, displayName: "Claude", snapshot: snapshot)],
-            requestedDays: 7,
-            now: Self.now,
-            calendar: Self.calendar).groups.first)
+            requestedDays: 7).groups.first)
 
         #expect(group.providers.first?.totalCost == nil)
         #expect(group.providers.first?.totalTokens == nil)
@@ -476,11 +405,9 @@ struct SpendDashboardModelTests {
         let snapshot = Self.snapshot(currency: "USD", entries: [
             Self.entry(day: "2026-02-30", cost: nil, tokens: nil, model: nil),
         ])
-        let group = try #require(SpendDashboardModel.build(
+        let group = try #require(Self.model(
             inputs: [.init(provider: .claude, displayName: "Claude", snapshot: snapshot)],
-            requestedDays: 7,
-            now: Self.now,
-            calendar: Self.calendar).groups.first)
+            requestedDays: 7).groups.first)
 
         #expect(group.providers.first?.totalCost == nil)
         #expect(group.providers.first?.totalTokens == nil)
@@ -503,11 +430,9 @@ struct SpendDashboardModelTests {
             Self.entry(day: "2026-07-16", cost: 3, tokens: 30),
             Self.entry(day: "2026-07-01", cost: 99, tokens: 990),
         ])
-        let group = try #require(SpendDashboardModel.build(
+        let group = try #require(Self.model(
             inputs: [.init(provider: .claude, displayName: "Claude", snapshot: snapshot)],
-            requestedDays: 7,
-            now: Self.now,
-            calendar: Self.calendar).groups.first)
+            requestedDays: 7).groups.first)
 
         #expect(group.providers.first?.totalCost == 3)
         #expect(group.providers.first?.totalTokens == 30)
@@ -554,11 +479,9 @@ struct SpendDashboardModelTests {
                     Self.entry(day: "2026-07-15", cost: .greatestFiniteMagnitude, tokens: .max),
                 ])),
         ]
-        let group = try #require(SpendDashboardModel.build(
+        let group = try #require(Self.model(
             inputs: inputs,
-            requestedDays: 7,
-            now: Self.now,
-            calendar: Self.calendar).groups.first)
+            requestedDays: 7).groups.first)
 
         #expect(group.providers.allSatisfy { $0.totalCost == nil })
         #expect(group.providers.first(where: { $0.id == "nonfinite" })?.totalTokens == 2)
@@ -588,11 +511,9 @@ struct SpendDashboardModelTests {
                     .init(modelName: "overflow", costUSD: .greatestFiniteMagnitude, totalTokens: .max),
                 ]),
         ])
-        let group = try #require(SpendDashboardModel.build(
+        let group = try #require(Self.model(
             inputs: [.init(provider: .claude, displayName: "Claude", snapshot: snapshot)],
-            requestedDays: 7,
-            now: Self.now,
-            calendar: Self.calendar).groups.first)
+            requestedDays: 7).groups.first)
 
         #expect(group.modelHistoryCompleteness == .incomplete)
         #expect(group.models.isEmpty)
@@ -604,11 +525,9 @@ struct SpendDashboardModelTests {
             Self.entry(day: "2026-07-16", cost: 4, tokens: 40, model: nil),
             Self.entry(day: "2026-07-15", cost: 2, tokens: 20),
         ])
-        let group = try #require(SpendDashboardModel.build(
+        let group = try #require(Self.model(
             inputs: [.init(provider: .claude, displayName: "Claude", snapshot: snapshot)],
-            requestedDays: 7,
-            now: Self.now,
-            calendar: Self.calendar).groups.first)
+            requestedDays: 7).groups.first)
 
         #expect(group.modelHistoryCompleteness == .incomplete)
         #expect(group.models.isEmpty)
@@ -621,11 +540,9 @@ struct SpendDashboardModelTests {
             Self.entryWithBreakdowns(day: "2026-07-16", breakdowns: []),
             Self.entry(day: "2026-07-15", cost: 2, tokens: 20),
         ])
-        let group = try #require(SpendDashboardModel.build(
+        let group = try #require(Self.model(
             inputs: [.init(provider: .claude, displayName: "Claude", snapshot: snapshot)],
-            requestedDays: 7,
-            now: Self.now,
-            calendar: Self.calendar).groups.first)
+            requestedDays: 7).groups.first)
 
         #expect(group.modelHistoryCompleteness == .complete)
         #expect(group.models.map(\.modelName) == ["test-model"])
@@ -638,11 +555,9 @@ struct SpendDashboardModelTests {
             Self.entry(day: "2026-07-16", cost: nil, tokens: nil, model: nil),
             Self.entry(day: "2026-07-15", cost: 2, tokens: 20),
         ])
-        let group = try #require(SpendDashboardModel.build(
+        let group = try #require(Self.model(
             inputs: [.init(provider: .claude, displayName: "Claude", snapshot: snapshot)],
-            requestedDays: 7,
-            now: Self.now,
-            calendar: Self.calendar).groups.first)
+            requestedDays: 7).groups.first)
 
         #expect(group.modelHistoryCompleteness == .incomplete)
         #expect(group.models.isEmpty)
@@ -666,16 +581,12 @@ struct SpendDashboardModelTests {
                 .init(modelName: " \n ", costUSD: 0, totalTokens: 0),
                 .init(modelName: "named", costUSD: 1, totalTokens: 10),
             ])])
-        let incompleteGroup = try #require(SpendDashboardModel.build(
+        let incompleteGroup = try #require(Self.model(
             inputs: [.init(provider: .claude, displayName: "Claude", snapshot: incomplete)],
-            requestedDays: 7,
-            now: Self.now,
-            calendar: Self.calendar).groups.first)
-        let completeGroup = try #require(SpendDashboardModel.build(
+            requestedDays: 7).groups.first)
+        let completeGroup = try #require(Self.model(
             inputs: [.init(provider: .claude, displayName: "Claude", snapshot: complete)],
-            requestedDays: 7,
-            now: Self.now,
-            calendar: Self.calendar).groups.first)
+            requestedDays: 7).groups.first)
 
         #expect(incompleteGroup.modelHistoryCompleteness == .incomplete)
         #expect(incompleteGroup.models.isEmpty)
@@ -690,11 +601,9 @@ struct SpendDashboardModelTests {
             totalCost: 10,
             totalTokens: 100,
             breakdowns: [.init(modelName: "partial", costUSD: 4, totalTokens: 40)])])
-        let group = try #require(SpendDashboardModel.build(
+        let group = try #require(Self.model(
             inputs: [.init(provider: .claude, displayName: "Claude", snapshot: snapshot)],
-            requestedDays: 7,
-            now: Self.now,
-            calendar: Self.calendar).groups.first)
+            requestedDays: 7).groups.first)
 
         #expect(group.modelHistoryCompleteness == .incomplete)
         #expect(group.models.isEmpty)
@@ -719,11 +628,9 @@ struct SpendDashboardModelTests {
                 Self.entry(day: "2026-07-16", cost: .greatestFiniteMagnitude),
             ]))
         let complete = Self.input(id: "complete", provider: .openai, currency: "USD", cost: 3)
-        let group = try #require(SpendDashboardModel.build(
+        let group = try #require(Self.model(
             inputs: [missing, overflow, complete],
-            requestedDays: 7,
-            now: Self.now,
-            calendar: Self.calendar).groups.first)
+            requestedDays: 7).groups.first)
 
         #expect(group.dailyPoints.map(\.sourceID) == ["complete"])
         #expect(group.dailyPoints.map(\.cost) == [3])
@@ -741,11 +648,9 @@ struct SpendDashboardModelTests {
                 Self.entry(day: "2026-07-16", cost: 0, tokens: 0, model: nil),
             ]))
         let active = Self.input(id: "active", provider: .codex, currency: "USD", cost: 10)
-        let group = try #require(SpendDashboardModel.build(
+        let group = try #require(Self.model(
             inputs: [inactive, active],
-            requestedDays: 7,
-            now: Self.now,
-            calendar: Self.calendar).groups.first)
+            requestedDays: 7).groups.first)
 
         let inactiveRow = try #require(group.providers.first(where: { $0.id == "inactive" }))
         #expect(inactiveRow.totalCost == 0)
@@ -763,11 +668,9 @@ struct SpendDashboardModelTests {
         let snapshot = Self.snapshot(
             currency: "CAD",
             entries: [Self.entry(day: "2026-07-16", cost: nil, tokens: 12)])
-        let model = SpendDashboardModel.build(
+        let model = Self.model(
             inputs: [.init(provider: .claude, displayName: "Claude", snapshot: snapshot)],
-            requestedDays: 7,
-            now: Self.now,
-            calendar: Self.calendar)
+            requestedDays: 7)
         let group = try #require(model.groups.first)
 
         #expect(group.totalCost == nil)
@@ -775,7 +678,6 @@ struct SpendDashboardModelTests {
         #expect(group.providers.first?.totalCost == nil)
         #expect(group.models.map(\.modelName) == ["test-model"])
         #expect(group.models.map(\.totalCost) == [nil])
-        #expect(spendDashboardModelHistoryPresentation(group) == .partial)
     }
 
     @Test(CodexCredentialFixtures())
@@ -795,12 +697,12 @@ struct SpendDashboardModelTests {
             isLive: false,
             canReauthenticate: true,
             canRemove: true)
-        let request = try #require(SpendDashboardSource.codexRequest(
+        let request = try #require(SpendDashboardSource.codexSource(
             account: account,
             homePath: home.path,
             providerName: "Codex",
             index: 1,
-            count: 2))
+            count: 2).request)
 
         #expect(request.source == .managedAccount(id: id))
         #expect(request.homePath == home.path)
@@ -808,20 +710,20 @@ struct SpendDashboardModelTests {
         #expect(!request.authFileWasReadable)
         #expect(request.displayName == "Codex · #2")
         #expect(request.cacheIdentity.count == 64)
-        #expect(SpendDashboardSource.scanDays == SpendDashboardSource.activityDays)
-        #expect(SpendDashboardSource.scanDays == 365)
-        #expect(SpendDashboardSource.codexRequest(
+        #expect(SpendDashboardSource.scanDays > SpendDashboardSource.activityDays)
+        #expect(SpendDashboardSource.activityDays == 365)
+        #expect(SpendDashboardSource.codexSource(
             account: account,
             homePath: "relative/path",
             providerName: "Codex",
             index: 0,
-            count: 1) == nil)
-        #expect(SpendDashboardSource.codexRequest(
+            count: 1).request == nil)
+        #expect(SpendDashboardSource.codexSource(
             account: account,
             homePath: home.appendingPathComponent("missing", isDirectory: true).path,
             providerName: "Codex",
             index: 0,
-            count: 1) == nil)
+            count: 1).request == nil)
 
         let changed = CodexVisibleAccount(
             id: account.id,
@@ -833,30 +735,30 @@ struct SpendDashboardModelTests {
             isLive: account.isLive,
             canReauthenticate: account.canReauthenticate,
             canRemove: account.canRemove)
-        let changedRequest = try #require(SpendDashboardSource.codexRequest(
+        let changedRequest = try #require(SpendDashboardSource.codexSource(
             account: changed,
             homePath: request.homePath,
             providerName: "Codex",
             index: 1,
-            count: 2))
+            count: 2).request)
         #expect(changedRequest.cacheIdentity != request.cacheIdentity)
-        let rebucketedRequest = try #require(SpendDashboardSource.codexRequest(
+        let rebucketedRequest = try #require(SpendDashboardSource.codexSource(
             account: account,
             homePath: request.homePath,
             providerName: "Codex",
             index: 1,
             count: 2,
-            bucketTimeZoneIdentifier: "Pacific/Kiritimati"))
+            bucketTimeZoneIdentifier: "Pacific/Kiritimati").request)
         #expect(rebucketedRequest.cacheIdentity != request.cacheIdentity)
 
         let authData = Data("{\"tokens\":\"synthetic\"}".utf8)
         try authData.write(to: CodexAuthFingerprint.authFileURL(homePath: home.path))
-        let exact = try #require(SpendDashboardSource.codexRequest(
+        let exact = try #require(SpendDashboardSource.codexSource(
             account: account,
             homePath: home.path,
             providerName: "Codex",
             index: 0,
-            count: 1))
+            count: 1).request)
         #expect(exact.authFingerprint == CodexAuthFingerprint.fingerprint(data: authData))
         #expect(exact.authFileWasReadable)
         #expect(exact.cacheIdentity != request.cacheIdentity)
@@ -875,21 +777,95 @@ extension SpendDashboardModelTests {
                     Self.entry(day: "2026-07-15", cost: 2, model: "gpt-5.2-codex"),
                     Self.entry(day: "2026-07-16", cost: 3, model: nil),
                 ]))
-        let group = try #require(SpendDashboardModel.build(
+        let group = try #require(Self.model(
             inputs: [codex],
-            requestedDays: 7,
-            now: Self.now,
-            calendar: Self.calendar).groups.first)
+            requestedDays: 7).groups.first)
 
         #expect(group.totalCost == 5)
         #expect(group.modelHistoryCompleteness == .incomplete)
         #expect(group.models.map(\.modelName) == ["gpt-5.2-codex"])
         #expect(group.models.map(\.totalCost) == [2])
-        #expect(spendDashboardModelHistoryPresentation(group) == .partial)
     }
 
     @Test
-    func `unpriced Codex routing row retains priced model rows as partial`() throws {
+    func `models lens ranks fully attributed unpriced Claude currency group by tokens`() throws {
+        let claude = SpendDashboardModel.ProviderInput(
+            provider: .claude,
+            displayName: "Claude",
+            snapshot: Self.snapshot(currency: "USD", entries: [
+                Self.entry(day: "2026-07-15", cost: nil, tokens: 2_800_000, model: "claude-sonnet-4-5"),
+                Self.entry(day: "2026-07-16", cost: nil, tokens: 920_000, model: "claude-opus-4-5"),
+            ]))
+        let group = try #require(Self.model(inputs: [claude], requestedDays: 7).groups.first)
+        let ranking = try #require(SpendModelRanking.make(group))
+
+        #expect(group.currencyCode == "USD")
+        #expect(group.totalCost == nil)
+        #expect(group.modelHistoryCompleteness == .incomplete) // Pricing is still incomplete.
+        #expect(ranking.basis == .tokens)
+        #expect(!ranking.isPartial)
+        #expect(ranking.rows.map(\.model.modelName) == ["claude-sonnet-4-5", "claude-opus-4-5"])
+        #expect(ranking.rows.map(\.value) == [2_800_000, 920_000])
+        #expect(ranking.rows.map(\.share) == [2_800_000.0 / 3_720_000, 920_000.0 / 3_720_000])
+    }
+
+    @Test
+    func `models lens withholds token shares for unattributed currency group history`() throws {
+        let named = SpendDashboardModel.ProviderInput(
+            id: "named",
+            provider: .codex,
+            displayName: "Codex",
+            snapshot: Self.snapshot(currency: "USD", entries: [
+                Self.entry(day: "2026-07-15", cost: nil, tokens: 40, model: "example-unpriced-model"),
+            ]))
+        let unattributed = SpendDashboardModel.ProviderInput(
+            id: "unattributed",
+            provider: .codex,
+            displayName: "Codex",
+            snapshot: Self.snapshot(currency: "USD", entries: [
+                Self.entry(day: "2026-07-16", cost: 3, tokens: 60, model: nil),
+            ]))
+        let group = try #require(Self.model(inputs: [named, unattributed], requestedDays: 7).groups.first)
+        let ranking = try #require(SpendModelRanking.make(group))
+
+        #expect(group.totalTokens == 100)
+        #expect(ranking.basis == .tokens)
+        #expect(ranking.isPartial)
+        #expect(ranking.rows.map(\.value) == [40])
+        #expect(ranking.rows.allSatisfy { $0.share == nil })
+    }
+
+    @Test
+    func `models lens withholds shares when model history is partial`() throws {
+        let codex = SpendDashboardModel.ProviderInput(
+            provider: .codex,
+            displayName: "Codex",
+            snapshot: Self.snapshot(
+                currency: "USD",
+                entries: [
+                    Self.entry(day: "2026-07-15", cost: 2, model: "gpt-5.2-codex"),
+                    Self.entry(day: "2026-07-16", cost: 3, model: nil),
+                ]))
+        let group = try #require(Self.model(
+            inputs: [codex],
+            requestedDays: 7).groups.first)
+        let ranking = try #require(SpendModelRanking.make(group))
+
+        // $3 of the $5 has no model, so the one named model must not claim 100%.
+        #expect(ranking.isPartial)
+        #expect(ranking.rows.map(\.model.modelName) == ["gpt-5.2-codex"])
+        #expect(ranking.rows.allSatisfy { $0.share == nil })
+        #expect(ranking.rows.map(\.value) == [2])
+    }
+
+    @Test(arguments: ["mixed-routing", "routing-only", "malformed-price"])
+    func `partial Codex model rows preserve only attributable priced history`(scenario: String) throws {
+        let priced = CostUsageDailyReport.ModelBreakdown(
+            modelName: "example-priced-codex-model", costUSD: 2, totalTokens: 40)
+        let unresolved = CostUsageDailyReport.ModelBreakdown(
+            modelName: scenario == "malformed-price" ? "example-invalid-codex-model" : "codex-auto-review",
+            costUSD: scenario == "malformed-price" ? -1 : nil,
+            totalTokens: scenario == "routing-only" ? 100 : 60)
         let codex = SpendDashboardModel.ProviderInput(
             provider: .codex,
             displayName: "Codex",
@@ -900,78 +876,20 @@ extension SpendDashboardModelTests {
                         day: "2026-07-15",
                         totalCost: 2,
                         totalTokens: 100,
-                        breakdowns: [
-                            .init(modelName: "example-priced-codex-model", costUSD: 2, totalTokens: 40),
-                            .init(modelName: "codex-auto-review", costUSD: nil, totalTokens: 60),
-                        ]),
+                        breakdowns: scenario == "routing-only" ? [unresolved] : [priced, unresolved]),
                 ]))
-        let group = try #require(SpendDashboardModel.build(
+        let group = try #require(Self.model(
             inputs: [codex],
-            requestedDays: 7,
-            now: Self.now,
-            calendar: Self.calendar).groups.first)
+            requestedDays: 7).groups.first)
 
         #expect(group.totalCost == 2)
         #expect(group.modelHistoryCompleteness == .incomplete)
-        #expect(group.models.first(where: { $0.modelName == "example-priced-codex-model" })?.totalCost == 2)
-        #expect(group.models.first(where: { $0.modelName == "codex-auto-review" })?.totalCost == nil)
-        #expect(spendDashboardModelHistoryPresentation(group) == .partial)
-    }
-
-    @Test
-    func `Codex history with only unpriced routing rows stays unavailable`() throws {
-        let codex = SpendDashboardModel.ProviderInput(
-            provider: .codex,
-            displayName: "Codex",
-            snapshot: Self.snapshot(
-                currency: "USD",
-                entries: [
-                    Self.entryWithBreakdowns(
-                        day: "2026-07-15",
-                        totalCost: 2,
-                        totalTokens: 100,
-                        breakdowns: [
-                            .init(modelName: "codex-auto-review", costUSD: nil, totalTokens: 100),
-                        ]),
-                ]))
-        let group = try #require(SpendDashboardModel.build(
-            inputs: [codex],
-            requestedDays: 7,
-            now: Self.now,
-            calendar: Self.calendar).groups.first)
-
-        #expect(group.totalCost == 2)
-        #expect(group.modelHistoryCompleteness == .incomplete)
-        #expect(group.models.isEmpty)
-        #expect(spendDashboardModelHistoryPresentation(group) == .unavailable)
-    }
-
-    @Test
-    func `partial Codex model history rejects a malformed named cost`() throws {
-        let codex = SpendDashboardModel.ProviderInput(
-            provider: .codex,
-            displayName: "Codex",
-            snapshot: Self.snapshot(
-                currency: "USD",
-                entries: [
-                    Self.entryWithBreakdowns(
-                        day: "2026-07-15",
-                        totalCost: 2,
-                        totalTokens: 100,
-                        breakdowns: [
-                            .init(modelName: "example-priced-codex-model", costUSD: 2, totalTokens: 40),
-                            .init(modelName: "example-invalid-codex-model", costUSD: -1, totalTokens: 60),
-                        ]),
-                ]))
-        let group = try #require(SpendDashboardModel.build(
-            inputs: [codex],
-            requestedDays: 7,
-            now: Self.now,
-            calendar: Self.calendar).groups.first)
-
-        #expect(group.totalCost == 2)
-        #expect(group.modelHistoryCompleteness == .incomplete)
-        #expect(group.models.isEmpty)
+        if scenario == "mixed-routing" {
+            #expect(group.models.first(where: { $0.modelName == "example-priced-codex-model" })?.totalCost == 2)
+            #expect(group.models.first(where: { $0.modelName == "codex-auto-review" })?.totalCost == nil)
+        } else {
+            #expect(group.models.isEmpty)
+        }
     }
 
     @Test
@@ -982,30 +900,23 @@ extension SpendDashboardModelTests {
                 Self.entry(day: "2026-07-16", cost: nil, tokens: 12, model: nil),
                 Self.entry(day: "2026-07-15", cost: nil, tokens: 8, model: nil),
             ])
-        let group = try #require(SpendDashboardModel.build(
-            inputs: [.init(provider: .claude, displayName: "Claude", snapshot: snapshot)],
-            requestedDays: 30,
-            now: Self.now,
-            calendar: Self.calendar).groups.first)
+        let group = try #require(Self.model(
+            inputs: [.init(provider: .claude, displayName: "Claude", snapshot: snapshot)]).groups.first)
 
         #expect(group.coveredDayCount == 30)
         #expect(group.totalCost == nil)
         #expect(group.totalTokens == 20)
         #expect(group.modelHistoryCompleteness == .incomplete)
         #expect(group.models.isEmpty)
-        #expect(spendDashboardModelHistoryPresentation(group) == .unavailable)
     }
 
     @Test
     func `full 30 day coverage keeps empty and known zero spend distinct from unavailable`() throws {
-        let unpriced = SpendDashboardModel.build(
+        let unpriced = Self.model(
             inputs: [.init(provider: .claude, displayName: "Claude", snapshot: Self.snapshot(
                 currency: "USD",
-                entries: [Self.entry(day: "2026-07-16", cost: nil, tokens: 12, model: nil)]))],
-            requestedDays: 30,
-            now: Self.now,
-            calendar: Self.calendar)
-        let empty = SpendDashboardModel.build(
+                entries: [Self.entry(day: "2026-07-16", cost: nil, tokens: 12, model: nil)]))])
+        let empty = Self.model(
             inputs: [.init(provider: .claude, displayName: "Claude", snapshot: CostUsageTokenSnapshot(
                 sessionTokens: nil,
                 sessionCostUSD: nil,
@@ -1014,20 +925,14 @@ extension SpendDashboardModelTests {
                 currencyCode: "USD",
                 historyDays: 30,
                 daily: [],
-                updatedAt: Self.now))],
-            requestedDays: 30,
-            now: Self.now,
-            calendar: Self.calendar)
-        let knownZero = SpendDashboardModel.build(
+                updatedAt: Self.now))])
+        let knownZero = Self.model(
             inputs: [.init(provider: .claude, displayName: "Claude", snapshot: Self.snapshot(
                 currency: "USD",
                 entries: [
                     Self.entry(day: "2026-07-16", cost: 0, tokens: 0, model: nil),
                     Self.entry(day: "2026-07-15", cost: 0, tokens: 0, model: nil),
-                ]))],
-            requestedDays: 30,
-            now: Self.now,
-            calendar: Self.calendar)
+                ]))])
 
         for model in [unpriced, empty, knownZero] {
             let group = try #require(model.groups.first)
@@ -1038,21 +943,18 @@ extension SpendDashboardModelTests {
         #expect(unpricedGroup.totalCost == nil)
         #expect(unpricedGroup.modelHistoryCompleteness == .incomplete)
         #expect(unpricedGroup.models.isEmpty)
-        #expect(spendDashboardModelHistoryPresentation(unpricedGroup) == .unavailable)
 
         let emptyGroup = try #require(empty.groups.first)
         #expect(emptyGroup.totalCost == 0)
         #expect(emptyGroup.totalTokens == 0)
         #expect(emptyGroup.modelHistoryCompleteness == .complete)
         #expect(emptyGroup.models.isEmpty)
-        #expect(spendDashboardModelHistoryPresentation(emptyGroup) == .empty)
 
         let knownZeroGroup = try #require(knownZero.groups.first)
         #expect(knownZeroGroup.totalCost == 0)
         #expect(knownZeroGroup.totalTokens == 0)
         #expect(knownZeroGroup.modelHistoryCompleteness == .complete)
         #expect(knownZeroGroup.models.isEmpty)
-        #expect(spendDashboardModelHistoryPresentation(knownZeroGroup) == .empty)
     }
 
     @Test
@@ -1110,7 +1012,7 @@ extension SpendDashboardModelTests {
         #expect(group.tokenMix.outputTokens == 2)
         #expect(group.tokenMix.cacheReadTokens == nil)
         #expect(group.tokenMix.reasoningTokens == 3)
-        #expect(group.displayedModels.count == 1)
+        #expect(group.models.count == 1)
         #expect(group.sessions.count == 1)
         #expect(group.provenance == .listPriceEstimate)
     }
@@ -1314,7 +1216,8 @@ extension SpendDashboardModelTests {
             calendar: calendar,
             selectedDay: calendar.startOfDay(for: now))
         #expect(selected.groups[0].hourlyPoints.count == 2)
-        #expect(selected.groups[0].hourlyChartDomain?.lowerBound == calendar.startOfDay(for: now))
+        let chart = SpendTrendChartModel(group: selected.groups[0], section: .hourly, day: nil)
+        #expect(chart.domain.lowerBound == calendar.startOfDay(for: now))
         #expect(combined.groups[0].timeZone == calendar.timeZone)
     }
 }
@@ -1322,20 +1225,15 @@ extension SpendDashboardModelTests {
 extension SpendDashboardModelTests {
     @Test
     func `project rows aggregate windowed entries and rank by cost`() throws {
-        let model = SpendDashboardModel.build(
+        let model = Self.model(
             inputs: [
                 SpendDashboardModel.ProviderInput(
                     id: "codex-a",
                     provider: .codex,
                     displayName: "Codex",
-                    snapshot: CostUsageTokenSnapshot(
-                        sessionTokens: nil,
-                        sessionCostUSD: nil,
-                        last30DaysTokens: nil,
-                        last30DaysCostUSD: nil,
-                        currencyCode: "USD",
-                        historyDays: 30,
-                        daily: [
+                    snapshot: Self.snapshot(
+                        currency: "USD",
+                        entries: [
                             Self.entry(day: "2026-07-15", cost: 30),
                             Self.entry(day: "2026-07-16", cost: 10),
                         ],
@@ -1347,12 +1245,8 @@ extension SpendDashboardModelTests {
                             Self.project(name: "beta", days: [
                                 ("2026-07-16", 10),
                             ]),
-                        ],
-                        updatedAt: Self.now)),
-            ],
-            requestedDays: 30,
-            now: Self.now,
-            calendar: Self.calendar)
+                        ])),
+            ])
 
         let group = try #require(model.groups.first)
         #expect(group.projects.count == 2)
@@ -1368,32 +1262,74 @@ extension SpendDashboardModelTests {
     }
 
     @Test
+    func `same named projects keep distinct paths and row identities`() throws {
+        let projects = [
+            Self.project(
+                name: "work",
+                days: [("2026-07-15", 20)],
+                path: "/first/work"),
+            Self.project(
+                name: "work",
+                days: [("2026-07-15", 5)],
+                path: "/second/work"),
+            Self.project(
+                name: "Renamed",
+                days: [("2026-07-16", 3)],
+                path: "/first/work"),
+        ]
+        let input = SpendDashboardModel.ProviderInput(
+            id: "codex-a",
+            provider: .codex,
+            displayName: "Codex",
+            snapshot: Self.snapshot(
+                currency: "USD",
+                entries: [
+                    Self.entry(
+                        day: "2026-07-15",
+                        cost: 25),
+                    Self.entry(
+                        day: "2026-07-16",
+                        cost: 3),
+                ],
+                projects: projects))
+        let rows = try #require(Self.model(inputs: [input]).groups.first).projects
+        #expect(rows.count == 2)
+        #expect(Set(rows.map(\.id)).count == 2)
+        #expect(rows.map(\.path) == ["/first/work", "/second/work"])
+        #expect(rows.map(\.totalCost) == [23, 5])
+        #expect(rows.map(\.totalTokens) == [20, 10])
+
+        let renamed = SpendDashboardModel.ProjectRow(
+            rank: 1,
+            provider: .codex,
+            providerName: "Codex",
+            sourceID: "codex-a",
+            projectName: "New name",
+            path: "/first/work",
+            totalTokens: 20,
+            totalCost: 23)
+        #expect(rows[0].id == renamed.id)
+    }
+
+    @Test
     func `project rows exclude days outside the requested window`() throws {
-        let model = SpendDashboardModel.build(
+        let model = Self.model(
             inputs: [
                 SpendDashboardModel.ProviderInput(
                     id: "codex-a",
                     provider: .codex,
                     displayName: "Codex",
-                    snapshot: CostUsageTokenSnapshot(
-                        sessionTokens: nil,
-                        sessionCostUSD: nil,
-                        last30DaysTokens: nil,
-                        last30DaysCostUSD: nil,
-                        currencyCode: "USD",
-                        historyDays: 30,
-                        daily: [Self.entry(day: "2026-07-15", cost: 3)],
+                    snapshot: Self.snapshot(
+                        currency: "USD",
+                        entries: [Self.entry(day: "2026-07-15", cost: 3)],
                         projects: [
                             Self.project(name: "alpha", days: [
                                 ("2026-07-01", 100),
                                 ("2026-07-15", 3),
                             ]),
-                        ],
-                        updatedAt: Self.now)),
+                        ])),
             ],
-            requestedDays: 7,
-            now: Self.now,
-            calendar: Self.calendar)
+            requestedDays: 7)
 
         let group = try #require(model.groups.first)
         #expect(group.projects.count == 1)
@@ -1403,7 +1339,7 @@ extension SpendDashboardModelTests {
 
     @Test
     func `project rows stay attributed per source`() throws {
-        let model = SpendDashboardModel.build(
+        let model = Self.model(
             inputs: [
                 SpendDashboardModel.ProviderInput(
                     id: "codex-a",
@@ -1421,42 +1357,30 @@ extension SpendDashboardModelTests {
                         currency: "USD",
                         entries: [Self.entry(day: "2026-07-15", cost: 7)],
                         projects: [Self.project(name: "shared", days: [("2026-07-15", 7)])])),
-            ],
-            requestedDays: 30,
-            now: Self.now,
-            calendar: Self.calendar)
+            ])
 
         let group = try #require(model.groups.first)
         #expect(group.projects.count == 2)
         #expect(group.projects.map(\.totalCost) == [7, 5])
-        #expect(Set(group.projects.map(\.id)) == ["codex-a:shared", "codex-b:shared"])
+        #expect(Set(group.projects.map(\.id)) == ["codex-a:path:/tmp/shared", "codex-b:path:/tmp/shared"])
         #expect(group.projects[0].providerName == "Codex · #2")
     }
 
     @Test
     func `project rows drop projects without attributable window days`() throws {
-        let model = SpendDashboardModel.build(
+        let model = Self.model(
             inputs: [
                 SpendDashboardModel.ProviderInput(
                     id: "codex-a",
                     provider: .codex,
                     displayName: "Codex",
-                    snapshot: CostUsageTokenSnapshot(
-                        sessionTokens: nil,
-                        sessionCostUSD: nil,
-                        last30DaysTokens: nil,
-                        last30DaysCostUSD: nil,
-                        currencyCode: "USD",
-                        historyDays: 30,
-                        daily: [Self.entry(day: "2026-07-15", cost: 1)],
+                    snapshot: Self.snapshot(
+                        currency: "USD",
+                        entries: [Self.entry(day: "2026-07-15", cost: 1)],
                         projects: [
                             Self.project(name: "stale", days: [("2026-05-01", 50)]),
-                        ],
-                        updatedAt: Self.now)),
-            ],
-            requestedDays: 30,
-            now: Self.now,
-            calendar: Self.calendar)
+                        ])),
+            ])
 
         let group = try #require(model.groups.first)
         #expect(group.projects.isEmpty)
@@ -1464,20 +1388,15 @@ extension SpendDashboardModelTests {
 
     @Test
     func `project rows report unknown aggregates as nil but keep known ones`() throws {
-        let model = SpendDashboardModel.build(
+        let model = Self.model(
             inputs: [
                 SpendDashboardModel.ProviderInput(
                     id: "codex-a",
                     provider: .codex,
                     displayName: "Codex",
-                    snapshot: CostUsageTokenSnapshot(
-                        sessionTokens: nil,
-                        sessionCostUSD: nil,
-                        last30DaysTokens: nil,
-                        last30DaysCostUSD: nil,
-                        currencyCode: "USD",
-                        historyDays: 30,
-                        daily: [Self.entry(day: "2026-07-15", cost: 9)],
+                    snapshot: Self.snapshot(
+                        currency: "USD",
+                        entries: [Self.entry(day: "2026-07-15", cost: 9)],
                         projects: [
                             Self.project(name: "unknown-cost", days: [
                                 ("2026-07-15", 4),
@@ -1487,12 +1406,8 @@ extension SpendDashboardModelTests {
                                 name: "unknown-tokens",
                                 days: [("2026-07-15", 4)],
                                 tokens: nil),
-                        ],
-                        updatedAt: Self.now)),
-            ],
-            requestedDays: 30,
-            now: Self.now,
-            calendar: Self.calendar)
+                        ])),
+            ])
 
         let group = try #require(model.groups.first)
         #expect(group.projects.count == 2)
@@ -1507,11 +1422,12 @@ extension SpendDashboardModelTests {
     private static func project(
         name: String,
         days: [(String, Double?)],
-        tokens: Int? = 10) -> CostUsageProjectBreakdown
+        tokens: Int? = 10,
+        path: String? = nil) -> CostUsageProjectBreakdown
     {
         CostUsageProjectBreakdown(
             name: name,
-            path: "/tmp/\(name)",
+            path: path ?? "/tmp/\(name)",
             totalTokens: nil,
             totalCostUSD: nil,
             daily: days.map { day, cost in
@@ -1529,6 +1445,17 @@ extension SpendDashboardModelTests {
 }
 
 extension SpendDashboardModelTests {
+    private static func model(
+        inputs: [SpendDashboardModel.ProviderInput],
+        requestedDays: Int = 30) -> SpendDashboardModel
+    {
+        SpendDashboardModel.build(
+            inputs: inputs,
+            requestedDays: requestedDays,
+            now: self.now,
+            calendar: self.calendar)
+    }
+
     /// Shared fixture helpers for dashboard model tests.
     private static func input(
         id: String,

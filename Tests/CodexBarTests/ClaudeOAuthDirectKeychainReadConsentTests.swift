@@ -40,19 +40,6 @@ struct ClaudeOAuthDirectKeychainReadConsentTests {
             browserDetection: BrowserDetection(cacheTTL: 0))
     }
 
-    private func makeCredentialsData(accessToken: String) -> Data {
-        let expiresAt = Int(Date(timeIntervalSinceNow: 3600).timeIntervalSince1970 * 1000)
-        return Data("""
-        {
-          "claudeAiOauth": {
-            "accessToken": "\(accessToken)",
-            "expiresAt": \(expiresAt),
-            "scopes": ["user:profile"]
-          }
-        }
-        """.utf8)
-    }
-
     // MARK: - Consent choke point
 
     @Test
@@ -162,11 +149,11 @@ struct ClaudeOAuthDirectKeychainReadConsentTests {
             accountOrganization: nil,
             loginMethod: nil,
             rawText: nil)
-        let degraded = ClaudeOAuthFetchStrategy._snapshotForTesting(from: usage, dataConfidence: .percentOnly)
+        let degraded = ClaudeOAuthFetchStrategy.snapshot(from: usage, dataConfidence: .percentOnly)
         #expect(degraded.dataConfidence == .percentOnly)
         let card = ClaudeUsageDetailTestSupport.model(snapshot: degraded)
         #expect(card.usageNotes == [L("claude_limited_usage_detail")])
-        let oauth = ClaudeOAuthFetchStrategy._snapshotForTesting(from: usage)
+        let oauth = ClaudeOAuthFetchStrategy.snapshot(from: usage)
         #expect(oauth.dataConfidence == .unknown)
         #expect(ClaudeUsageDetailTestSupport.model(snapshot: oauth).usageNotes.isEmpty)
     }
@@ -186,36 +173,40 @@ struct ClaudeOAuthDirectKeychainReadConsentTests {
             syntheticTokenStore: NoopSyntheticTokenStore())
 
         let memory = ClaudeOAuthCredentialsStore.MemoryCacheStore()
-        ClaudeOAuthCredentialsStore.$taskMemoryCacheStoreOverride.withValue(memory) {
-            // Consent on: a credential read from Claude Code's Keychain lands in CodexBar's caches.
-            settings.claudeOAuthDirectKeychainReadAllowed = true
-            memory.record = ClaudeOAuthCredentialRecord(
-                credentials: ClaudeOAuthCredentials(
-                    accessToken: "cached-from-claude-keychain",
-                    refreshToken: nil,
-                    expiresAt: Date(timeIntervalSinceNow: 3600),
-                    scopes: ["user:profile"],
-                    rateLimitTier: nil),
-                owner: .claudeCLI,
-                source: .claudeKeychain)
-            memory.timestamp = Date()
-            memory.profileIdentifier = ClaudeOAuthCredentialsStore.credentialsProfileIdentifier(
-                environment: [:])
-            #expect(memory.record != nil)
+        let revocationStore = ClaudeOAuthCredentialsStore.DirectKeychainReadConsentRevocationMarkerStore()
+        ClaudeOAuthCredentialsStore.withDirectKeychainReadConsentRevocationMarkerStoreForTesting(revocationStore) {
+            ClaudeOAuthCredentialsStore.$taskMemoryCacheStoreOverride.withValue(memory) {
+                // Consent on: a credential read from Claude Code's Keychain lands in CodexBar's caches.
+                settings.claudeOAuthDirectKeychainReadAllowed = true
+                memory.record = ClaudeOAuthCredentialRecord(
+                    credentials: ClaudeOAuthCredentials(
+                        accessToken: "cached-from-claude-keychain",
+                        refreshToken: nil,
+                        expiresAt: Date(timeIntervalSinceNow: 3600),
+                        scopes: ["user:profile"],
+                        rateLimitTier: nil),
+                    owner: .claudeCLI,
+                    source: .claudeKeychain)
+                memory.timestamp = Date()
+                memory.profileIdentifier = ClaudeOAuthCredentialsStore.credentialsProfileIdentifier(
+                    environment: [:])
+                #expect(memory.record != nil)
 
-            // Consent off: the cached copy must not outlive the permission that obtained it.
-            settings.claudeOAuthDirectKeychainReadAllowed = false
-            #expect(memory.record == nil)
-            #expect(settings.claudeOAuthDirectKeychainReadAllowed == false)
+                // Consent off: the cached copy must not outlive the permission that obtained it.
+                settings.claudeOAuthDirectKeychainReadAllowed = false
+                #expect(revocationStore.marker != nil)
+                #expect(memory.record == nil)
+                #expect(settings.claudeOAuthDirectKeychainReadAllowed == false)
 
-            // The direct-read gate is closed again, and with no readable credential the explicit
-            // OAuth route hands off to the owner CLI usage fallback instead of reusing stale caches.
-            ClaudeOAuthDirectKeychainReadConsent.withTaskOverrideForTesting(false) {
-                #expect(ClaudeOAuthCredentialsStore.keychainAccessAllowed == false)
+                // The direct-read gate is closed again, and with no readable credential the explicit
+                // OAuth route hands off to the owner CLI usage fallback instead of reusing stale caches.
+                ClaudeOAuthDirectKeychainReadConsent.withTaskOverrideForTesting(false) {
+                    #expect(ClaudeOAuthCredentialsStore.keychainAccessAllowed == false)
+                }
+                #expect(ClaudeOAuthFetchStrategy().shouldFallback(
+                    on: ClaudeOAuthCredentialsError.notFound,
+                    context: self.makeContext(runtime: .app, sourceMode: .oauth)))
             }
-            #expect(ClaudeOAuthFetchStrategy().shouldFallback(
-                on: ClaudeOAuthCredentialsError.notFound,
-                context: self.makeContext(runtime: .app, sourceMode: .oauth)))
         }
     }
 
@@ -258,14 +249,14 @@ struct ClaudeOAuthDirectKeychainReadConsentTests {
                                 KeychainCacheStore.store(
                                     key: keyA,
                                     entry: ClaudeOAuthCredentialsStore.CacheEntry(
-                                        data: self.makeCredentialsData(accessToken: "profile-a-token"),
+                                        data: ClaudeCredentialTestFixture.data(accessToken: "profile-a-token"),
                                         storedAt: Date(),
                                         owner: .claudeCLI,
                                         profileIdentifier: profileA))
                                 KeychainCacheStore.store(
                                     key: keyB,
                                     entry: ClaudeOAuthCredentialsStore.CacheEntry(
-                                        data: self.makeCredentialsData(accessToken: "profile-b-token"),
+                                        data: ClaudeCredentialTestFixture.data(accessToken: "profile-b-token"),
                                         storedAt: Date(),
                                         owner: .claudeCLI,
                                         profileIdentifier: profileB))

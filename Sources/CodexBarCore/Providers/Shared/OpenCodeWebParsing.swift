@@ -2,7 +2,113 @@ import Foundation
 
 /// Shared OpenCode web protocol parsing. Callers retain their own quota encodings and required lanes.
 enum OpenCodeWebParsing {
-    typealias WindowParser = ([String: Any]) -> (percent: Double, resetInSec: Int)?
+    static let percentKeys = [
+        "usagePercent",
+        "usedPercent",
+        "percentUsed",
+        "percent",
+        "usage_percent",
+        "used_percent",
+        "utilization",
+        "utilizationPercent",
+        "utilization_percent",
+        "usage",
+    ]
+    static let resetInKeys = [
+        "resetInSec",
+        "resetInSeconds",
+        "resetSeconds",
+        "reset_sec",
+        "reset_in_sec",
+        "resetsInSec",
+        "resetsInSeconds",
+        "resetIn",
+        "resetSec",
+    ]
+    static let renewAtKeys = [
+        "renewAt",
+        "renew_at",
+    ]
+    static let resetAtKeys = [
+        "resetAt",
+        "resetsAt",
+        "reset_at",
+        "resets_at",
+        "nextReset",
+        "next_reset",
+    ] + renewAtKeys
+
+    private static func number(from value: Any?) -> Double? {
+        switch value {
+        case let number as Double:
+            number
+        case let number as NSNumber:
+            number.doubleValue
+        case let string as String:
+            Double(string.trimmingCharacters(in: .whitespacesAndNewlines))
+        default:
+            nil
+        }
+    }
+
+    static func doubleValue(from value: Any?) -> Double? {
+        guard let number = self.number(from: value), number.isFinite else { return nil }
+        return number
+    }
+
+    static func intValue(from value: Any?) -> Int? {
+        switch value {
+        case let number as Int:
+            number
+        case let number as NSNumber:
+            number.intValue
+        case let string as String:
+            Int(string.trimmingCharacters(in: .whitespacesAndNewlines))
+        default:
+            nil
+        }
+    }
+
+    static func looksSignedOut(text: String) -> Bool {
+        let lower = text.lowercased()
+        return lower.contains("login") ||
+            lower.contains("sign in") ||
+            lower.contains("auth/authorize") ||
+            lower.contains("not associated with an account") ||
+            lower.contains("actor of type \"public\"")
+    }
+
+    static func extractServerErrorMessage(from text: String) -> String? {
+        guard let object = try? JSONSerialization.jsonObject(with: Data(text.utf8)) else {
+            if let match = text.range(of: #"(?i)<title>([^<]+)</title>"#, options: .regularExpression) {
+                return String(text[match].dropFirst(7).dropLast(8)).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            return nil
+        }
+
+        guard let dict = object as? [String: Any] else { return nil }
+        for key in ["message", "error", "detail"] {
+            if let message = dict[key] as? String, !message.isEmpty { return message }
+        }
+        return nil
+    }
+
+    static func doubleValue(from dict: [String: Any], keys: [String]) -> Double? {
+        keys.lazy.compactMap { self.doubleValue(from: dict[$0]) }.first
+    }
+
+    static func intValue(from dict: [String: Any], keys: [String]) -> Int? {
+        keys.lazy.compactMap { self.intValue(from: dict[$0]) }.first
+    }
+
+    static func dateValue(from value: Any?) -> Date? {
+        if let number = self.number(from: value) {
+            guard number.isFinite, number > 1_000_000_000 else { return nil }
+            return Date(timeIntervalSince1970: number > 1_000_000_000_000 ? number / 1000 : number)
+        }
+        guard let string = value as? String else { return nil }
+        return ISO8601DateParser.parse(string)
+    }
 
     static func normalizeWorkspaceID(_ raw: String?) -> String? {
         guard let raw else { return nil }
@@ -10,16 +116,11 @@ enum OpenCodeWebParsing {
         if trimmed.hasPrefix("wrk_"), trimmed.count > 4 {
             return trimmed
         }
-        if let url = URL(string: trimmed) {
-            let parts = url.pathComponents
-            if let index = parts.firstIndex(of: "workspace"),
-               parts.count > index + 1
-            {
-                let candidate = parts[index + 1]
-                if candidate.hasPrefix("wrk_"), candidate.count > 4 {
-                    return candidate
-                }
-            }
+        if let parts = URL(string: trimmed)?.pathComponents,
+           let index = parts.firstIndex(of: "workspace"), parts.count > index + 1
+        {
+            let candidate = parts[index + 1]
+            if candidate.hasPrefix("wrk_"), candidate.count > 4 { return candidate }
         }
         if let match = trimmed.range(of: #"wrk_[A-Za-z0-9]+"#, options: .regularExpression) {
             return String(trimmed[match])
@@ -38,66 +139,31 @@ enum OpenCodeWebParsing {
     }
 
     static func parseWorkspaceIDsFromJSON(text: String) -> [String] {
-        guard let data = text.data(using: .utf8),
-              let object = try? JSONSerialization.jsonObject(with: data, options: [])
-        else {
-            return []
-        }
+        guard let object = try? JSONSerialization.jsonObject(with: Data(text.utf8)) else { return [] }
         var results: [String] = []
-        self.collectWorkspaceIDs(object: object, out: &results)
+        func collect(_ value: Any) {
+            if let dict = value as? [String: Any] {
+                dict.values.forEach(collect)
+            } else if let array = value as? [Any] {
+                array.forEach(collect)
+            } else if let id = value as? String, id.hasPrefix("wrk_"), !results.contains(id) {
+                results.append(id)
+            }
+        }
+        collect(object)
         return results
     }
 
-    private static func collectWorkspaceIDs(object: Any, out: inout [String]) {
-        if let dict = object as? [String: Any] {
-            for (_, value) in dict {
-                self.collectWorkspaceIDs(object: value, out: &out)
-            }
-            return
-        }
-        if let array = object as? [Any] {
-            for value in array {
-                self.collectWorkspaceIDs(object: value, out: &out)
-            }
-            return
-        }
-        if let string = object as? String,
-           string.hasPrefix("wrk_"),
-           !out.contains(string)
-        {
-            out.append(string)
-        }
-    }
-
     static func extractDouble(pattern: String, text: String) -> Double? {
-        guard let regex = try? NSRegularExpression(pattern: pattern, options: []) else { return nil }
-        let nsrange = NSRange(text.startIndex..<text.endIndex, in: text)
-        guard let match = regex.firstMatch(in: text, options: [], range: nsrange),
-              let range = Range(match.range(at: 1), in: text)
-        else {
-            return nil
-        }
-        return Double(text[range])
+        TextParsing.firstCapture(pattern: pattern, text: text).flatMap(Double.init)
     }
 
     static func extractInt(pattern: String, text: String) -> Int? {
-        guard let regex = try? NSRegularExpression(pattern: pattern, options: []) else { return nil }
-        let nsrange = NSRange(text.startIndex..<text.endIndex, in: text)
-        guard let match = regex.firstMatch(in: text, options: [], range: nsrange),
-              let range = Range(match.range(at: 1), in: text)
-        else {
-            return nil
-        }
-        return Int(text[range])
+        TextParsing.firstCapture(pattern: pattern, text: text).flatMap(Int.init)
     }
 
     static func value(from dict: [String: Any], keys: [String]) -> Any? {
-        for key in keys {
-            if let value = dict[key] {
-                return value
-            }
-        }
-        return nil
+        keys.lazy.compactMap { dict[$0] }.first
     }
 
     static func resetInterval(from resetAt: Date, now: Date) -> Int? {
@@ -106,77 +172,5 @@ enum OpenCodeWebParsing {
         if interval <= 0 { return 0 }
         guard interval < Double(Int.max) else { return nil }
         return Int(interval)
-    }
-
-    struct WindowCandidate {
-        let id: UUID
-        let percent: Double
-        let resetInSec: Int
-        let pathLower: String
-    }
-
-    static func collectWindowCandidates(object: Any, parseWindow: WindowParser) -> [WindowCandidate] {
-        var candidates: [WindowCandidate] = []
-        self.collectWindowCandidates(object: object, parseWindow: parseWindow, path: [], out: &candidates)
-        return candidates
-    }
-
-    static func collectWindowCandidates(
-        object: Any,
-        parseWindow: WindowParser,
-        path: [String],
-        out: inout [WindowCandidate])
-    {
-        if let dict = object as? [String: Any] {
-            if let window = parseWindow(dict) {
-                let pathLower = path.joined(separator: ".").lowercased()
-                out.append(WindowCandidate(
-                    id: UUID(),
-                    percent: window.percent,
-                    resetInSec: window.resetInSec,
-                    pathLower: pathLower))
-            }
-            for (key, value) in dict {
-                self.collectWindowCandidates(object: value, parseWindow: parseWindow, path: path + [key], out: &out)
-            }
-            return
-        }
-
-        if let array = object as? [Any] {
-            for (index, value) in array.enumerated() {
-                self.collectWindowCandidates(
-                    object: value,
-                    parseWindow: parseWindow,
-                    path: path + ["[\(index)]"],
-                    out: &out)
-            }
-        }
-    }
-
-    static func pickCandidate(
-        preferred: [WindowCandidate],
-        fallback: [WindowCandidate],
-        pickShorter: Bool,
-        excluding excluded: UUID? = nil) -> WindowCandidate?
-    {
-        let filteredPreferred = preferred.filter { $0.id != excluded }
-        if let picked = self.pickCandidate(from: filteredPreferred, pickShorter: pickShorter) {
-            return picked
-        }
-        let filteredFallback = fallback.filter { $0.id != excluded }
-        return self.pickCandidate(from: filteredFallback, pickShorter: pickShorter)
-    }
-
-    static func pickCandidate(from candidates: [WindowCandidate], pickShorter: Bool) -> WindowCandidate? {
-        guard !candidates.isEmpty else { return nil }
-        let comparator: (WindowCandidate, WindowCandidate) -> Bool = { lhs, rhs in
-            if pickShorter {
-                if lhs.resetInSec == rhs.resetInSec { return lhs.percent > rhs.percent }
-                return lhs.resetInSec < rhs.resetInSec
-            }
-            if lhs.resetInSec == rhs.resetInSec { return lhs.percent > rhs.percent }
-            return lhs.resetInSec > rhs.resetInSec
-        }
-        return candidates.min(by: comparator)
     }
 }

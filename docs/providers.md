@@ -8,7 +8,7 @@ read_when:
 
 # Providers
 
-CodexBar currently registers 74 provider IDs. Some companies expose multiple surfaces, such as Codex vs OpenAI API or
+CodexBar currently registers 119 provider IDs. Some companies expose multiple surfaces, such as Codex vs OpenAI API or
 OpenCode vs OpenCode Go, because the auth source and quota shape differ.
 
 ## Fetch strategies (current)
@@ -23,6 +23,9 @@ See [CLI configuration](cli-configuration.md) for `XDG_CONFIG_HOME` and `CODEXBA
 
 ## Usage & Spend settings
 
+The Statistics time zone picker changes the saved reporting zone. Use Mac's current time zone pins the Mac's
+current zone once; later system timezone changes do not override the saved selection.
+
 Settings → Usage & Spend is a local estimated-cost history page, not a billing receipt and not the menu-bar quota
 card. Range choices are 7 / 30 / 90 days and All (the scan window is 365 days). Amounts are list-price equivalents
 unless a source also reports plan-metered spend, in which case both columns appear. Day buckets use a pinned IANA
@@ -36,7 +39,7 @@ arriving during a scan coalesce into a follow-up; a failed attempt waits for a n
 dashboard refresh before retrying. Codex account-cache ownership and provider-derived spend sources are unchanged.
 
 Native cost-history sources are the descriptors that advertise token-cost support: Codex, Claude, OpenAI Admin,
-Mistral, AWS Bedrock, Vertex AI, Cursor, and OpenCode Go. Providers without that contract are omitted instead of
+Mistral, AWS Bedrock, Vertex AI, Grok Build, and OpenCode Go. Providers without that contract are omitted instead of
 appearing as empty subscriptions. Each native currency has its own total, ranking, and daily chart; CodexBar never
 adds or ranks amounts across currencies.
 
@@ -45,6 +48,9 @@ sessions, Codex projects, and a 365-day token heatmap. A heatmap day with no cov
 and is not clickable. Custom list-price overlays are documented in `docs/model-pricing.md`.
 Cached and combined reports retain token-class details and known request counts. Coverage is combined from each
 source's existing classification, so a priced source cannot hide another source's unpriced or unmetered rows.
+The daily ledger retains known request counts when another source cannot count requests and marks that subtotal
+with `≥`. If every source omits its request count, the ledger shows a dash. Request-count gaps do not make known
+token or cost totals partial, and partial cost estimates do not erase known request counts.
 If coverage totals cannot fit, aggregation falls back to existing request or daily-row inference without changing costs or stored data.
 Token sums that exceed the supported integer range remain unavailable for that aggregation pass; later rows do not
 restore a partial count. Other token classes, pricing, and explicit totals retain their existing meaning. Materialized
@@ -56,6 +62,11 @@ double-count the same traffic. An optional toggle can hide native Codex while Op
 emits the currently aggregated model (provenance, mix, coverage). Invalid numeric fields are omitted while valid
 neighboring fields remain available. Existing cached rows are reparsed once after the numeric parser update;
 subsequent unchanged reads continue to reuse the corrected cache.
+Imports read 64 KiB chunks and preserve records spanning reads, avoiding a separate whole-file buffer and newline
+index. Decoded usage rows and the current unfinished record still require memory proportional to their size.
+Rows explicitly billed to `nous` appear under Nous Portal with OpenCodex provenance, even when their model IDs
+name another vendor. Their dollar amounts are estimates from exact Nous/model pricing, never Portal credits or
+the producer's ignored `_meta` values; missing rates stay unpriced. See [Nous local usage and spend](nous.md#local-usage-and-spend).
 
 The view stays local and does not upload usage history. Refreshes retain the last successful model if a replacement
 scan fails, while provider/account configuration changes replace obsolete results. Coverage text reports how many
@@ -67,77 +78,136 @@ complete when the available scan window covers fewer days.
 | Codex | App Auto: OAuth API (`oauth`) → CLI RPC/PTy (`codex-cli`). CLI Auto: Web dashboard (`openai-web`) → CLI RPC/PTy (`codex-cli`). |
 | OpenAI | Admin API key (`api`) for organization spend/usage; legacy API-key balance fallback. |
 | Azure OpenAI | API key + endpoint + deployment probe (`api`) for deployment status validation. |
-| Claude | Admin API key (`api`) when configured; otherwise App Auto: OAuth API (`oauth`) → CLI PTY (`claude`) → Web API (`web`). CLI Auto: Web API (`web`) → CLI PTY (`claude`). |
-| Gemini | OAuth-backed API via Gemini CLI credentials (`api`). |
-| Antigravity | Local LSP/HTTP probe (`local`). |
+| Claude | Admin API key (`api`) when configured; otherwise App Auto: OAuth API (`oauth`) → CLI PTY (`claude`) → Web API (`web`). CLI Auto: Web API (`web`) → CLI PTY (`claude`); on Linux, Web API (`web`) → OAuth API (`oauth`) → CLI PTY (`claude`). |
+| Gemini | Gemini CLI OAuth quotas (`auto`/`api`, default), or opt-in Gemini app 5-hour/weekly limits via cookies (`web`). |
+| Antigravity | Documented `agy usage --json`, then configured statusLine snapshot, then offline count (`auto`). |
 | Cursor | Web API via cookies → legacy stored session → Cursor.app local auth (`web`). |
+| Grok Build | macOS: Grok Build app local auth → cached cookie → browser cookies → legacy stored session (`web`). Linux: cached cookie → stored session → app token → `cursor-agent` token. |
 | OpenCode | Web dashboard via cookies (`web`). |
-| OpenCode Go | Unscoped Auto: local SQLite cost history with API overlay (`local+api`) → usage API (`api`) → web dashboard (`web`). Scoped Auto (selected account/manual cookie/workspace): web → local → API. Explicit API/Web: selected source only. |
+| OpenCode Go | Unscoped Auto: local SQLite history with configured API, browser, then CLI quotas (`local+api`/`local+web`/`local+cli`). Without history: configured API key first; otherwise web → CLI. Scoped Auto (selected account/manual cookie/workspace): web → local → API. Explicit API/Web: selected source only. |
 | Alibaba Coding Plan | Console RPC via web cookies (auto/manual) with API key fallback (`web`, `api`). |
 | Alibaba Token Plan | Signed-in Bailian CLI (`cli`) → subscription summary API via browser or manual cookies (`web`). |
 | Qwen Cloud | Qwen Cloud 5-hour/weekly Token Plan APIs via browser or manual cookies (`web`). |
 | Droid/Factory | API key (`FACTORY_API_KEY` / config) → web cookies → stored tokens → local storage → WorkOS cookies (`auto`, `api`, `web`). |
-| Devin | Chrome localStorage session or manual Bearer token → daily and weekly quota API (`web`). |
+| Devin | Chromium localStorage session or manual Bearer token → daily and weekly quota API (`web`). |
 | z.ai | API token from config/env → quota API (`api`). |
 | Manus | Browser `session_id` cookie (auto/manual/env) → credits API (`web`). |
 | MiniMax | Manual/browser session via Coding Plan web path (`web`), or Coding Plan API token (`api`). |
 | Kimi | Kimi Code API key (`api`), then `kimi-auth` cookie/manual token/env fallback (`web`). |
 | Kilo | API token from config/env → usage API (`api`); auto falls back to CLI session auth (`cli`). |
 | Copilot | Device-flow/env/config token → `copilot_internal` API (`api`). |
-| Kiro | CLI command via `kiro-cli chat --no-interactive "/usage"` (`cli`). |
+| Kiro | Existing CLI token → `GetUsageLimits` API, then V2 CLI report (`cli`). |
 | Vertex AI | Google ADC OAuth (gcloud) → Cloud Monitoring quota usage (`oauth`). |
 | Augment | `auggie` CLI first, then browser-cookie web fallback (`cli`, `web`). |
 | JetBrains AI | Local XML quota file (`local`). |
 | Amp | Local `amp usage` CLI, access-token API, then browser-cookie legacy fallback (`cli`, `api`, `web`). |
 | T3 Chat | Web tRPC customer-data endpoint via browser cookies (`web`). |
-| ZoomMate | Chrome cookie auto-import + cookie-to-token minting, or manual cURL capture, for the credits/status API (`web`). |
+| ZoomMate | Supported-browser cookie auto-import + cookie-to-token minting, or manual cURL capture, for the credits/status API (`web`). |
 | Warp | API token (config/env) → GraphQL request limits (`api`). |
 | ElevenLabs | API key from config/env → subscription usage API (`api`). |
 | [Nous Portal](nous.md) | Read-only Hermes login or explicit access token → bundled plugin for monthly credits and top-up balances (`api`). |
-| [Muse Code](muse.md) | Existing CLI device-code login → bundled plugin for reported five-hour and weekly subscription quotas (`oauth`). |
+| [Muse Code](muse.md) | Existing CLI device-code login → bundled plugin for reported five-hour and weekly subscription quotas (`oauth`); opt-in `dev.meta.ai` browser-team quota for a user-selected team when the login response omits them (`oauth+web`). |
+| [Muse (muse.ai)](museai.md) | Browser cookies for `muse.ai` or a manual Cookie header → bundled plugin for the muse.ai weekly Free/Power/Maximum allowance (`web`). |
 | [CodeRabbit](coderabbit.md) | One bounded local CLI usage report for review counts and billing state (`cli`); no quota or balance is inferred. |
-| [Replicate](replicate.md) | Native Chrome cookie candidates or a manual header → bundled plugin for monthly spend and optional prepaid credits (`web`). |
+| [Replicate](replicate.md) | Native browser cookie candidates or a manual header → bundled plugin for monthly spend and optional prepaid credits (`web`). |
+| [TypeSafe](typesafe.md) | Browser cookies or a manual header → bundled plugin for billing spend and credit balance (`web`). |
 | [Hugging Face](huggingface.md) | Access token from settings/env/CLI → bundled plugin for Inference Providers charges, optional ZeroGPU quota, and token-scoped identity (`api`). |
+| [Raycast](raycast.md) | Supported-browser cookies for `www.raycast.com` or a manual Cookie header → bundled plugin for monthly AI credits (`web`). |
+| [v0](v0.md) | API key and optional project scope from settings/env → bundled plugin for Platform API billing and rate limits (`api`). |
+| [DevPass](devpass.md) | Regular LLM Gateway API key → bundled plugin for plan credits, premium weekly usage, and all-time key spend (`api`). |
+| [Atlas Cloud](atlascloud.md) | Standard API key → account-wide available USD balance (`api`). |
+| [Vercel AI Gateway](vercel.md) | AI Gateway API key → team-wide USD balance and lifetime spend; optional Vercel access token and Team ID → personal budget instead (`api`). |
 | Windsurf | Web session bundle from browser localStorage (`web`) → local SQLite cache (`local`). |
-| Ollama | API key verifies Cloud API access (`api`); browser cookies expose Cloud quota windows (`web`). |
+| Ollama | API key verifies Cloud API access (`api`); browser cookies expose current credit balance/details or legacy quota windows (`web`). |
+| [llmman](llmman.md) | Local `llmman serve` node report, optional API key → bundled plugin for loaded-model memory and store summary (`api`). |
+| [xKiro](xkiro.md) | API key → bundled plugin for account-wide daily free tokens and the midnight UTC reset (`api`). |
 | Synthetic | API key from config/env → quota API (`api`). |
 | OpenRouter | API token (config, overrides env) → key quota and credits APIs; a management key enables account Activity on the official API (`api`). |
 | Perplexity | Browser cookies/manual cookie/env session token → credits API (`web`). |
-| Xiaomi MiMo | Browser cookies → balance/token plan endpoints (`web`). |
+| Xiaomi MiMo | Token Plan API key (`api`), or browser cookies → balance/token plan endpoints (`web`). |
 | Doubao | API key from config/env → Volcengine Ark chat-completions probe (`api`). |
 | Sakana AI | Manual Cookie header → billing page parser for 5-hour/weekly quota windows plus a best-effort pay-as-you-go credit balance (`web`). |
 | Abacus AI | Browser cookies → compute points + billing API (`web`). |
 | Mistral | Console billing, credit balance, and Vibe subscription usage via browser cookies (`web`). |
 | DeepSeek | API key from env or token accounts → balance endpoint (`api`). |
-| Fireworks | API key + account slug → 30-day spend from the billing summary API (`api`). |
+| [Fireworks](fireworks.md) | API key + account slug → 30-day spend from the billing summary API (`api`). |
+| [Charm Hyper](hyper.md) | Bundled plugin: browser/manual dashboard session → API key from config or `HYPER_API_KEY` → native HC balance; no inferred quota or reset (`auto`, `web`, `api`). |
 | DeepInfra | API key from env or token accounts → billing checklist + monthly usage endpoints (`api`). |
 | Moonshot | API key from config/env → balance endpoint (`api`). |
 | Codebuff | API token from config/env or `codebuff login` credentials → usage API (`api`). |
-| Crof | API key from config/env → credit balance + optional request quota API (`api`). |
-| Venice | Auto/API: API key from config/env → DIEM/USD balance (`api`). Explicit Web: Chrome or manual cookies → subscription credit details (`web`). |
+| Venice | Auto/API: API key from config/env → DIEM/USD balance (`api`). Explicit Web: browser or manual cookies → subscription credit details (`web`). |
 | Command Code | Web billing API via Command Code session cookies (`web`). |
-| ClinePass | API key from config/env → 5-hour, weekly, and monthly subscription usage limits (`api`). |
+| Venice | Auto/API: API key from config/env → DIEM/USD balance (`api`). Explicit Web: browser or manual cookies → subscription credit details (`web`). |
+| Command Code | Billing API via API key when configured, otherwise session cookies (`auto`); explicit `api`/`web` pins the source. |
+| ClinePass | API key from config/env or labeled API-key accounts, then the existing `cline auth` session file → 5-hour, weekly, and monthly subscription usage limits (`api`). |
+| Qoder | Browser or manual cookies → big model credit usage (`web`). |
 | StepFun | Username/password login or manual Oasis token (`web`). |
 | AWS Bedrock | AWS credentials → Cost Explorer spend/budgets and optional CloudWatch Claude activity (`api`). |
-| Grok | `grok agent stdio` JSON-RPC `x.ai/billing` (`cli`) → grok.com billing gRPC-web via Chrome session cookies (`web`); local `~/.grok/sessions` signals as fallback. |
-| GroqCloud | API key → Prometheus metrics API for request/token/cache-hit rates (`api`). |
+| Grok | `grok agent stdio` JSON-RPC `x.ai/billing` (`cli`) → grok.com billing gRPC-web via browser session cookies (`web`); local `~/.grok/sessions` signals as fallback. |
+| Groq | Browser session → console spend and usage (`web`); Enterprise API key → Prometheus metrics fallback (`api`). |
 | LLM Proxy | API key + base URL → `/v1/quota-stats` aggregate proxy usage (`api`). |
 | ClawRouter | API key + optional base URL → `/v1/usage` monthly budget, spend, and routed-provider usage (`api`). |
+| [LongCat](longcat.md) | Browser or manual cookies → token-pack quota and fuel-pack balances (`web`). |
+| sub2api | API key + base URL → gateway quota, subscription limits, wallet balance, and per-key usage (`api`). |
 | Wayfinder | Local gateway URL → `/healthz`, `/v1/savings`, `/router/models`, `/metrics` for health, routing split, savings, and decision latency (`api`). |
 | LiteLLM | API key + base URL → `/key/info`, then `/user/info` or `/team/info` budget usage (`api`). |
+| Bifrost | Virtual key + base URL → `/api/governance/virtual-keys/quota` budget and rate-limit usage (`api`). |
+| Aixy | Project API key + optional base URL → `/v1/usage` key usage and applicable budgets (`api`). |
 | Deepgram | API key → project discovery and usage breakdown API (`api`). |
+| Poe | API key → current point balance and best-effort points history (`api`). |
 | Chutes | API key from config/env → subscription usage and quota API (`api`). |
 | Neuralwatt | API key from config/env → `/v1/quota` subscription kWh usage and prepaid balance (`api`). |
-| ZenMux | Management API key from config/env → five-hour and seven-day quota windows plus PAYG balance (`api`). |
+| Helmcode | Browser or manual dashboard cookies → tenant-scoped credit plans or model quotas, explicit premium rolling tiers, and Cloud-only prepaid balance (`web`). |
+| [ZenMux](zenmux.md) | Management API key from config/env → five-hour and seven-day quota windows plus PAYG balance (`api`). |
 | ai& | API key from config/env → 30-day organization spend summed from the request logs API (`api`). |
 | xAI | Management key + team ID from config/env → prepaid balance and 30-day daily spend from the Management API (`api`). |
-| Zed | Zed editor Keychain session → `cloud.zed.dev/client/users/me` for plan and quota data (`local`). |
+| Zed | Editor Keychain session → `cloud.zed.dev/client/users/me` (`local`), or opt-in browser cookies → frontend billing usage for token spend (`web`). Both use the bundled plugin. |
 | Notion AI | Browser cookies → workspace resolution and the AI usage allowance API (`web`). |
-| IBM Bob | API key from config/env → profile and per-team Bobcoin budget APIs (`api`). |
+| [IBM Bob](ibm-bob.md) | API key from config/env → profile and per-team Bobcoin budget APIs (`api`). |
+| [Pi](pi.md) | Local Pi/OMP assistant transcripts → token history and API-rate cost estimates (`local`); no subscription quota. |
+<!-- Generated provider additions: Scripts/regenerate-provider-docs.mjs -->
+
+Additional providers, generated from each provider's documentation:
+
+| Provider | Source |
+|---|---|
+| [Langdock](langdock.md) | Selected Edge, Chrome, or Safari profile → personal included session and weekly limits (`web`, macOS). |
+| [Soniox](soniox.md) | Organization API key for prepaid USD balance and monthly spend against the organization budget. |
+| [X API](xapi.md) | Browser or manual console.x.com cookies for prepaid and free credits, including negative balances. |
+| [Future AGI](futureagi.md) | API key and secret key (billing-period usage, allowances, and estimated cost). |
+| [LithosAI](lithosai.md) | Browser or manual console cookies for prepaid USD balance and optional UTC spend. |
+| [WorkBuddy](workbuddy.md) | Chrome or manual www.workbuddy.cn cookies for the monthly credits allowance, plan name, cycle reset, and the platform reward credits. |
+| [Tavily](tavily.md) | API key for account-plan, per-key, and pay-as-you-go credit totals. |
+| [Linkup](linkup.md) | API key for the current prepaid USD credit balance. |
+| [TinyApi](tinyapi.md) | Browser or manual session cookies for aggregate available credits. |
+| [Exa](exa.md) | Team Management service key plus an explicit API key ID for month-to-date USD spend. |
+| [Cosmic AI](cosmic.md) | Explicit Personal Access Token and Project ID for separate project AI input/output counters and allowances. |
+| [Aerostack](aerostack.md) | Explicit account JWT for monthly AI tokens used and the observed account allowance. |
+| [Sail Research](sailresearch.md) | API key for organization credit balance and combined inference/Sailbox spend. |
+| [Sofya](sofya.md) | API key for separate account plan and purchased credit balances, eligibility, and the reported monthly reset. |
+| [fal](fal.md) | API key with billing read access for the current account credit balance. |
+| [FLORA](flora.md) | API key with billing permission plus a workspace ID for the available USD balance and month-to-date spend. |
+| [Parallel](parallel.md) | Browser session on platform.parallel.ai for the prepaid credit balance and pending debit. |
+| [Claude Platform](claudeplatform.md) | Browser or manual platform.claude.com session cookies for Console API credit balance, expiring credit grants, and month-to-date spend. |
+| [Munito](munito.md) | Admin API key with Read account data permission for today's and this month's spend against the organization's spend limits. |
+| [Trae CN](traecn.md) | Browser session for account credit usage. |
+| [Chatbox AI](chatbox.md) | API token |
+| [abliteration.ai](abliteration.md) | API key for prepaid USD credits and cumulative usage. |
+| [OpenDesign](opendesign.md) | Browser or manual session cookies for the active workspace's five-hour and weekly subscription allowance. |
+| [SiliconFlow](siliconflow.md) | API key in Auto/API; explicit Web for the China (CNY) console balance. International API balances use USD. |
+| [Tripo](tripo.md) | API key for available and reserved account credits from the official account balance endpoint. |
+| [Google Developer Program](googledeveloper.md) | Browser or manual me.developers.google.com session cookies for the current monthly Gen AI & Cloud credit of Google AI Pro and Ultra. |
+| [TrustedRouter](trustedrouter.md) | API key for the key's remaining limit and daily, weekly, monthly, and total spend. |
+| [Morse](morse.md) | API key for the account's credit balance, or a limited key's remaining spend and limit. |
+| [Meshy](meshy.md) | API key for available account or shared team credits from the official balance endpoint. |
+| [Higgsfield](higgsfield.md) | Higgsfield CLI session for the selected workspace’s remaining credits and plan. |
+| [Google AI Ultra](googleaiultra.md) | Shared monthly coding-agent allowance and reset from the signed-in Hermes Agent CLI. |
+
+<!-- End generated provider additions -->
 
 ## Codex
 - App Auto: OAuth API first; falls back to CLI only when OAuth credentials are missing or auth/refresh is invalid.
-- Web dashboard (optional, off by default): `https://chatgpt.com/codex/settings/usage` via WebView + browser cookies.
+- Web dashboard (optional, off by default): `https://chatgpt.com/codex/cloud/settings/analytics#usage` via WebView + browser cookies.
 - Battery saver toggle (currently off by default): reduces routine OpenAI web refreshes but still allows explicit manual refreshes.
 - CLI RPC default: `codex ... app-server` JSON-RPC (`account/read`, `account/rateLimits/read`).
 - CLI PTY: manual diagnostics/parser coverage only; automatic refresh does not launch bare Codex TUI.
@@ -165,11 +235,25 @@ complete when the available scan window covers fewer days.
 - Admin API shows organization spend/messages summaries with the same inline dashboard pattern as OpenAI API.
 - App Auto: OAuth API (`oauth`) → CLI PTY (`claude`) → Web API (`web`).
 - CLI Auto: Web API (`web`) → CLI PTY (`claude`).
+- Linux CLI Auto: Web API (`web`) → OAuth API (`oauth`) → CLI PTY (`claude`). The OAuth step is skipped without
+  usable noninteractive credentials; OAuth request failures fall back to the CLI.
 - Local cost usage: scans `CLAUDE_CONFIG_DIR` when set, otherwise `~/.config/claude/projects`,
   `~/.claude/projects` (including current Claude Desktop Code/Cowork CLI sessions), and nested Claude Desktop
   local-agent JSONL files for the configured history window.
 - Status: Statuspage.io (Anthropic).
 - Details: `docs/claude.md`.
+
+## Claude Platform
+- Browser `sessionKey` cookie for `platform.claude.com` (default browser order, since there is no per-provider
+  browser-list setting), or a manual Cookie header.
+- Reads the undocumented Claude Console billing endpoints with your platform.claude.com browser session:
+  `/api/organizations`, then `prepaid/credits` (required) for each organization with the `api` capability until one
+  is readable (HTTP 403 tries the next), then `current_spend` (optional) for that organization.
+- Cookies are required because the Anthropic Admin API is unavailable for individual Console accounts.
+- Shows the total prepaid API credit balance, expiring subscription and purchased credit grants, and month-to-date
+  spend as a Billing detail row.
+- Status: Statuspage.io (Anthropic).
+- Details: `docs/claudeplatform.md`.
 
 ## z.ai
 - API token from `~/.codexbar/config.json` (`providers[].apiKey`) or `Z_AI_API_KEY` env var.
@@ -180,7 +264,7 @@ complete when the available scan window covers fewer days.
 - Details: `docs/zai.md`.
 
 ## Devin
-- Automatic auth reads the current `auth1_session` token and organization metadata from Chrome localStorage.
+- Automatic auth reads the current `auth1_session` token and organization metadata from supported Chromium browsers' localStorage.
 - Manual auth accepts the `Authorization: Bearer ...` value from an app.devin.ai request.
 - Usage endpoint: `GET /api/<internal-org-id>/billing/quota/usage`.
 - Shows daily and weekly quota percentages with their reset timestamps.
@@ -215,25 +299,26 @@ complete when the available scan window covers fewer days.
 - Details: `docs/kilo.md`.
 
 ## Gemini
-- OAuth-backed quota API (`retrieveUserQuota`) using Gemini CLI credentials.
+- Default Gemini CLI source: OAuth-backed quota API (`retrieveUserQuota`) using Gemini CLI credentials.
+- Explicit Gemini app source: bundled cookie plugin for `gemini.google.com/usage` 5-hour and weekly limits.
 - Token refresh via Google OAuth if expired.
 - Tier detection via `loadCodeAssist`.
 - Status: Google Workspace incidents (Gemini product).
 - Details: `docs/gemini.md`.
 
 ## Antigravity
-- Local Antigravity language server (internal protocol, HTTPS on localhost).
-- `agy` CLI HTTPS source when the app is closed; Google OAuth fallback.
-- `RetrieveUserQuotaSummary` primary; `GetUserStatus` / `GetCommandModelConfigs` fallbacks.
+- Auto: `agy usage --json` (v1.5.22+) with agy’s own login, then a configured CLI statusLine snapshot, then offline count.
+- OAuth, saved-account live switching, and internal app/IDE/CLI probes are retired.
+- Local cost history, quota history, and burndown charts are retained.
 - Status: Google Workspace incidents (Gemini product).
 - Details: `docs/antigravity.md`.
 
-## Cursor
-- Web API via browser cookies (`cursor.com` + `cursor.sh`).
-- Fallbacks: a legacy stored session, then Cursor.app local auth.
-- Add Account and Switch Account open Cursor's authenticator in a supported browser; Switch Account prefers stable account IDs and falls back to normalized email when IDs are unavailable. CodexBar uses the supported system HTTPS handler when possible and otherwise asks the user to choose an eligible supported browser.
-- Grok Bot weekly included usage is a fourth Cursor card bar from `POST /api/dashboard/get-sand-usage-status` (same session). Paid 7-day Bot allowances show weekly pace on that extra bar. Accounts without a Bot allowance omit the bar.
-- Status: Statuspage.io (Cursor).
+## Grok Build
+- Web API via browser cookies (`cursor.com` + `cursor.sh`). Config id and `--provider cursor` stay `cursor`.
+- macOS Auto tries the Grok Build app (`Cursor.app`) local auth first, then cached and browser cookies, then a legacy stored session. CLI aliases: `grok-build`, `grokbuild`.
+- Add Account and Switch Account open Grok Build's authenticator in a supported browser; Switch Account prefers stable account IDs and falls back to normalized email when IDs are unavailable. CodexBar uses the supported system HTTPS handler when possible and otherwise asks the user to choose an eligible supported browser.
+- Grok Bot weekly included usage is a fourth Grok Build card bar from `POST /api/dashboard/get-sand-usage-status` (same session). Paid 7-day Bot allowances show weekly pace on that extra bar. Accounts without a Bot allowance omit the bar.
+- Status: status.cursor.com.
 - Details: `docs/cursor.md`.
 
 ## OpenCode
@@ -243,17 +328,18 @@ complete when the available scan window covers fewer days.
 
 ## OpenCode Go
 - Preferred usage source: `GET https://opencode.ai/zen/go/v1/usage` with an API key from Settings,
-  `providers[].apiKey`, or `OPENCODE_API_KEY`.
+  `providers[].apiKey`, `OPENCODE_API_KEY`, or an existing active OpenCode CLI login.
 - Web dashboard via browser or manual cookies (`opencode.ai`).
 - Unscoped Auto mode prefers local cost history from `~/.local/share/opencode/opencode.db` on macOS and Linux,
-  enriches it with API quota windows when configured, then falls back to standalone API and legacy web sources.
+  enriches it with quota windows from a configured key, browser session, then active CLI login. Without local history,
+  the configured key stays first; otherwise web precedes the CLI login.
 - Auto mode stays web-first for selected token accounts, manual cookies, and workspace overrides; explicit Web mode does
   not include local fallback.
 - Uses the public usage API for rolling 5-hour, weekly, and monthly usage windows, with the workspace Go page/server
   data retained as a compatibility fallback.
 - Optional workspace ID comes from `~/.codexbar/config.json` (`providers[].workspaceID`) or `CODEXBAR_OPENCODEGO_WORKSPACE_ID`.
 - Status: none yet.
-- Details: `docs/opencode.md`.
+- Details: `docs/opencodego.md`.
 
 ## Alibaba Coding Plan
 - Web mode uses Alibaba console RPC with form payload + `sec_token`.
@@ -301,7 +387,7 @@ provider-specific cookie validation, endpoints, login detection, and error trans
 - Web mode resolves `sec_token` through the dashboard (`home.qwencloud.com`), then posts to the current
   individual Token Plan usage, subscription, and quota-configuration APIs on `cs-data.qwencloud.com`.
 - Displays 5-hour and weekly consumed percentages, reset times, active tier, and tier-specific credit limits.
-- Cookie sources: Chrome import (`auto`), manual Cookie header, or `QWEN_CLOUD_COOKIE`.
+- Cookie sources: shared browser order (`auto`), manual Cookie header, or `QWEN_CLOUD_COOKIE`.
 - Default data gateway:
   `https://cs-data.qwencloud.com/data/api.json?action=IntlBroadScopeAspnGateway&product=sfm_bailian`.
 - Host overrides: `QWEN_CLOUD_HOST` or `QWEN_CLOUD_QUOTA_URL` (HTTPS URLs or bare hosts normalized to HTTPS).
@@ -363,6 +449,7 @@ provider-specific cookie validation, endpoints, login detection, and error trans
 - Details: `docs/jetbrains.md`.
 
 ## Zed
+- Optional browser billing reads token spend, limits, and remaining budget from a signed-in `zed.dev` browser session or manual Cookie header. Cookie source defaults to Off; browser and editor accounts are never combined.
 - Reads the signed-in Zed editor session from the macOS Keychain (`credentials_url` / `https://zed.dev`).
 - Calls `GET https://cloud.zed.dev/client/users/me` for plan, billing cycle, Edit Predictions quota, and overdue invoice flag.
 - Sign in to the Zed editor first.
@@ -393,7 +480,7 @@ provider-specific cookie validation, endpoints, login detection, and error trans
 ## ZoomMate
 - Credits API endpoint (`https://ai.zoom.us/ai-computer/api/v1/credits/status`) authenticated via a
   bearer token.
-- Auto-imports ZoomMate/Zoom session cookies from Chrome, validates and stores the narrowed cookie
+- Auto-imports ZoomMate/Zoom session cookies in the shared browser order, validates and stores the narrowed cookie
   header in CodexBar's Keychain cache, and exchanges it for a short-lived bearer token through
   ZoomMate's own cookie-to-token bootstrap endpoint. The bearer remains in memory only and is reused
   until it nears expiry. Manual cURL capture is available as an explicit alternative.
@@ -407,15 +494,23 @@ provider-specific cookie validation, endpoints, login detection, and error trans
 - Details: `docs/zoommate.md`.
 
 ## Ollama
-- Web settings page (`https://ollama.com/settings`) via browser cookies.
-- Parses Cloud Usage plan badge, session/weekly usage, and reset timestamps.
+- Authenticated settings page (`https://ollama.com/settings`) via browser cookies.
+- Current credit-wallet page: shows balance, monthly credits used, and refill target as details without inventing a quota percentage; older pages still support Included/Cloud Usage, session, and weekly meters.
 - Status: none yet.
 - Details: `docs/ollama.md`.
 
+## llmman
+- Local `llmman serve` daemon (default `http://127.0.0.1:17434`; Base URL or `LLMMAN_HOST` overrides it).
+- Optional API key from `~/.codexbar/config.json` (`providers[].apiKey`) or `LLMMAN_API_KEY`, for daemons that require keys.
+- `/llmman/node`: loaded weights as a share of model memory, plus loaded/stored model summaries; `/api/version` best effort.
+- Status: none (local daemon).
+- Details: `docs/llmman.md`.
+
 ## Synthetic
 - API key from `~/.codexbar/config.json` (`providers[].apiKey`) or `SYNTHETIC_API_KEY`.
-- The menu card shows rolling five-hour, weekly token, and search-hourly quota lanes when present. The compact menu bar
-  metric uses the five-hour or weekly lane; weekly credit regeneration details appear when returned.
+- The menu card shows weekly credit and search-hourly quota lanes for current plans, including weekly regeneration
+  details when returned. Older plans can also supply a rolling five-hour quota. Known lanes suppress the legacy
+  subscription request counter; a subscription-only response remains supported.
 - External status page: `https://status.synthetic.new` (not linked or auto-polled by CodexBar).
 - Details: `docs/synthetic.md`.
 
@@ -435,7 +530,8 @@ provider-specific cookie validation, endpoints, login detection, and error trans
 - Details: `docs/perplexity.md`.
 
 ## Xiaomi MiMo
-- Browser cookies from automatic import or manual `Cookie:` header for `platform.xiaomimimo.com` balance and token-plan endpoints.
+- Dedicated Token Plan API keys read quota from the selected mainland China or Singapore endpoint on macOS and Linux.
+- Browser cookies from automatic import or manual `Cookie:` header for `mimo.mi.com` balance and token-plan endpoints.
 - Optional testing override via `MIMO_API_URL`; overrides must be HTTPS or bare hosts normalized to HTTPS, and invalid
   overrides fail closed instead of falling back to local MiMo usage accounting.
 - Local MiMo token accounting is available only when the opt-in cache file exists.
@@ -465,7 +561,7 @@ provider-specific cookie validation, endpoints, login detection, and error trans
 
 ## Mistral
 - Session cookie (`ory_session_*`) from browser auto-import or manual `Cookie:` header.
-- Cookie import order: Chrome → Firefox → Safari. Chrome first preserves the original behavior for existing users; Firefox (including Developer Edition) is detected automatically; Safari follows for Full Disk Access users. Other Chromium forks use Manual mode. Automatic import reads only unexpired cookies from the documented Mistral domains.
+- Cookie import follows the shared supported-browser order and access gate. Safari may require Full Disk Access. Automatic import reads only unexpired cookies from the documented Mistral domains.
 - CSRF token (`csrftoken` cookie) sent as `X-CSRFTOKEN` for billing and fallback Vibe requests.
 - Domains: `admin.mistral.ai` for API billing, included subscription allowances, and credit balance, and `console.mistral.ai` for fallback Vibe usage. Console requests forward only `csrftoken` and `ory_session_*`; all other admin cookies stay origin-bound.
 - Reads monthly usage and pricing from the billing usage endpoint, included API/Vibe allowances from the subscription page, and credit balance from the billing credits endpoint.
@@ -501,7 +597,7 @@ provider-specific cookie validation, endpoints, login detection, and error trans
 ## Venice
 - API key via `VENICE_API_KEY` / `VENICE_KEY` env var or Venice token accounts.
 - Auto and API show current DIEM or USD balance; DIEM epoch allocation progress when available.
-- Explicit Web source uses Chrome or manual Venice cookies for subscription credits, cycle spending, bank cap, and refill dates. Cookie Off prevents web requests; API-account identity stays separate from browser credit data.
+- Explicit Web source uses browser or manual Venice cookies for subscription credits, cycle spending, bank cap, and refill dates. Cookie Off prevents web requests; API-account identity stays separate from browser credit data.
 - Status: none yet.
 - Details: `docs/venice.md`.
 
@@ -513,16 +609,10 @@ provider-specific cookie validation, endpoints, login detection, and error trans
 - Status: none yet.
 - Details: `docs/codebuff.md`.
 
-## Crof
-- API key from `~/.codexbar/config.json`, `CROF_API_KEY`, or `CROFAI_API_KEY`.
-- Reads `credits` and optional `requests_plan` / `usable_requests` from `GET https://crof.ai/usage_api/`.
-- Prefers request quota plus a secondary dollar-balance row when quota fields are present; otherwise shows dollar credits as the primary window.
-- Status: none yet.
-- Details: `docs/crof.md`.
-
 ## Command Code
-- Browser session cookies from automatic import or manual `Cookie:` header.
-- Linux CLI supports configured manual cookies; automatic browser import remains macOS-only.
+- Auto uses `COMMAND_CODE_API_KEY` or config `apiKey` when set, otherwise browser session cookies from automatic import or a manual `Cookie:` header.
+- Explicit API or web mode pins that source on macOS and Linux.
+- Linux CLI also supports configured manual cookies; automatic browser import remains macOS-only.
 - Reads 5-hour and weekly rolling limits plus monthly USD credits and billing-cycle usage from `api.commandcode.ai`.
 - Automatic import looks for better-auth session cookies from `commandcode.ai` / `www.commandcode.ai`.
 - Debug builds support `COMMANDCODE_API_URL` for synthetic loopback tests; release builds use the official billing endpoint.
@@ -531,15 +621,19 @@ provider-specific cookie validation, endpoints, login detection, and error trans
 
 ## ClinePass
 
+Cline's existing browser sign-in session is reused read-only when no API key is configured. CodexBar does not copy or
+refresh the token; renew an expired session with `cline auth`. See the path overrides in [ClinePass setup](clinepass.md).
+
 ClinePass usage is fetched by the bundled TypeScript plugin on macOS and Linux; QuickJS is the default engine and
 JavaScriptCore is the macOS rollback engine. The committed `.js` is generated from `clinepass.ts`.
-- API key from `~/.codexbar/config.json`, `CLINE_API_KEY`, or `CLINEPASS_API_KEY`.
+- Selected labeled API-key account, otherwise an API key from `~/.codexbar/config.json`, `CLINE_API_KEY`, or `CLINEPASS_API_KEY`; a rejected selected key never falls back to another credential.
 - Reads 5-hour, weekly, and monthly usage limits from `GET https://api.cline.bot/api/v1/users/me/plan/usage-limits`.
 - ClinePass subscription limits are distinct from Cline pay-as-you-go balance and usage.
 - Status: none yet.
+- Details: `docs/clinepass.md`.
 
 ## Qoder
-- Chrome session cookies from automatic import, or a manual `Cookie:` header/cURL capture on macOS or Linux.
+- Browser session cookies from automatic import, or a manual `Cookie:` header/cURL capture on macOS or Linux.
 - Reads big model credit usage from the Qoder account dashboard on `qoder.com` or `qoder.com.cn`.
 - Shows used and total credits plus the usage percentage; invalid cached sessions retry freshly imported cookies.
 - Status: none yet.
@@ -548,7 +642,7 @@ JavaScriptCore is the macOS rollback engine. The committed `.js` is generated fr
 ## Grok
 - `grok agent stdio` (ACP) JSON-RPC `x.ai/billing` method; requires `grok login` (SuperGrok OAuth/OIDC).
 - Reads cached credentials from `~/.grok/auth.json` for identity (email, team).
-- Falls back to grok.com's billing gRPC-web endpoint via Chrome session cookies when the CLI does not expose billing.
+- Falls back to grok.com's billing gRPC-web endpoint via browser session cookies when the CLI does not expose billing.
 - Ordinary CLI/test runs do not import browser cookies unless `CODEXBAR_ALLOW_BROWSER_COOKIE_IMPORT=1` is set;
   `codexbar cookie refresh --provider grok` opts in for its explicit refresh.
 - Validated sessions are cached in the Keychain cookie cache and reused before any new browser import;
@@ -558,12 +652,13 @@ JavaScriptCore is the macOS rollback engine. The committed `.js` is generated fr
 - Status: link only to `https://status.x.ai` (no auto-polling yet).
 - Details: `docs/grok.md`.
 
-## GroqCloud
-- API key from `~/.codexbar/config.json` or `GROQ_API_KEY`; base URL override via `GROQ_API_URL`.
-- Reads Enterprise Prometheus metrics for request, token, and cache-hit rates per minute.
-- Dashboard link: GroqCloud metrics console.
-- Status: `https://status.groq.com`.
-- Details: `docs/groqcloud.md`.
+## Groq
+- Auto prefers the console browser session for organization spend, token, and request history.
+- An Enterprise API key from config or `GROQ_API_KEY` enables the Prometheus metrics fallback.
+- Explicit `web` and `api` modes select the console and metrics sources respectively.
+- CLI name: `groqcloud`; aliases: `groq`, `groq-api`.
+- Status: `https://status.groq.com` (link only).
+- Details: `docs/groq.md`.
 
 ## LLM Proxy
 - API key + base URL from `~/.codexbar/config.json` (`enterpriseHost`), `LLM_PROXY_API_KEY`, or `LLM_PROXY_BASE_URL`.
@@ -611,10 +706,25 @@ JavaScriptCore is the macOS rollback engine. The committed `.js` is generated fr
 - API key from config or `LITELLM_API_KEY`; base URL from config `enterpriseHost` or `LITELLM_BASE_URL`.
 - Reads `/key/info` first, then `/user/info?user_id=...` for user-bound keys or `/team/info?team_id=...` for team-only keys.
 - User-bound keys show personal budget usage as the primary window and the key's exact matching team as the secondary window.
+- When a team key has no personal budget, the primary window shows the team-member budget (the member's own, else the team default from `/team/info`) with the member's spend.
 - Team-only keys show the team budget as their sole usage window. Automatic menu-bar selection prefers the enforced team budget.
 - Spend remains visible in the API-spend row when LiteLLM has no budget limit configured.
 - Accepts base URLs with or without a `/v1` suffix; management requests are sent to the proxy root.
 - Details: `docs/litellm.md`.
+
+## Aixy
+- API key from config or `AIXY_API_KEY`; optional `enterpriseHost` / `AIXY_BASE_URL` defaults to the hosted Aixy gateway.
+- Reads key-scoped seven-day usage and applicable budget aggregates; no browser session or administrator credential.
+- Separates shared/personal limits, hard reservations, recorded spend, and unknown balances; overlapping budgets are not added together.
+- Details: `docs/aixy.md`.
+
+## Bifrost
+- Virtual key from config or `BIFROST_API_KEY`; base URL from config `enterpriseHost` or `BIFROST_BASE_URL` (required).
+- Reads `/api/governance/virtual-keys/quota` with header `x-bf-vk: <virtual key>` — a self-service endpoint, no admin/master key.
+- Budgets are ordered by shortest reset cycle: shortest is the primary window, next is the secondary window, remaining budgets and rate limits appear as additional named windows.
+- An unlimited budget keeps reported spend visible without inventing a quota; absent budget rows do not imply zero spend.
+- A disabled key keeps showing remaining budgets/rate limits with an inactive-key marker rather than erroring, unless it has neither.
+- Details: `docs/bifrost.md`.
 
 ## Poe
 - API key from config or `POE_API_KEY`.
@@ -673,3 +783,16 @@ Transient network failures keep the last successful usage for the same account a
 including multi-account menus and their widget data. The cached measurement time and source remain unchanged;
 failed refreshes do not add fresh utilization-history samples. Normal error reporting still applies after repeated
 failures. Authentication failures and invalidated account scopes do not restore cached usage from another scope.
+
+## Helmcode
+
+[Helmcode](helmcode.md) reads model quotas from a browser dashboard session for Helmcode Cloud or NaN Builders. A
+tenant that meters inference in credits reports its plan instead: one **Credits** window for the allowance, with each
+model's weight as detail. Cloud is preferred when both tenants are signed in; Manual cookie source uses the selected
+tenant. Prepaid balance is Cloud-only.
+
+## GitKraken AI
+
+[GitKraken AI](gitkraken.md) uses a bundled plugin with an account access token and optional organization ID.
+Auto and API read personal weekly credits, resets, and organization pool sharing from the first-party API.
+GitKraken CLI sessions and `gk ai tokens` fallback are not supported.

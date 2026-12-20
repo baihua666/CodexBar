@@ -9,14 +9,24 @@ public struct JetBrainsQuotaInfo: Sendable, Equatable {
     public let maximum: Double
     public let available: Double
     public let until: Date?
+    /// Purchased top-up credits, kept apart from the monthly tariff balance above.
+    public let topUp: JetBrainsTopUpQuota?
 
-    public init(type: String?, used: Double, maximum: Double, available: Double?, until: Date?) {
+    public init(
+        type: String?,
+        used: Double,
+        maximum: Double,
+        available: Double?,
+        until: Date?,
+        topUp: JetBrainsTopUpQuota? = nil)
+    {
         self.type = type
         self.used = used
         self.maximum = maximum
         // Use available if provided, otherwise calculate from maximum - used
         self.available = available ?? max(0, maximum - used)
         self.until = until
+        self.topUp = topUp
     }
 
     /// Percentage of quota that has been used (0-100)
@@ -29,6 +39,26 @@ public struct JetBrainsQuotaInfo: Sendable, Equatable {
     public var remainingPercent: Double {
         guard self.maximum > 0 else { return 100 }
         return min(100, max(0, (self.available / self.maximum) * 100))
+    }
+}
+
+public struct JetBrainsTopUpQuota: Sendable, Equatable {
+    /// The IDE stores 1.00 displayed credit as 100,000 quota units (10.00 monthly credits = 1,000,000).
+    public static let unitsPerCredit: Double = 100_000
+
+    public let maximum: Double
+    public let available: Double
+
+    /// Only finite, nonnegative balances with a positive maximum describe purchased credits.
+    public init?(maximum: Double?, available: Double?) {
+        guard let maximum, maximum.isFinite, maximum > 0,
+              let available, available.isFinite, available >= 0 else { return nil }
+        self.maximum = maximum
+        self.available = min(available, maximum)
+    }
+
+    public var availableCredits: Double {
+        self.available / Self.unitsPerCredit
     }
 }
 
@@ -65,7 +95,7 @@ public struct JetBrainsStatusSnapshot: Sendable {
             usedPercent: self.quotaInfo.usedPercent,
             windowMinutes: nil,
             resetsAt: refillDate,
-            resetDescription: Self.formatResetDescription(refillDate))
+            resetDescription: UsageFormatter.compactResetDescription(refillDate))
 
         let identity = ProviderIdentitySnapshot(
             providerID: .jetbrains,
@@ -73,31 +103,21 @@ public struct JetBrainsStatusSnapshot: Sendable {
             accountOrganization: self.detectedIDE?.displayName,
             loginMethod: self.quotaInfo.type)
 
+        // Top-up credits are a balance, not a window: JetBrains only spends them after the monthly quota.
+        let details = try self.quotaInfo.topUp.map { topUp in
+            try [ProviderDetailSection(title: "Top-up credits", rows: [
+                ProviderDetailSection.Row(
+                    label: "Remaining",
+                    value: String(format: "%.2f credits", topUp.availableCredits)),
+            ])]
+        } ?? []
+
         return UsageSnapshot(
             primary: primary,
             secondary: nil,
-            tertiary: nil,
+            details: details,
             updatedAt: Date(),
             identity: identity)
-    }
-
-    static func formatResetDescription(_ date: Date?, now: Date = Date()) -> String? {
-        guard let date else { return nil }
-        let interval = date.timeIntervalSince(now)
-        guard interval > 0 else { return "Expired" }
-
-        let hours = Int(interval / 3600)
-        let minutes = Int((interval.truncatingRemainder(dividingBy: 3600)) / 60)
-
-        if hours >= 24 {
-            let days = hours / 24
-            let remainingHours = hours % 24
-            return "Resets in \(days)d \(remainingHours)h"
-        } else if hours > 0 {
-            return "Resets in \(hours)h \(minutes)m"
-        } else {
-            return "Resets in \(minutes)m"
-        }
     }
 }
 
@@ -123,17 +143,68 @@ public enum JetBrainsStatusProbeError: LocalizedError, Sendable, Equatable {
 
 public struct JetBrainsStatusProbe: Sendable {
     private let settings: ProviderSettingsSnapshot?
+    private let detectIDEs: @Sendable (_ includeMissingQuota: Bool) -> [JetBrainsIDEInfo]
+    private let readLogEntry: @Sendable (_ ideBasePath: String) -> JetBrainsQuotaLogReader.Entry?
 
     public init(settings: ProviderSettingsSnapshot? = nil) {
+        self.init(
+            settings: settings,
+            detectIDEs: { JetBrainsIDEDetector.detectInstalledIDEs(includeMissingQuota: $0) },
+            readLogEntry: {
+                JetBrainsQuotaLogReader.logFilePath(forIDEBasePath: $0)
+                    .flatMap { JetBrainsQuotaLogReader.latestEntry(atPath: $0) }
+            })
+    }
+
+    init(
+        settings: ProviderSettingsSnapshot?,
+        detectIDEs: @escaping @Sendable (_ includeMissingQuota: Bool) -> [JetBrainsIDEInfo],
+        readLogEntry: @escaping @Sendable (_ ideBasePath: String) -> JetBrainsQuotaLogReader.Entry?)
+    {
         self.settings = settings
+        self.detectIDEs = detectIDEs
+        self.readLogEntry = readLogEntry
     }
 
     public func fetch() async throws -> JetBrainsStatusSnapshot {
-        let (quotaFilePath, detectedIDE) = try self.resolveQuotaFilePath()
-        return try Self.parseQuotaFile(at: quotaFilePath, detectedIDE: detectedIDE)
+        guard let (quotaFilePath, detectedIDE) = self.resolveQuotaFilePath() else {
+            return try self.logOnlySnapshot()
+        }
+        let basePath = URL(fileURLWithPath: quotaFilePath).deletingLastPathComponent().deletingLastPathComponent().path
+        let logEntry = self.readLogEntry(basePath)
+
+        let snapshot: JetBrainsStatusSnapshot
+        do {
+            snapshot = try Self.parseQuotaFile(at: quotaFilePath, detectedIDE: detectedIDE)
+        } catch {
+            guard let logEntry else { throw error }
+            return logEntry.snapshot(for: detectedIDE)
+        }
+
+        let quotaFileModifiedAt = JetBrainsIDEDetector.quotaModificationDate(at: quotaFilePath)
+        return Self.applyingLogEntry(logEntry, to: snapshot, quotaFileModifiedAt: quotaFileModifiedAt)
     }
 
-    private func resolveQuotaFilePath() throws -> (String, JetBrainsIDEInfo?) {
+    /// Auto-detect with no quota XML anywhere: an IDE may still have logged its quota state.
+    private func logOnlySnapshot() throws -> JetBrainsStatusSnapshot {
+        let latest = self.detectIDEs(true)
+            .compactMap { ide in self.readLogEntry(ide.basePath).map { (ide: ide, entry: $0) } }
+            .max { $0.entry.timestamp < $1.entry.timestamp }
+        guard let latest else { throw JetBrainsStatusProbeError.noIDEDetected }
+        return latest.entry.snapshot(for: latest.ide)
+    }
+
+    /// The IDE persists the quota XML rarely; prefer the log when it was written after the XML.
+    static func applyingLogEntry(
+        _ logEntry: JetBrainsQuotaLogReader.Entry?,
+        to snapshot: JetBrainsStatusSnapshot,
+        quotaFileModifiedAt: Date?) -> JetBrainsStatusSnapshot
+    {
+        guard let logEntry, let quotaFileModifiedAt, logEntry.timestamp > quotaFileModifiedAt else { return snapshot }
+        return logEntry.snapshot(for: snapshot.detectedIDE)
+    }
+
+    private func resolveQuotaFilePath() -> (String, JetBrainsIDEInfo?)? {
         if let customPath = self.settings?.jetbrainsIDEBasePath?.trimmingCharacters(in: .whitespacesAndNewlines),
            !customPath.isEmpty
         {
@@ -142,10 +213,7 @@ public struct JetBrainsStatusProbe: Sendable {
             return (quotaPath, nil)
         }
 
-        guard let detectedIDE = JetBrainsIDEDetector.detectLatestIDE() else {
-            throw JetBrainsStatusProbeError.noIDEDetected
-        }
-        return (detectedIDE.quotaFilePath, detectedIDE)
+        return JetBrainsIDEDetector.latestIDE(in: self.detectIDEs(false)).map { ($0.quotaFilePath, $0) }
     }
 
     public static func parseQuotaFile(
@@ -175,14 +243,12 @@ public struct JetBrainsStatusProbe: Sendable {
             throw JetBrainsStatusProbeError.parseError("Invalid XML: \(error.localizedDescription)")
         }
 
-        let quotaInfoRaw = try? document
-            .nodes(forXPath: "//component[@name='AIAssistantQuotaManager2']/option[@name='quotaInfo']/@value")
-            .first?
-            .stringValue
-        let nextRefillRaw = try? document
-            .nodes(forXPath: "//component[@name='AIAssistantQuotaManager2']/option[@name='nextRefill']/@value")
-            .first?
-            .stringValue
+        func option(_ name: String) -> String? {
+            let path = "//component[@name='AIAssistantQuotaManager2']/option[@name='\(name)']/@value"
+            return try? document.nodes(forXPath: path).first?.stringValue
+        }
+        let quotaInfoRaw = option("quotaInfo")
+        let nextRefillRaw = option("nextRefill")
         #else
         let parseResult = JetBrainsXMLParser.parse(data: data)
         let quotaInfoRaw = parseResult.quotaInfo
@@ -193,18 +259,9 @@ public struct JetBrainsStatusProbe: Sendable {
             throw JetBrainsStatusProbeError.noQuotaInfo
         }
 
-        let quotaInfoDecoded = Self.decodeHTMLEntities(quotaInfoRaw)
-        let quotaInfo = try Self.parseQuotaInfoJSON(quotaInfoDecoded)
-
-        var refillInfo: JetBrainsRefillInfo?
-        if let nextRefillRaw, !nextRefillRaw.isEmpty {
-            let nextRefillDecoded = Self.decodeHTMLEntities(nextRefillRaw)
-            refillInfo = try? Self.parseRefillInfoJSON(nextRefillDecoded)
-        }
-
-        return JetBrainsStatusSnapshot(
-            quotaInfo: quotaInfo,
-            refillInfo: refillInfo,
+        return try JetBrainsStatusSnapshot(
+            quotaInfo: Self.parseQuotaInfoJSON(quotaInfoRaw),
+            refillInfo: try? nextRefillRaw.map(Self.parseRefillInfoJSON),
             detectedIDE: detectedIDE)
     }
 
@@ -219,62 +276,50 @@ public struct JetBrainsStatusProbe: Sendable {
     }
 
     private static func parseQuotaInfoJSON(_ jsonString: String) throws -> JetBrainsQuotaInfo {
-        guard let data = jsonString.data(using: .utf8) else {
-            throw JetBrainsStatusProbeError.parseError("Invalid JSON encoding")
-        }
+        let json = try Self.parseJSONObject(jsonString)
+        // Select one balance: monthly values must never be paired with totals that include top-ups.
+        let tariff = json["tariffQuota"] as? [String: Any]
+        let used = self.amount(tariff?["current"])
+        let maximum = self.amount(tariff?["maximum"])
+        let monthly = used?.isFinite == true && maximum?.isFinite == true
+        let topUp = json["topUpQuota"] as? [String: Any]
+        return JetBrainsQuotaInfo(
+            type: json["type"] as? String,
+            used: (monthly ? used : self.amount(json["current"])) ?? 0,
+            maximum: (monthly ? maximum : self.amount(json["maximum"])) ?? 0,
+            available: monthly ? self.amount(tariff?["available"]) : nil,
+            until: ISO8601DateParser.parse(json["until"] as? String),
+            topUp: JetBrainsTopUpQuota(
+                maximum: self.amount(topUp?["maximum"]),
+                available: self.amount(topUp?["available"])))
+    }
 
-        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            throw JetBrainsStatusProbeError.parseError("Invalid JSON format")
-        }
-
-        let type = json["type"] as? String
-        let currentStr = json["current"] as? String
-        let maximumStr = json["maximum"] as? String
-        let untilStr = json["until"] as? String
-
-        // tariffQuota contains the actual available credits
-        let tariffQuota = json["tariffQuota"] as? [String: Any]
-        let availableStr = tariffQuota?["available"] as? String
-
-        let used = currentStr.flatMap { Double($0) } ?? 0
-        let maximum = maximumStr.flatMap { Double($0) } ?? 0
-        let available = availableStr.flatMap { Double($0) }
-        let until = ISO8601DateParser.parse(untilStr)
-
-        return JetBrainsQuotaInfo(type: type, used: used, maximum: maximum, available: available, until: until)
+    private static func amount(_ value: Any?) -> Double? {
+        (value as? String).flatMap(Double.init)
     }
 
     private static func parseRefillInfoJSON(_ jsonString: String) throws -> JetBrainsRefillInfo {
-        guard let data = jsonString.data(using: .utf8) else {
-            throw JetBrainsStatusProbeError.parseError("Invalid JSON encoding")
-        }
+        let json = try Self.parseJSONObject(jsonString)
+        let tariff = json["tariff"] as? [String: Any]
+        return JetBrainsRefillInfo(
+            type: json["type"] as? String,
+            next: ISO8601DateParser.parse(json["next"] as? String),
+            amount: self.amount(json["amount"]) ?? self.amount(tariff?["amount"]),
+            duration: json["duration"] as? String ?? tariff?["duration"] as? String)
+    }
 
-        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+    private static func parseJSONObject(_ string: String) throws -> [String: Any] {
+        let decoded = Self.decodeHTMLEntities(string)
+        guard let json = try? JSONSerialization.jsonObject(with: Data(decoded.utf8)) as? [String: Any] else {
             throw JetBrainsStatusProbeError.parseError("Invalid JSON format")
         }
-
-        let type = json["type"] as? String
-        let nextStr = json["next"] as? String
-        let amountStr = json["amount"] as? String
-        let duration = json["duration"] as? String
-
-        let next = ISO8601DateParser.parse(nextStr)
-        let amount = amountStr.flatMap { Double($0) }
-
-        let tariff = json["tariff"] as? [String: Any]
-        let tariffAmountStr = tariff?["amount"] as? String
-        let tariffDuration = tariff?["duration"] as? String
-        let finalAmount = amount ?? tariffAmountStr.flatMap { Double($0) }
-        let finalDuration = duration ?? tariffDuration
-
-        return JetBrainsRefillInfo(type: type, next: next, amount: finalAmount, duration: finalDuration)
+        return json
     }
 }
 
-#if !os(macOS)
 /// Simple regex-based XML parser to avoid libxml2 dependency on Linux.
 /// Only extracts quotaInfo and nextRefill values from AIAssistantQuotaManager2 component.
-private enum JetBrainsXMLParser {
+enum JetBrainsXMLParser {
     struct ParseResult {
         let quotaInfo: String?
         let nextRefill: String?
@@ -285,12 +330,10 @@ private enum JetBrainsXMLParser {
             return ParseResult(quotaInfo: nil, nextRefill: nil)
         }
 
-        // Find the AIAssistantQuotaManager2 component block
-        guard let componentRange = self.findComponentRange(in: content) else {
+        let pattern = #"<component[^>]*name\s*=\s*["']AIAssistantQuotaManager2["'][^>]*>[\s\S]*?</component>"#
+        guard let componentContent = self.firstMatch(pattern, in: content) else {
             return ParseResult(quotaInfo: nil, nextRefill: nil)
         }
-
-        let componentContent = String(content[componentRange])
 
         let quotaInfo = self.extractOptionValue(named: "quotaInfo", from: componentContent)
         let nextRefill = self.extractOptionValue(named: "nextRefill", from: componentContent)
@@ -298,19 +341,12 @@ private enum JetBrainsXMLParser {
         return ParseResult(quotaInfo: quotaInfo, nextRefill: nextRefill)
     }
 
-    private static func findComponentRange(in content: String) -> Range<String.Index>? {
-        // Match <component name="AIAssistantQuotaManager2"> ... </component>
-        let pattern = #"<component[^>]*name\s*=\s*["']AIAssistantQuotaManager2["'][^>]*>[\s\S]*?</component>"#
-        guard let regex = try? NSRegularExpression(pattern: pattern, options: []),
-              let match = regex.firstMatch(
-                  in: content,
-                  options: [],
-                  range: NSRange(content.startIndex..., in: content)),
-              let range = Range(match.range, in: content)
-        else {
-            return nil
-        }
-        return range
+    private static func firstMatch(_ pattern: String, in content: String, group: Int = 0) -> String? {
+        guard let regex = try? NSRegularExpression(pattern: pattern),
+              let match = regex.firstMatch(in: content, range: NSRange(content.startIndex..., in: content)),
+              let range = Range(match.range(at: group), in: content)
+        else { return nil }
+        return String(content[range])
     }
 
     private static func extractOptionValue(named name: String, from content: String) -> String? {
@@ -321,23 +357,9 @@ private enum JetBrainsXMLParser {
         ]
 
         for pattern in patterns {
-            guard let regex = try? NSRegularExpression(pattern: pattern, options: []),
-                  let match = regex.firstMatch(
-                      in: content,
-                      options: [],
-                      range: NSRange(content.startIndex..., in: content))
-            else {
-                continue
-            }
-
-            // The value is in capture group 1 for first pattern, group 1 for second pattern
-            let valueRange = match.range(at: 1)
-            if let range = Range(valueRange, in: content) {
-                return String(content[range])
-            }
+            if let value = self.firstMatch(pattern, in: content, group: 1) { return value }
         }
 
         return nil
     }
 }
-#endif

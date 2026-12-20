@@ -16,10 +16,7 @@ public enum MuseCredentials {
         environment: [String: String] = ProcessInfo.processInfo.environment,
         homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser) -> Bool
     {
-        if self.authFileRecord(environment: environment, homeDirectory: homeDirectory) != nil {
-            return true
-        }
-        return (try? self.keychainAccessToken()) != nil
+        self.authFileRecord(environment: environment, homeDirectory: homeDirectory) != nil || self.hasKeychainItem()
     }
 
     public static func accessToken(
@@ -34,17 +31,14 @@ public enum MuseCredentials {
             if let token = try self.keychainAccessToken() {
                 return token
             }
-        } catch MuseUsageError.keychainUnavailable {
-            if authFile != nil { throw MuseUsageError.keychainUnavailable }
+        } catch MuseUsageError.keychainAccessDisabled where authFile == nil {
+            // With no metadata and lookup disabled, there is no detectable login.
         }
         throw MuseUsageError.missingCredentials
     }
 
     static func accessToken(fromKeychainPayload data: Data) throws -> String {
-        let payload: KeychainPayload
-        do {
-            payload = try JSONDecoder().decode(KeychainPayload.self, from: data)
-        } catch {
+        guard let payload = try? JSONDecoder().decode(KeychainPayload.self, from: data) else {
             throw MuseUsageError.parseFailed("Muse Keychain payload is not valid JSON")
         }
         return try self.requireAccessToken(payload.accessToken)
@@ -60,10 +54,7 @@ public enum MuseCredentials {
         {
             return URL(fileURLWithPath: override)
         }
-        return homeDirectory
-            .appendingPathComponent(".config", isDirectory: true)
-            .appendingPathComponent("muse", isDirectory: true)
-            .appendingPathComponent("auth.json")
+        return homeDirectory.appendingPathComponent(".config/muse/auth.json")
     }
 
     private static func authFileRecord(
@@ -84,33 +75,57 @@ public enum MuseCredentials {
         return AuthFileRecord(accessToken: token)
     }
 
+    #if os(macOS) && DEBUG
+    @TaskLocal static var keychainReadOverrideForTesting: (@Sendable ([String: Any]) -> (OSStatus, Data?))?
+    #endif
+
+    /// Detects the CLI's Keychain login without requesting its secret, so availability and diagnostics checks
+    /// can never show a Keychain prompt. Whether the token is readable is decided when usage is fetched.
+    private static func hasKeychainItem() -> Bool {
+        #if os(macOS)
+        guard !KeychainAccessGate.isDisabled else { return false }
+        return switch KeychainAccessPreflight.checkGenericPassword(
+            service: self.keychainService,
+            account: self.keychainAccount)
+        {
+        case .allowed, .interactionRequired, .temporarilyUnavailable: true
+        case .notFound, .failure: false
+        }
+        #else
+        return false
+        #endif
+    }
+
     private static func keychainAccessToken() throws -> String? {
         #if os(macOS)
         guard !KeychainAccessGate.isDisabled else {
-            throw MuseUsageError.keychainUnavailable
+            throw MuseUsageError.keychainAccessDisabled
         }
-        var query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: self.keychainService,
-            kSecAttrAccount as String: self.keychainAccount,
-            kSecMatchLimit as String: kSecMatchLimitOne,
-            kSecReturnData as String: true,
-        ]
-        KeychainNoUIQuery.apply(to: &query)
-
-        var result: AnyObject?
-        let status = KeychainSecurity.copyMatching(query as CFDictionary, &result)
-        switch status {
-        case errSecSuccess:
-            guard let data = result as? Data else {
-                throw MuseUsageError.parseFailed("Muse Keychain item was empty")
-            }
-            return try self.accessToken(fromKeychainPayload: data)
-        case errSecItemNotFound:
+        // Legacy CLI-owned ACLs can prompt despite no-UI query flags. Inspect the ACL before requesting the secret.
+        switch KeychainAccessPreflight.checkGenericPassword(
+            service: self.keychainService,
+            account: self.keychainAccount,
+            requirePartition: true)
+        {
+        case .notFound:
             return nil
-        case errSecInteractionNotAllowed, errSecAuthFailed, errSecNoAccessForItem:
-            throw MuseUsageError.keychainUnavailable
-        default:
+        case .allowed:
+            return try self.readKeychainToken(allowPrompt: false)
+        case .interactionRequired:
+            // Only an explicit user action in the app may earn the grant through the system prompt.
+            // Background refreshes and processes without the explanation alert (the CLI) never prompt.
+            guard KeychainPromptHandler.isInstalled,
+                  BrowserCookieAccessGate.claimCredentialRead(service: self.keychainService),
+                  KeychainPromptHandler.notifyIfHandled(
+                      KeychainPromptContext(
+                          kind: .museToken,
+                          service: self.keychainService,
+                          account: self.keychainAccount))
+            else {
+                throw MuseUsageError.keychainAccessNotGranted
+            }
+            return try self.readKeychainToken(allowPrompt: true)
+        case .temporarilyUnavailable, .failure:
             throw MuseUsageError.keychainUnavailable
         }
         #else
@@ -118,11 +133,50 @@ public enum MuseCredentials {
         #endif
     }
 
+    #if os(macOS)
+    private static func readKeychainToken(allowPrompt: Bool) throws -> String? {
+        let (status, data) = self.readKeychainItem(allowPrompt: allowPrompt)
+        switch status {
+        case errSecSuccess:
+            guard let data else {
+                throw MuseUsageError.parseFailed("Muse Keychain item was empty")
+            }
+            return try self.accessToken(fromKeychainPayload: data)
+        case errSecItemNotFound:
+            return nil
+        default:
+            if allowPrompt, [errSecUserCanceled, errSecAuthFailed, errSecNoAccessForItem].contains(status) {
+                BrowserCookieAccessGate.recordCredentialDenial(service: self.keychainService)
+                throw MuseUsageError.keychainAccessNotGranted
+            }
+            throw MuseUsageError.keychainUnavailable
+        }
+    }
+
+    private static func readKeychainItem(allowPrompt: Bool) -> (OSStatus, Data?) {
+        var query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: self.keychainService,
+            kSecAttrAccount as String: self.keychainAccount,
+            kSecMatchLimit as String: kSecMatchLimitOne,
+            kSecReturnData as String: true,
+        ]
+        if !allowPrompt {
+            KeychainNoUIQuery.apply(to: &query)
+        }
+        #if DEBUG
+        if let override = self.keychainReadOverrideForTesting {
+            return override(query)
+        }
+        #endif
+        var result: AnyObject?
+        let status = KeychainSecurity.copyMatching(query as CFDictionary, &result)
+        return (status, result as? Data)
+    }
+    #endif
+
     private static func requireAccessToken(_ raw: String?) throws -> String {
         let token = raw?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        guard !token.isEmpty else {
-            throw MuseUsageError.invalidCredentials
-        }
         guard token.hasPrefix(self.accessTokenPrefix) else {
             throw MuseUsageError.invalidCredentials
         }

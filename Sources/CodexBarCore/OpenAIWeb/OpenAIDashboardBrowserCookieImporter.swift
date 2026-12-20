@@ -1,7 +1,8 @@
-#if os(macOS)
 import Foundation
+#if os(macOS)
 import SweetCookieKit
 import WebKit
+#endif
 
 @MainActor
 // swiftlint:disable:next type_body_length
@@ -69,6 +70,7 @@ public struct OpenAIDashboardBrowserCookieImporter {
         }
     }
 
+    #if os(macOS)
     public init(browserDetection: BrowserDetection) {
         self.browserDetection = browserDetection
     }
@@ -193,7 +195,7 @@ public struct OpenAIDashboardBrowserCookieImporter {
         let installedBrowsers = Self.cookieImportOrder.cookieImportCandidates(using: self.browserDetection)
         for browserSource in installedBrowsers {
             _ = try Self.remainingTimeout(until: deadline)
-            if let match = try await self.trySource(
+            if let match = try await self.tryBrowser(
                 browserSource,
                 context: context,
                 deadline: deadline,
@@ -325,8 +327,9 @@ public struct OpenAIDashboardBrowserCookieImporter {
             throw ImportError.noMatchingAccount(found: [FoundAccount(sourceLabel: "Manual", email: signedInEmail)])
         case .unknown:
             if allowAnyAccount {
-                return try await self.persistToDefaultStore(
+                return try await self.persist(
                     candidate: candidate,
+                    targetEmail: nil,
                     deadline: deadline,
                     logger: log)
             }
@@ -336,71 +339,7 @@ public struct OpenAIDashboardBrowserCookieImporter {
         }
     }
 
-    private func trySafari(
-        context: ImportContext,
-        deadline: Date?,
-        log: @escaping (String) -> Void,
-        diagnostics: inout ImportDiagnostics) async throws -> ImportResult?
-    {
-        // Safari first: avoids touching Keychain ("Chrome Safe Storage") when Safari already matches.
-        do {
-            let query = BrowserCookieQuery(domains: Self.cookieDomains)
-            let sources: [BrowserCookieStoreRecords]
-            do {
-                sources = try await Self.runBoundedCookieLoad(deadline: deadline) {
-                    try Self.cookieClient.codexBarRecords(matching: query, in: .safari)
-                }
-            } catch let error as URLError where error.code == .timedOut {
-                let timeoutError = Self.browserCookieLoadTimeoutError(for: .safari)
-                log(timeoutError.localizedDescription)
-                throw timeoutError
-            }
-            _ = try Self.remainingTimeout(until: deadline)
-            guard !sources.isEmpty else {
-                log("Safari contained 0 matching records.")
-                return nil
-            }
-            for source in sources {
-                _ = try Self.remainingTimeout(until: deadline)
-                let cookies = BrowserCookieClient.makeHTTPCookies(source.records, origin: query.origin)
-                guard !cookies.isEmpty else {
-                    log("\(source.label) produced 0 HTTPCookies.")
-                    continue
-                }
-
-                diagnostics.foundAnyCookies = true
-                log("Loaded \(cookies.count) cookies from \(source.label) (\(self.cookieSummary(cookies)))")
-                let candidate = Candidate(label: source.label, cookies: cookies)
-                if let match = try await self.applyCandidate(
-                    candidate,
-                    context: context,
-                    deadline: deadline,
-                    log: log,
-                    diagnostics: &diagnostics)
-                {
-                    return match
-                }
-            }
-            return nil
-        } catch let error as ImportError {
-            throw error
-        } catch let error as URLError where error.code == .timedOut {
-            throw error
-        } catch let error as BrowserCookieError {
-            BrowserCookieAccessGate.recordIfNeeded(error)
-            if let hint = error.accessDeniedHint {
-                diagnostics.accessDeniedHints.append(hint)
-            }
-            log("Safari cookie load failed: \(error.localizedDescription)")
-            return nil
-        } catch {
-            log("Safari cookie load failed: \(error.localizedDescription)")
-            return nil
-        }
-    }
-
-    /// Generic cookie loader for any non-Safari browser (Chrome, Edge, Firefox, Brave, Arc, etc.).
-    /// SweetCookieKit handles engine-specific decryption internally.
+    /// SweetCookieKit handles engine-specific cookie loading and decryption.
     private func tryBrowser(
         _ browser: Browser,
         context: ImportContext,
@@ -460,32 +399,6 @@ public struct OpenAIDashboardBrowserCookieImporter {
         } catch {
             log("\(browser.displayName) cookie load failed: \(error.localizedDescription)")
             return nil
-        }
-    }
-
-    private func trySource(
-        _ source: Browser,
-        context: ImportContext,
-        deadline: Date?,
-        log: @escaping (String) -> Void,
-        diagnostics: inout ImportDiagnostics) async throws -> ImportResult?
-    {
-        switch source {
-        case .safari:
-            try await self.trySafari(
-                context: context,
-                deadline: deadline,
-                log: log,
-                diagnostics: &diagnostics)
-        default:
-            // All non-Safari browsers (Chrome, Edge, Firefox, Brave, Arc, etc.)
-            // share the same cookie loading path via SweetCookieKit.
-            try await self.tryBrowser(
-                source,
-                context: context,
-                deadline: deadline,
-                log: log,
-                diagnostics: &diagnostics)
         }
     }
 
@@ -552,8 +465,9 @@ public struct OpenAIDashboardBrowserCookieImporter {
         case .unknown:
             if context.allowAnyAccount {
                 log("Selected \(candidate.label) (signed in: unknown)")
-                if let result = try? await self.persistToDefaultStore(
+                if let result = try? await self.persist(
                     candidate: candidate,
+                    targetEmail: nil,
                     deadline: deadline,
                     logger: log)
                 {
@@ -705,7 +619,7 @@ public struct OpenAIDashboardBrowserCookieImporter {
                 let status = (response as? HTTPURLResponse)?.statusCode ?? -1
                 logger("API \(url.host ?? "chatgpt.com") \(url.path) status=\(status)")
                 guard status >= 200, status < 300 else { continue }
-                if let email = Self.findFirstEmail(inJSONData: data) {
+                if let email = OpenAIDashboardFetcher.findFirstEmail(inJSONData: data) {
                     return email.trimmingCharacters(in: .whitespacesAndNewlines)
                 }
             } catch {
@@ -714,28 +628,6 @@ public struct OpenAIDashboardBrowserCookieImporter {
             }
         }
 
-        return nil
-    }
-
-    private static func findFirstEmail(inJSONData data: Data) -> String? {
-        guard let json = try? JSONSerialization.jsonObject(with: data, options: []) else { return nil }
-        var queue: [Any] = [json]
-        var seen = 0
-        while !queue.isEmpty, seen < 2000 {
-            let cur = queue.removeFirst()
-            seen += 1
-            if let str = cur as? String, str.contains("@") {
-                return str
-            }
-            if let dict = cur as? [String: Any] {
-                for (k, v) in dict {
-                    if k.lowercased() == "email", let s = v as? String, s.contains("@") { return s }
-                    queue.append(v)
-                }
-            } else if let arr = cur as? [Any] {
-                queue.append(contentsOf: arr)
-            }
-        }
         return nil
     }
 
@@ -770,80 +662,79 @@ public struct OpenAIDashboardBrowserCookieImporter {
         }
     }
 
-    private func persist(
+    struct PersistentCookieSessionActions {
+        var clearExisting: () async throws -> Void
+        var writeCandidate: () async throws -> Void
+        var probeSignedInEmail: () async throws -> String?
+        var evictWebView: () -> Void
+    }
+
+    func commitPersistentCookieSession(
         candidate: Candidate,
-        targetEmail: String,
-        cacheScope: CookieHeaderCache.Scope?,
-        deadline: Date?,
+        targetEmail: String?,
+        storeKey: String,
+        deadline: Date? = nil,
+        actions: PersistentCookieSessionActions,
         logger: @escaping (String) -> Void) async throws -> ImportResult
     {
-        let persistent = OpenAIDashboardWebsiteDataStore.store(
-            forAccountEmail: targetEmail,
-            scope: cacheScope)
-        try await self.clearChatGPTCookies(in: persistent, deadline: deadline)
-        try await self.setCookies(candidate.cookies, into: persistent, deadline: deadline)
-
-        // Validate against the persistent store (login + email sync).
-        do {
-            let probe = try await OpenAIDashboardFetcher().probeUsagePage(
-                websiteDataStore: persistent,
-                logger: logger,
-                timeout: Self.remainingTimeout(until: deadline, cappedAt: 20),
-                preserveLoadedPageForReuse: true)
-            let signed = probe.signedInEmail?.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines)
-            let matches = signed?.lowercased() == targetEmail.lowercased()
-            logger("Persistent session signed in as: \(signed ?? "unknown")")
-            if signed != nil, matches == false {
-                let found = signed?.isEmpty == false
-                    ? [FoundAccount(sourceLabel: candidate.label, email: signed!)]
-                    : []
-                throw ImportError.noMatchingAccount(found: found)
+        try await Self.withPersistentCookieTransaction(key: storeKey, deadline: deadline) {
+            try await actions.clearExisting()
+            try await actions.writeCandidate()
+            do {
+                let signed = try await actions.probeSignedInEmail()?
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                let matches = targetEmail.map { signed?.lowercased() == $0.lowercased() } ?? false
+                logger("Persistent session signed in as: \(signed ?? "unknown")")
+                if targetEmail != nil, signed != nil, !matches {
+                    let found = signed?.isEmpty == false
+                        ? [FoundAccount(sourceLabel: candidate.label, email: signed!)] : []
+                    throw ImportError.noMatchingAccount(found: found)
+                }
+                return ImportResult(
+                    sourceLabel: candidate.label,
+                    cookieCount: candidate.cookies.count,
+                    signedInEmail: signed,
+                    matchesCodexEmail: matches)
+            } catch OpenAIDashboardFetcher.FetchError.loginRequired {
+                actions.evictWebView()
+                try? await actions.clearExisting()
+                logger("Selected \(candidate.label) but dashboard still requires login.")
+                throw ImportError.dashboardStillRequiresLogin
+            } catch {
+                actions.evictWebView()
+                if let importError = error as? ImportError, case .noMatchingAccount = importError {
+                    try? await actions.clearExisting()
+                }
+                throw targetEmail == nil ? error : Self.persistentValidationFailure(error)
             }
-            return ImportResult(
-                sourceLabel: candidate.label,
-                cookieCount: candidate.cookies.count,
-                signedInEmail: signed,
-                matchesCodexEmail: matches)
-        } catch OpenAIDashboardFetcher.FetchError.loginRequired {
-            OpenAIDashboardWebViewCache.shared.evict(websiteDataStore: persistent)
-            logger("Selected \(candidate.label) but dashboard still requires login.")
-            throw ImportError.dashboardStillRequiresLogin
-        } catch {
-            OpenAIDashboardWebViewCache.shared.evict(websiteDataStore: persistent)
-            throw Self.persistentValidationFailure(error)
         }
     }
 
-    private func persistToDefaultStore(
+    private func persist(
         candidate: Candidate,
+        targetEmail: String?,
+        cacheScope: CookieHeaderCache.Scope? = nil,
         deadline: Date?,
         logger: @escaping (String) -> Void) async throws -> ImportResult
     {
-        let persistent = OpenAIDashboardWebsiteDataStore.store(forAccountEmail: nil)
-        try await self.clearChatGPTCookies(in: persistent, deadline: deadline)
-        try await self.setCookies(candidate.cookies, into: persistent, deadline: deadline)
-
-        do {
-            let probe = try await OpenAIDashboardFetcher().probeUsagePage(
-                websiteDataStore: persistent,
-                logger: logger,
-                timeout: Self.remainingTimeout(until: deadline, cappedAt: 20),
-                preserveLoadedPageForReuse: true)
-            let signed = probe.signedInEmail?.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines)
-            logger("Persistent session signed in as: \(signed ?? "unknown")")
-            return ImportResult(
-                sourceLabel: candidate.label,
-                cookieCount: candidate.cookies.count,
-                signedInEmail: signed,
-                matchesCodexEmail: false)
-        } catch OpenAIDashboardFetcher.FetchError.loginRequired {
-            OpenAIDashboardWebViewCache.shared.evict(websiteDataStore: persistent)
-            logger("Selected \(candidate.label) but dashboard still requires login.")
-            throw ImportError.dashboardStillRequiresLogin
-        } catch {
-            OpenAIDashboardWebViewCache.shared.evict(websiteDataStore: persistent)
-            throw error
-        }
+        let store = OpenAIDashboardWebsiteDataStore.store(forAccountEmail: targetEmail, scope: cacheScope)
+        return try await self.commitPersistentCookieSession(
+            candidate: candidate,
+            targetEmail: targetEmail,
+            storeKey: store.identifier?.uuidString ?? "webkit-default",
+            deadline: deadline,
+            actions: PersistentCookieSessionActions(
+                clearExisting: { try await self.clearChatGPTCookies(in: store, deadline: deadline) },
+                writeCandidate: { try await self.setCookies(candidate.cookies, into: store, deadline: deadline) },
+                probeSignedInEmail: {
+                    try await OpenAIDashboardFetcher().probeUsagePage(
+                        websiteDataStore: store,
+                        logger: logger,
+                        timeout: Self.remainingTimeout(until: deadline, cappedAt: 20),
+                        preserveLoadedPageForReuse: true).signedInEmail
+                },
+                evictWebView: { OpenAIDashboardWebViewCache.shared.evict(websiteDataStore: store) }),
+            logger: logger)
     }
 
     // MARK: - Candidates
@@ -893,7 +784,7 @@ public struct OpenAIDashboardBrowserCookieImporter {
         cookies.map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
     }
 
-    private struct Candidate {
+    struct Candidate {
         let label: String
         let cookies: [HTTPCookie]
     }
@@ -905,12 +796,16 @@ public struct OpenAIDashboardBrowserCookieImporter {
         accountEmail: String,
         cacheScope: CookieHeaderCache.Scope?,
         deadline: Date?,
-        logger: (String) -> Void) async throws
+        logger: @escaping (String) -> Void) async throws
     {
         let store = OpenAIDashboardWebsiteDataStore.store(forAccountEmail: accountEmail, scope: cacheScope)
-        try await self.clearChatGPTCookies(in: store, deadline: deadline)
-        try await self.setCookies(candidate.cookies, into: store, deadline: deadline)
-        logger("Persisted cookies for \(accountEmail) (source=\(candidate.label))")
+        try await Self.withPersistentCookieTransaction(
+            key: store.identifier?.uuidString ?? "webkit-default", deadline: deadline)
+        {
+            try await self.clearChatGPTCookies(in: store, deadline: deadline)
+            try await self.setCookies(candidate.cookies, into: store, deadline: deadline)
+            logger("Persisted cookies for \(accountEmail) (source=\(candidate.label))")
+        }
     }
 
     private func clearChatGPTCookies(in store: WKWebsiteDataStore, deadline: Date?) async throws {
@@ -962,70 +857,7 @@ public struct OpenAIDashboardBrowserCookieImporter {
         if parts.isEmpty { return "no key cookies detected" }
         return parts.joined(separator: ", ")
     }
-}
-#else
-import Foundation
-
-@MainActor
-public struct OpenAIDashboardBrowserCookieImporter {
-    public struct FoundAccount: Sendable, Hashable {
-        public let sourceLabel: String
-        public let email: String
-
-        public init(sourceLabel: String, email: String) {
-            self.sourceLabel = sourceLabel
-            self.email = email
-        }
-    }
-
-    public enum ImportError: LocalizedError {
-        case noCookiesFound
-        case browserAccessDenied(details: String)
-        case browserCookieLoadTimedOut(details: String)
-        case dashboardStillRequiresLogin
-        case noMatchingAccount(found: [FoundAccount])
-        case manualCookieHeaderInvalid
-
-        public var errorDescription: String? {
-            switch self {
-            case .noCookiesFound:
-                return "No browser cookies found."
-            case let .browserAccessDenied(details):
-                return "Browser cookie access denied. \(details)"
-            case let .browserCookieLoadTimedOut(details):
-                return "Browser cookie loading timed out. \(details)"
-            case .dashboardStillRequiresLogin:
-                return "Browser cookies imported, but dashboard still requires login."
-            case let .noMatchingAccount(found):
-                if found.isEmpty { return "No matching OpenAI web session found in browsers." }
-                let display = found
-                    .sorted { lhs, rhs in
-                        if lhs.sourceLabel == rhs.sourceLabel { return lhs.email < rhs.email }
-                        return lhs.sourceLabel < rhs.sourceLabel
-                    }
-                    .map { "\($0.sourceLabel)=\($0.email)" }
-                    .joined(separator: ", ")
-                return "OpenAI web session does not match Codex account. Found: \(display)."
-            case .manualCookieHeaderInvalid:
-                return "Manual cookie header is missing a valid OpenAI session cookie."
-            }
-        }
-    }
-
-    public struct ImportResult: Sendable {
-        public let sourceLabel: String
-        public let cookieCount: Int
-        public let signedInEmail: String?
-        public let matchesCodexEmail: Bool
-
-        public init(sourceLabel: String, cookieCount: Int, signedInEmail: String?, matchesCodexEmail: Bool) {
-            self.sourceLabel = sourceLabel
-            self.cookieCount = cookieCount
-            self.signedInEmail = signedInEmail
-            self.matchesCodexEmail = matchesCodexEmail
-        }
-    }
-
+    #else
     public init() {}
 
     public func importBestCookies(
@@ -1049,5 +881,5 @@ public struct OpenAIDashboardBrowserCookieImporter {
     {
         throw ImportError.browserAccessDenied(details: "OpenAI web cookie import is only supported on macOS.")
     }
+    #endif
 }
-#endif

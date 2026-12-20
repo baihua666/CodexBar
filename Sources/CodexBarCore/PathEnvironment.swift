@@ -54,6 +54,7 @@ public enum BinaryLocator {
     /// Test-only override so parallel Gemini suites can point at fake binaries
     /// without mutating process-wide `GEMINI_CLI_PATH`.
     @TaskLocal public static var geminiBinaryPathOverrideForTesting: String?
+    @TaskLocal static var codexBinaryResolverOverrideForTesting: (@Sendable ([String: String]) -> String?)?
 
     public static func resolveClaudeBinary(
         env: [String: String] = ProcessInfo.processInfo.environment,
@@ -72,7 +73,14 @@ public enum BinaryLocator {
             loginPATH: loginPATH,
             commandV: commandV,
             aliasResolver: aliasResolver,
-            wellKnownPaths: self.claudeWellKnownPaths(home: home),
+            wellKnownPaths: [
+                "\(home)/.local/bin/claude",
+                "\(home)/.claude/local/claude", // claude migrate-installer
+                "\(home)/.claude/bin/claude",
+                "/opt/homebrew/bin/claude",
+                "/usr/local/bin/claude",
+                "/Applications/cmux.app/Contents/Resources/bin/claude",
+            ],
             fileManager: fileManager,
             home: home)
     }
@@ -93,28 +101,13 @@ public enum BinaryLocator {
             loginPATH: loginPATH,
             commandV: commandV,
             aliasResolver: aliasResolver,
-            wellKnownPaths: [
-                "\(home)/.local/bin/arkcli",
-                "/opt/homebrew/bin/arkcli",
-                "/usr/local/bin/arkcli",
-            ],
+            wellKnownPaths: self.standardInstallPaths("arkcli", home: home),
             fileManager: fileManager,
             home: home)
     }
 
-    /// Well-known installation paths for the Claude CLI binary.
-    /// Covers Anthropic's native installer (`~/.local/bin`), the `claude migrate-installer`
-    /// self-updating location (`~/.claude/local`), the legacy per-user installer
-    /// (`~/.claude/bin`), Homebrew, and the macOS Terminal installer (cmux.app).
-    static func claudeWellKnownPaths(home: String) -> [String] {
-        [
-            "\(home)/.local/bin/claude",
-            "\(home)/.claude/local/claude",
-            "\(home)/.claude/bin/claude",
-            "/opt/homebrew/bin/claude",
-            "/usr/local/bin/claude",
-            "/Applications/cmux.app/Contents/Resources/bin/claude",
-        ]
+    private static func standardInstallPaths(_ tool: String, home: String) -> [String] {
+        ["\(home)/.local/bin/\(tool)", "/opt/homebrew/bin/\(tool)", "/usr/local/bin/\(tool)"]
     }
 
     public static func resolveAntigravityBinary(
@@ -126,20 +119,25 @@ public enum BinaryLocator {
         fileManager: FileManager = .default,
         home: String = NSHomeDirectory()) -> String?
     {
-        self.resolveBinary(
+        // Background refreshes must not discover and launch another agy when
+        // an explicit override disables the configured CLI source.
+        if let override = env["ANTIGRAVITY_CLI_PATH"] {
+            return fileManager.isExecutableProgram(atPath: override) ? override : nil
+        }
+        let bundledPaths = [
+            "/Applications/Gemini.app/Contents/Helpers/agy",
+            "\(home)/Applications/Gemini.app/Contents/Helpers/agy",
+        ]
+        return self.resolveBinary(
             name: "agy",
             overrideKey: "ANTIGRAVITY_CLI_PATH",
             env: env,
             loginPATH: loginPATH,
             commandV: commandV,
             aliasResolver: aliasResolver,
-            wellKnownPaths: [
-                "\(home)/.local/bin/agy",
-                "/opt/homebrew/bin/agy",
-                "/usr/local/bin/agy",
-            ],
+            wellKnownPaths: self.standardInstallPaths("agy", home: home),
             fileManager: fileManager,
-            home: home)
+            home: home) ?? bundledPaths.first(where: fileManager.isExecutableProgram)
     }
 
     public static func resolveCodexBinary(
@@ -148,12 +146,15 @@ public enum BinaryLocator {
         commandV: (String, String?, TimeInterval, FileManager) -> String? = ShellCommandLocator.commandV,
         aliasResolver: (String, String?, TimeInterval, FileManager, String) -> String? = ShellCommandLocator
             .resolveAlias,
-        launchCandidateFilter: (String, FileManager) -> Bool = CodexLaunchPreflight.isLaunchCandidateAllowed,
+        launchCandidateFilter: ((String, FileManager) -> Bool)? = nil,
         fileManager: FileManager = .default,
         home: String = NSHomeDirectory()) -> String?
     {
+        if let resolver = self.codexBinaryResolverOverrideForTesting { return resolver(env) }
         // Provider-specific by design: This named resolver supplies Codex's actual CLI executable name.
-        self.resolveBinary(
+        var launchEnvironment = env
+        launchEnvironment["PATH"] = PathBuilder.effectivePATH(purposes: [.nodeTooling], env: env, loginPATH: loginPATH)
+        return self.resolveBinary(
             name: "codex",
             overrideKey: "CODEX_CLI_PATH",
             env: env,
@@ -161,7 +162,10 @@ public enum BinaryLocator {
             commandV: commandV,
             aliasResolver: aliasResolver,
             wellKnownPaths: self.codexWellKnownPaths(home: home),
-            launchCandidateFilter: launchCandidateFilter,
+            launchCandidateFilter: launchCandidateFilter ?? { path, manager in
+                CodexLaunchPreflight.isLaunchCandidateAllowed(
+                    path: path, fileManager: manager, environment: launchEnvironment)
+            },
             fileManager: fileManager,
             home: home)
     }
@@ -176,8 +180,10 @@ public enum BinaryLocator {
             "/opt/homebrew/bin/codex",
             "/usr/local/bin/codex",
             "\(home)/Applications/ChatGPT.app/Contents/Resources/codex",
+            "\(home)/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex",
             "\(home)/Applications/Codex.app/Contents/Resources/codex",
             "/Applications/ChatGPT.app/Contents/Resources/codex",
+            "/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex",
             "/Applications/Codex.app/Contents/Resources/codex",
         ]
         #else
@@ -195,7 +201,7 @@ public enum BinaryLocator {
         home: String = NSHomeDirectory()) -> String?
     {
         if let override = self.geminiBinaryPathOverrideForTesting,
-           fileManager.isExecutableFile(atPath: override)
+           fileManager.isExecutableProgram(atPath: override)
         {
             return override
         }
@@ -228,7 +234,12 @@ public enum BinaryLocator {
             loginPATH: loginPATH,
             commandV: commandV,
             aliasResolver: aliasResolver,
-            wellKnownPaths: self.grokWellKnownPaths(home: home),
+            wellKnownPaths: [
+                "\(home)/.grok/bin/grok",
+                "\(home)/.local/bin/grok",
+                "/usr/local/bin/grok",
+                "/opt/homebrew/bin/grok",
+            ],
             fileManager: fileManager,
             home: home)
     }
@@ -250,30 +261,14 @@ public enum BinaryLocator {
             loginPATH: loginPATH,
             commandV: commandV,
             aliasResolver: aliasResolver,
-            wellKnownPaths: self.ampWellKnownPaths(home: home),
+            wellKnownPaths: [
+                "\(home)/.local/bin/amp",
+                "\(home)/.amp/bin/amp",
+                "/opt/homebrew/bin/amp",
+                "/usr/local/bin/amp",
+            ],
             fileManager: fileManager,
             home: home)
-    }
-
-    static func ampWellKnownPaths(home: String) -> [String] {
-        [
-            "\(home)/.local/bin/amp",
-            "\(home)/.amp/bin/amp",
-            "/opt/homebrew/bin/amp",
-            "/usr/local/bin/amp",
-        ]
-    }
-
-    /// Well-known install locations for the Grok Build CLI binary.
-    /// Covers the installer's default (`~/.grok/bin/grok`) and the symlinks it sometimes
-    /// creates into `~/.local/bin` and `/usr/local/bin`.
-    static func grokWellKnownPaths(home: String) -> [String] {
-        [
-            "\(home)/.grok/bin/grok",
-            "\(home)/.local/bin/grok",
-            "/usr/local/bin/grok",
-            "/opt/homebrew/bin/grok",
-        ]
     }
 
     public static func resolveAWSBinary(
@@ -292,19 +287,13 @@ public enum BinaryLocator {
             loginPATH: loginPATH,
             commandV: commandV,
             aliasResolver: aliasResolver,
-            wellKnownPaths: self.awsWellKnownPaths(home: home),
+            wellKnownPaths: [
+                "/opt/homebrew/bin/aws",
+                "/usr/local/bin/aws",
+                "\(home)/.local/bin/aws",
+            ],
             fileManager: fileManager,
             home: home)
-    }
-
-    /// Well-known install locations for the AWS CLI v2 (`aws`).
-    /// Covers Homebrew (Apple Silicon + Intel) and the per-user pip/uv install path.
-    static func awsWellKnownPaths(home: String) -> [String] {
-        [
-            "/opt/homebrew/bin/aws",
-            "/usr/local/bin/aws",
-            "\(home)/.local/bin/aws",
-        ]
     }
 
     public static func resolveAuggieBinary(
@@ -343,11 +332,7 @@ public enum BinaryLocator {
             loginPATH: loginPATH,
             commandV: commandV,
             aliasResolver: aliasResolver,
-            wellKnownPaths: [
-                "\(home)/.local/bin/kiro-cli",
-                "/opt/homebrew/bin/kiro-cli",
-                "/usr/local/bin/kiro-cli",
-            ],
+            wellKnownPaths: self.standardInstallPaths("kiro-cli", home: home),
             fileManager: fileManager,
             home: home)
     }
@@ -366,89 +351,50 @@ public enum BinaryLocator {
         home: String) -> String?
     {
         // swiftlint:enable function_parameter_count
-        // 1) Explicit override
-        if let override = env[overrideKey], fileManager.isExecutableFile(atPath: override) {
+        // Explicit overrides bypass the implicit launch filter.
+        if let override = env[overrideKey], fileManager.isExecutableProgram(atPath: override) {
             return override
         }
 
-        // 2) Login-shell PATH (captured once per launch)
-        if let loginPATH,
-           let pathHit = self.find(
-               name,
-               in: loginPATH,
-               fileManager: fileManager,
-               launchCandidateFilter: launchCandidateFilter)
-        {
-            return pathHit
+        func search(_ directories: [String]) -> String? {
+            self.find(name, in: directories, fileManager: fileManager, launchCandidateFilter: launchCandidateFilter)
         }
 
-        // 3) Existing PATH
-        if let existingPATH = env["PATH"],
-           let pathHit = self.find(
-               name,
-               in: existingPATH.split(separator: ":").map(String.init),
-               fileManager: fileManager,
-               launchCandidateFilter: launchCandidateFilter)
-        {
-            return pathHit
+        func allowed(_ path: String) -> Bool {
+            fileManager.isExecutableProgram(atPath: path) && launchCandidateFilter(path, fileManager)
         }
 
-        // 4) Well-known installation paths (e.g. Homebrew, cmux.app bundle, ~/.claude/bin).
-        // Prefer these before shell probing to avoid running interactive shell init for common installs.
-        // Skip candidates the PATH sweeps already probed; Homebrew dirs can appear in both lists,
-        // and the launch preflight must not assess the same binary twice.
-        var probed = Set<String>()
-        for dir in (loginPATH ?? []) + (env["PATH"]?.split(separator: ":").map(String.init) ?? [])
-            where !dir.isEmpty
-        {
-            probed.insert("\(dir.hasSuffix("/") ? String(dir.dropLast()) : dir)/\(name)")
+        // Prefer installed binaries to running interactive shell init.
+        if let hit = loginPATH.flatMap(search) { return hit }
+        if let path = env["PATH"], let hit = search(path.split(separator: ":").map(String.init)) { return hit }
+        // Avoid repeating launch preflight for Homebrew binaries already checked via PATH.
+        let directories = (loginPATH ?? []) + (env["PATH"]?.split(separator: ":").map(String.init) ?? [])
+        let probed = Set(PathBuilder.searchDirectories(directories).map { directory in
+            "\(directory.hasSuffix("/") ? String(directory.dropLast()) : directory)/\(name)"
+        })
+        if let hit = wellKnownPaths.first(where: { !probed.contains($0) && allowed($0) }) { return hit }
+        if let hit = commandV(name, env["SHELL"], 2, fileManager), allowed(hit) { return hit }
+        if let alias = aliasResolver(name, env["SHELL"], 2, fileManager, home), alias.hasPrefix("/"), allowed(alias) {
+            return alias
         }
-        for candidate in wellKnownPaths
-            where !probed.contains(candidate)
-            && fileManager.isExecutableFile(atPath: candidate) && launchCandidateFilter(candidate, fileManager)
-        {
-            return candidate
-        }
-
-        // 5) Interactive login shell lookup (captures nvm/fnm/mise paths from .zshrc/.bashrc)
-        if let shellHit = commandV(name, env["SHELL"], 2.0, fileManager),
-           fileManager.isExecutableFile(atPath: shellHit),
-           launchCandidateFilter(shellHit, fileManager)
-        {
-            return shellHit
-        }
-
-        // 5b) Alias fallback (login shell); only attempt after all standard lookups fail.
-        if let aliasHit = aliasResolver(name, env["SHELL"], 2.0, fileManager, home),
-           fileManager.isExecutableFile(atPath: aliasHit),
-           launchCandidateFilter(aliasHit, fileManager)
-        {
-            return aliasHit
-        }
-
-        // 6) Minimal fallback
-        let fallback = ["/usr/bin", "/bin", "/usr/sbin", "/sbin"]
-        if let pathHit = self.find(
-            name,
-            in: fallback,
-            fileManager: fileManager,
-            launchCandidateFilter: launchCandidateFilter)
-        {
-            return pathHit
-        }
-
-        return nil
+        return search(PathBuilder.fallbackDirectories)
     }
 
-    private static func find(
+    static func find(
         _ binary: String,
         in paths: [String],
         fileManager: FileManager,
         launchCandidateFilter: (String, FileManager) -> Bool = { _, _ in true }) -> String?
     {
-        for path in paths where !path.isEmpty {
+        if binary.contains("/") {
+            let path = URL(fileURLWithPath: binary).standardizedFileURL.path
+            return fileManager.isExecutableProgram(atPath: path) && launchCandidateFilter(path, fileManager)
+                ? path : nil
+        }
+        guard !binary.isEmpty else { return nil }
+        for path in PathBuilder.searchDirectories(paths) {
             let candidate = "\(path.hasSuffix("/") ? String(path.dropLast()) : path)/\(binary)"
-            if fileManager.isExecutableFile(atPath: candidate), launchCandidateFilter(candidate, fileManager) {
+            if fileManager.isExecutableProgram(atPath: candidate), launchCandidateFilter(candidate, fileManager) {
                 return candidate
             }
         }
@@ -462,15 +408,24 @@ public enum CodexLaunchPreflight {
         let exitStatus: Int32
     }
 
-    public static func isLaunchCandidateAllowed(path: String, fileManager: FileManager = .default) -> Bool {
+    public static func isLaunchCandidateAllowed(
+        path: String,
+        fileManager: FileManager = .default,
+        environment: [String: String] = ProcessInfo.processInfo.environment) -> Bool
+    {
         #if os(macOS)
         self.isLaunchCandidateAllowed(
             path: path,
             fileManager: fileManager,
             hasExtendedAttribute: self.hasExtendedAttribute,
-            spctlAssessment: { self.spctlAssessment(path: $0) },
+            spctlAssessment: { self.memoizedSpctlAssessment(path: $0) },
             appSignatureIsTrusted: self.isExpectedOpenAIAppSignature,
-            isMachOExecutable: self.isMachOExecutable)
+            isMachOExecutable: self.isMachOExecutable,
+            npmExecutableResolver: { path, manager in
+                self.npmNativeExecutable(for: path, fileManager: manager) { wrapper in
+                    self.nodePackageResolution(wrapper: wrapper, environment: environment, fileManager: manager)
+                }
+            })
         #else
         _ = path
         _ = fileManager
@@ -487,7 +442,8 @@ public enum CodexLaunchPreflight {
         hasExtendedAttribute: (String, String) -> Bool,
         spctlAssessment: (String) -> GatekeeperAssessment?,
         appSignatureIsTrusted: (String) -> Bool,
-        isMachOExecutable: (String) -> Bool) -> Bool
+        isMachOExecutable: (String) -> Bool,
+        npmExecutableResolver: (String, FileManager) -> String? = { _, _ in nil }) -> Bool
     {
         let realPath = URL(fileURLWithPath: path).resolvingSymlinksInPath().path
         let sourceAppBundlePath = self.containingAppBundlePath(for: path)
@@ -500,17 +456,20 @@ public enum CodexLaunchPreflight {
         } else {
             appBundlePath = resolvedAppBundlePath
         }
-        let appBundlePaths = [sourceAppBundlePath, appBundlePath].compactMap(\.self)
-        let pathsToCheck = [path, realPath] + appBundlePaths + self
-            .nativeCodexExecutableCandidates(
-                for: realPath,
-                fileManager: fileManager)
-
-        for candidate in Set(pathsToCheck) where hasExtendedAttribute(candidate, "com.apple.malware") {
-            return false
+        var pathsToCheck = [path, realPath] + [sourceAppBundlePath, appBundlePath].compactMap(\.self)
+        // An executable npm launcher with a missing payload must not shadow a working bundled CLI.
+        if realPath.hasSuffix("/node_modules/@openai/codex/bin/codex.js") {
+            guard let native = npmExecutableResolver(realPath, fileManager) else {
+                CodexBarLog.logger(LogCategories.subprocess).warning(
+                    "Skipping npm Codex launcher: native payload unavailable. Reinstall @openai/codex to repair it.")
+                return false
+            }
+            pathsToCheck.append(native)
         }
 
-        let hasQuarantine = Set(pathsToCheck).contains { hasExtendedAttribute($0, "com.apple.quarantine") }
+        let uniquePaths = Set(pathsToCheck)
+        if uniquePaths.contains(where: { hasExtendedAttribute($0, "com.apple.malware") }) { return false }
+        let hasQuarantine = uniquePaths.contains { hasExtendedAttribute($0, "com.apple.quarantine") }
         if let appBundlePath {
             guard appSignatureIsTrusted(appBundlePath),
                   let assessment = spctlAssessment(appBundlePath),
@@ -523,11 +482,7 @@ public enum CodexLaunchPreflight {
             return true
         }
 
-        guard let native = pathsToCheck.first(where: isMachOExecutable) else {
-            return !hasQuarantine
-        }
-
-        guard let assessment = spctlAssessment(native)
+        guard let native = pathsToCheck.first(where: isMachOExecutable), let assessment = spctlAssessment(native)
         else {
             return !hasQuarantine
         }
@@ -535,7 +490,7 @@ public enum CodexLaunchPreflight {
         return !self.isExplicitlyBlockedAssessment(assessment.output, path: native)
     }
 
-    private static func containingAppBundlePath(for path: String) -> String? {
+    static func containingAppBundlePath(for path: String) -> String? {
         var candidate = URL(fileURLWithPath: path).standardizedFileURL
         while candidate.path != "/" {
             if candidate.pathExtension.caseInsensitiveCompare("app") == .orderedSame {
@@ -548,42 +503,74 @@ public enum CodexLaunchPreflight {
         return nil
     }
 
-    private static func nativeCodexExecutableCandidates(for path: String, fileManager: FileManager) -> [String] {
-        let url = URL(fileURLWithPath: path)
-        guard url.lastPathComponent == "codex.js" else { return [] }
-
-        let packageRoot = url.deletingLastPathComponent().deletingLastPathComponent()
-        return self.npmNativeCodexCandidates(packageRoot: packageRoot)
-            .map(\.path)
-            .filter { fileManager.isExecutableFile(atPath: $0) }
+    struct NodePackageResolution: Decodable {
+        let architecture: String
+        let packageRoot: String?
     }
 
-    private static func npmNativeCodexCandidates(packageRoot: URL) -> [URL] {
-        guard let target = self.darwinCodexTarget else { return [] }
-        let optionalPackage = packageRoot
-            .appendingPathComponent("node_modules")
-            .appendingPathComponent("@openai")
-            .appendingPathComponent(target.packageName)
+    /// Resolve metadata with the same Node interpreter as the launcher, without evaluating codex.js.
+    static func nodePackageResolution(
+        wrapper: String,
+        environment: [String: String],
+        fileManager: FileManager) -> NodePackageResolution?
+    {
+        // The shared finder matches the child's absolute-only PATH; reject preload hooks before starting Node.
+        let paths = (environment["PATH"] ?? "/usr/bin:/bin")
+            .split(separator: ":").map(String.init)
+        guard environment["NODE_OPTIONS", default: ""].isEmpty,
+              let node = BinaryLocator.find("node", in: paths, fileManager: fileManager)
+        else { return nil }
+        let script = #"""
+        const {createRequire} = require('node:module');
+        const path = require('node:path');
+        const architecture = process.arch;
+        if (!['arm64', 'x64'].includes(architecture)) process.exit(1);
+        let packageRoot = null;
+        try {
+          packageRoot = path.dirname(createRequire(process.argv[1]).resolve(
+            '@openai/codex-darwin-' + architecture + '/package.json'));
+        } catch {}
+        process.stdout.write(JSON.stringify({architecture, packageRoot}));
+        """#
+        guard let data = ShellCommandLocator.runShellCommand(
+            shell: node, arguments: ["-e", script, wrapper], timeout: 2, environment: environment)
+        else { return nil }
+        return try? JSONDecoder().decode(NodePackageResolution.self, from: data)
+    }
 
-        return [
-            optionalPackage,
-            packageRoot,
-        ].map {
-            $0.appendingPathComponent("vendor")
-                .appendingPathComponent(target.triple)
-                .appendingPathComponent("codex")
-                .appendingPathComponent("codex")
+    static func npmNativeExecutable(
+        for wrapper: String,
+        fileManager: FileManager,
+        resolveNode: (String) -> NodePackageResolution?) -> String?
+    {
+        guard let data = fileManager.contents(atPath: wrapper), data.count <= 128 * 1024,
+              let source = String(data: data, encoding: .utf8),
+              let node = resolveNode(wrapper)
+        else { return nil }
+        let triple: String
+        switch node.architecture {
+        case "arm64": triple = "aarch64-apple-darwin"
+        case "x64": triple = "x86_64-apple-darwin"
+        default: return nil
         }
-    }
-
-    private static var darwinCodexTarget: (packageName: String, triple: String)? {
-        #if arch(arm64)
-        ("codex-darwin-arm64", "aarch64-apple-darwin")
-        #elseif arch(x86_64)
-        ("codex-darwin-x64", "x86_64-apple-darwin")
-        #else
-        nil
-        #endif
+        let legacyDirectory = "codex"
+        let directories: [String]
+        if source.range(of: #"targetTriple,\s*["']bin["']"#, options: .regularExpression) != nil {
+            directories = source.contains("const legacyPath = legacyBinaryPath(vendorRoot);")
+                ? ["bin", legacyDirectory] : ["bin"]
+        } else if source.range(of: #"path\.join\(archRoot,\s*["']codex["']"#, options: .regularExpression) != nil {
+            directories = [legacyDirectory]
+        } else {
+            // An unknown launcher layout is not evidence that another payload will be executed.
+            return nil
+        }
+        let root = node.packageRoot.map { URL(fileURLWithPath: $0) }
+            ?? URL(fileURLWithPath: wrapper).deletingLastPathComponent().deletingLastPathComponent()
+        // npm selects by existence, so an unusable current payload must not fall through to a legacy copy.
+        guard let native = directories.lazy.map({ root.appendingPathComponent("vendor/\(triple)/\($0)/codex").path })
+            .first(where: { fileManager.fileExists(atPath: $0) })
+        else { return nil }
+        return fileManager.isExecutableProgram(atPath: native) ? native : nil
     }
 
     private static func hasExtendedAttribute(path: String, name: String) -> Bool {
@@ -608,7 +595,19 @@ public enum CodexLaunchPreflight {
             bytes == [0xCA, 0xFE, 0xBA, 0xBF]
     }
 
-    private static func spctlAssessment(path: String, timeout: TimeInterval = 5.0) -> GatekeeperAssessment? {
+    /// The launch environment selects the npm payload on every lookup; spctl receives only that file.
+    /// Cache its identity, never the wrapper's environment-dependent launch decision.
+    private static func memoizedSpctlAssessment(path: String) -> GatekeeperAssessment? {
+        AssessmentMemo.shared.assessment(
+            path: path,
+            isDefinitive: { self.isDefinitiveAssessment($0.output, path: path) },
+            assess: { self.spctlAssessment(path: $0) })
+    }
+
+    @TaskLocal static var spctlAssessmentOverrideForTesting: (@Sendable (String) -> GatekeeperAssessment?)?
+
+    private static func spctlAssessment(path: String) -> GatekeeperAssessment? {
+        if let assess = self.spctlAssessmentOverrideForTesting { return assess(path) }
         let spctlPath = "/usr/sbin/spctl"
         guard FileManager.default.isExecutableFile(atPath: spctlPath) else { return nil }
 
@@ -629,7 +628,7 @@ public enum CodexLaunchPreflight {
             return nil
         }
 
-        if finished.wait(timeout: .now() + timeout) != .success {
+        if finished.wait(timeout: .now() + 5.0) != .success {
             process.terminate()
             return nil
         }
@@ -675,10 +674,20 @@ public enum CodexLaunchPreflight {
             .localizedCaseInsensitiveCompare("accepted") == .orderedSame
     }
 
+    /// A verdict worth remembering; `spctl` errors (for example `syspolicyd` unavailable) are neither.
+    static func isDefinitiveAssessment(_ assessment: String, path: String) -> Bool {
+        guard let verdict = self.assessmentDiagnosticText(assessment, path: path)
+            .split(whereSeparator: \.isNewline)
+            .first?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        else { return false }
+        return verdict.hasPrefix("accepted") || verdict.hasPrefix("rejected")
+    }
+
     private static func isExplicitlyBlockedAssessment(_ assessment: String, path: String) -> Bool {
         let lower = self.assessmentDiagnosticText(assessment, path: path).lowercased()
         if lower.contains("denied") ||
-            lower.contains("cssmerr_tp_cert_revoked") ||
             lower.contains("revoked") ||
             lower.contains("malware") ||
             lower.contains("quarantine")
@@ -714,27 +723,11 @@ public enum CodexLaunchPreflight {
 
 public enum ShellCommandLocator {
     #if canImport(Darwin)
-    private static let shellSpawnFlags = Int16(POSIX_SPAWN_SETSID | POSIX_SPAWN_CLOEXEC_DEFAULT)
+    static let shellSpawnFlags = Int16(POSIX_SPAWN_SETSID | POSIX_SPAWN_CLOEXEC_DEFAULT)
     #else
-    private static let shellSpawnFlags: Int16 = 0x80 // glibc/musl POSIX_SPAWN_SETSID.
+    static let shellSpawnFlags: Int16 = 0x80 // glibc/musl POSIX_SPAWN_SETSID.
     #endif
     private static let shellSpawnLock = NSLock()
-
-    static func test_runShellCommand(
-        shell: String,
-        arguments: [String],
-        timeout: TimeInterval) -> Data?
-    {
-        self.runShellCommand(shell: shell, arguments: arguments, timeout: timeout)
-    }
-
-    static func test_makeCloseOnExecPipe() -> (read: Int32, write: Int32)? {
-        self.makeCloseOnExecPipe()
-    }
-
-    static var test_shellSpawnFlags: Int16 {
-        self.shellSpawnFlags
-    }
 
     public static func commandV(
         _ tool: String,
@@ -742,19 +735,12 @@ public enum ShellCommandLocator {
         _ timeout: TimeInterval,
         _ fileManager: FileManager) -> String?
     {
-        let text = self.runShellCapture(shell, timeout, "command -v \(tool)")?
+        self.runShellCapture(shell, timeout, "command -v \(tool)")?
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let text, !text.isEmpty else { return nil }
-
-        let lines = text.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-        for line in lines.reversed() where line.hasPrefix("/") {
-            let path = line
-            if fileManager.isExecutableFile(atPath: path) {
-                return path
-            }
-        }
-
-        return nil
+            .split(separator: "\n")
+            .reversed()
+            .lazy.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first { $0.hasPrefix("/") && fileManager.isExecutableProgram(atPath: $0) }
     }
 
     public static func resolveAlias(
@@ -774,7 +760,7 @@ public enum ShellCommandLocator {
 
         for line in lines {
             if let path = self.extractPathCandidate(line: line, tool: tool, home: home),
-               fileManager.isExecutableFile(atPath: path)
+               fileManager.isExecutableProgram(atPath: path)
             {
                 return path
             }
@@ -783,43 +769,7 @@ public enum ShellCommandLocator {
         return nil
     }
 
-    /// Thread-safe buffer for collecting pipe output from a readability handler.
-    private final class CapturedData: @unchecked Sendable {
-        private let lock = NSLock()
-        private var data = Data()
-
-        func append(_ other: Data) {
-            self.lock.lock()
-            self.data.append(other)
-            self.lock.unlock()
-        }
-
-        func drain() -> Data {
-            self.lock.lock()
-            let result = self.data
-            self.lock.unlock()
-            return result
-        }
-    }
-
-    /// Idempotent one-shot flag — `fire()` returns true exactly once.
-    /// Used to make `DispatchGroup.leave()` safe to attempt from multiple paths.
-    private final class OnceFlag: @unchecked Sendable {
-        private let lock = NSLock()
-        private var fired = false
-
-        func fire() -> Bool {
-            self.lock.lock()
-            defer { self.lock.unlock() }
-            if self.fired {
-                return false
-            }
-            self.fired = true
-            return true
-        }
-    }
-
-    private static func makeCloseOnExecPipe() -> (read: Int32, write: Int32)? {
+    static func makeCloseOnExecPipe() -> (read: Int32, write: Int32)? {
         var fds: (read: Int32, write: Int32) = (-1, -1)
         #if os(Linux)
         // Glibc and Musl export pipe2, but their Swift modules do not consistently declare it.
@@ -843,17 +793,19 @@ public enum ShellCommandLocator {
         return fds
     }
 
-    // swiftlint:disable cyclomatic_complexity
     /// Runs a shell command, draining both stdout and stderr concurrently so that
     /// verbose shell init scripts (oh-my-zsh, nvm, pyenv, etc.) cannot deadlock on
     /// a full pipe buffer.  The child is launched via `posix_spawn` with
     /// `POSIX_SPAWN_SETSID` so it cannot take ownership of the caller's controlling
     /// terminal. The new session also makes the child its own process-group leader;
     /// cleanup tracks both that group and helpers retaining the command's output pipes.
-    fileprivate static func runShellCommand(
+    static func runShellCommand(
         shell: String,
         arguments: [String],
-        timeout: TimeInterval) -> Data?
+        timeout: TimeInterval,
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        now: () -> Date = Date.init,
+        poll: () -> Void = { usleep(10000) }) -> Data?
     {
         // Darwin needs a lock around raw descriptor creation, close-on-exec flagging,
         // and spawn. Linux creates close-on-exec descriptors atomically with pipe2.
@@ -918,35 +870,14 @@ public enum ShellCommandLocator {
             return nil
         }
 
-        // Build argv (argv[0] is conventionally the executable path).
-        var cArgs: [UnsafeMutablePointer<CChar>?] = []
-        cArgs.append(strdup(shell))
-        for arg in arguments {
-            cArgs.append(strdup(arg))
-        }
-        cArgs.append(nil)
-        defer {
-            for p in cArgs {
-                if let p {
-                    free(p)
-                }
-            }
-        }
+        // posix_spawn expects null-terminated argument and environment vectors.
+        let cArgs: [UnsafeMutablePointer<CChar>?] = ([shell] + arguments).map { strdup($0) } + [nil]
+        defer { cArgs.forEach { free($0) } }
 
-        // Inherit the parent environment.  Build a NULL-terminated `KEY=VALUE`
-        // array since `extern char **environ` isn't directly visible from Swift.
-        var cEnv: [UnsafeMutablePointer<CChar>?] = []
-        for (key, value) in ProcessInfo.processInfo.environment {
-            cEnv.append(strdup("\(key)=\(value)"))
-        }
-        cEnv.append(nil)
-        defer {
-            for p in cEnv {
-                if let p {
-                    free(p)
-                }
-            }
-        }
+        var environment = environment
+        environment["PATH"] = PathBuilder.effectivePATH(purposes: [.tty], env: environment, loginPATH: nil)
+        let cEnv: [UnsafeMutablePointer<CChar>?] = environment.map { strdup("\($0.key)=\($0.value)") } + [nil]
+        defer { cEnv.forEach { free($0) } }
 
         var pid: pid_t = 0
         let spawnResult = shell.withCString { execPath in
@@ -965,88 +896,42 @@ public enum ShellCommandLocator {
             return nil
         }
 
-        // Track EOF on each pipe so we can wait for full drain instead of sleeping.
-        // The readability handler fires with empty data when every writer end is
-        // closed (i.e. the child *and* any inheriting background helpers are gone).
-        let drainGroup = DispatchGroup()
-        drainGroup.enter()
-        drainGroup.enter()
-        let stdoutDone = OnceFlag()
-        let stderrDone = OnceFlag()
+        // Retain one overflow byte so discovery rejects oversized output instead of parsing a truncated path.
+        let maxOutputBytes = ProcessPipeCapture.defaultMaxBytes
+        let stdoutCapture = ProcessPipeCapture(
+            handle: FileHandle(fileDescriptor: stdoutFds.read, closeOnDealloc: true),
+            maxBytes: maxOutputBytes + 1)
+        let stderrCapture = ProcessPipeCapture(
+            handle: FileHandle(fileDescriptor: stderrFds.read, closeOnDealloc: true),
+            maxBytes: 0)
 
-        let stdoutCollector = CapturedData()
-        let stdoutHandle = FileHandle(fileDescriptor: stdoutFds.read, closeOnDealloc: true)
-        stdoutHandle.readabilityHandler = { handle in
-            let data = handle.availableData
-            if data.isEmpty {
-                handle.readabilityHandler = nil
-                if stdoutDone.fire() {
-                    drainGroup.leave()
-                }
-            } else {
-                stdoutCollector.append(data)
-            }
-        }
-
-        let stderrHandle = FileHandle(fileDescriptor: stderrFds.read, closeOnDealloc: true)
-        stderrHandle.readabilityHandler = { handle in
-            let data = handle.availableData
-            if data.isEmpty {
-                handle.readabilityHandler = nil
-                if stderrDone.fire() {
-                    drainGroup.leave()
-                }
-            }
-        }
-
-        // Adopt the already-spawned session so cleanup can also discover helpers
-        // that escape into a new process group while retaining our output pipes.
-        let process = SpawnedProcessGroup.adopt(
+        // Snapshot pipe identities before the readers can reach EOF and close their descriptors.
+        guard let process = try? SpawnedProcessGroup.adopt(
             pid: pid,
-            outputFileDescriptors: [stdoutFds.read, stderrFds.read])
-        let deadline = Date().addingTimeInterval(timeout)
-        while process.isRunning, Date() < deadline {
-            usleep(10000)
+            outputFileDescriptors: [stdoutFds.read, stderrFds.read]) else { return nil }
+        stdoutCapture.start()
+        stderrCapture.start()
+        defer {
+            stdoutCapture.stop()
+            stderrCapture.stop()
         }
 
-        if process.isRunning {
-            process.terminateSynchronously()
-            stdoutHandle.readabilityHandler = nil
-            stderrHandle.readabilityHandler = nil
-            if stdoutDone.fire() {
-                drainGroup.leave()
-            }
-            if stderrDone.fire() {
-                drainGroup.leave()
-            }
-            return nil
+        let deadline = now().addingTimeInterval(timeout)
+        while process.isRunning, now() < deadline {
+            poll()
         }
 
-        // Normal completion — clean up background children spawned by shell init,
-        // including session-escaped helpers that still hold our output pipes open.
+        // Even after normal exit, shell init helpers may still hold the output pipes open.
+        let timedOut = process.isRunning
         process.terminateSynchronously()
+        guard !timedOut else { return nil }
 
-        // Wait for both pipes to deliver EOF so no buffered bytes are lost.
-        // Bounded so a stuck handler can't hang the caller indefinitely.
-        if drainGroup.wait(timeout: .now() + 0.4) != .success {
-            process.terminateSynchronously(grace: 0)
-        }
-        if drainGroup.wait(timeout: .now() + 0.6) != .success {
-            stdoutHandle.readabilityHandler = nil
-            stderrHandle.readabilityHandler = nil
-            if stdoutDone.fire() {
-                drainGroup.leave()
-            }
-            if stderrDone.fire() {
-                drainGroup.leave()
-            }
-        }
-        return stdoutCollector.drain()
+        let data = stdoutCapture.finishSynchronously(timeout: 1)
+        guard stdoutCapture.reachedEOF, data.count <= maxOutputBytes else { return nil }
+        return data
     }
 
-    // swiftlint:enable cyclomatic_complexity
-
-    private static func runShellCapture(_ shell: String?, _ timeout: TimeInterval, _ command: String) -> String? {
+    fileprivate static func runShellCapture(_ shell: String?, _ timeout: TimeInterval, _ command: String) -> String? {
         let shellPath = (shell?.isEmpty == false) ? shell! : "/bin/zsh"
         let isCI = ["1", "true"].contains(ProcessInfo.processInfo.environment["CI"]?.lowercased())
         // Interactive login shell to pick up PATH mutations from shell init (nvm/fnm/mise).
@@ -1068,19 +953,17 @@ public enum ShellCommandLocator {
             if line.hasPrefix("alias \(tool)=") {
                 let value = line.replacingOccurrences(of: "alias \(tool)=", with: "")
                 if let path = self.extractAliasExpansion(value, home: home),
-                   fileManager.isExecutableFile(atPath: path)
+                   fileManager.isExecutableProgram(atPath: path)
                 {
                     return path
                 }
             }
-            if line.lowercased().contains("aliased to") {
-                if let range = line.range(of: "aliased to") {
-                    let value = line[range.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines)
-                    if let path = self.extractAliasExpansion(String(value), home: home),
-                       fileManager.isExecutableFile(atPath: path)
-                    {
-                        return path
-                    }
+            if let range = line.range(of: "aliased to") {
+                let value = line[range.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines)
+                if let path = self.extractAliasExpansion(value, home: home),
+                   fileManager.isExecutableProgram(atPath: path)
+                {
+                    return path
                 }
             }
         }
@@ -1089,16 +972,14 @@ public enum ShellCommandLocator {
 
     private static func extractAliasExpansion(_ raw: String, home: String) -> String? {
         let trimmed = raw.trimmingCharacters(in: CharacterSet(charactersIn: " \t\"'`"))
-        guard !trimmed.isEmpty else { return nil }
-        let parts = trimmed.split(separator: " ").map(String.init)
-        guard let first = parts.first else { return nil }
-        return self.expandPath(first, home: home)
+        guard let first = trimmed.split(separator: " ", maxSplits: 1).first else { return nil }
+        return self.expandPath(String(first), home: home)
     }
 
     private static func extractPathCandidate(line: String, tool: String, home: String) -> String? {
-        let tokens = line.split(whereSeparator: { $0 == " " || $0 == "\t" }).map(String.init)
+        let tokens = line.split { $0 == " " || $0 == "\t" }
         for token in tokens {
-            let candidate = self.expandPath(token, home: home)
+            let candidate = self.expandPath(String(token), home: home)
             if candidate.hasPrefix("/"),
                URL(fileURLWithPath: candidate).lastPathComponent == tool
             {
@@ -1120,36 +1001,25 @@ public enum ShellCommandLocator {
 }
 
 public enum PathBuilder {
+    fileprivate static let fallbackDirectories = ["/usr/bin", "/bin", "/usr/sbin", "/sbin"]
+
+    /// Relative and empty PATH entries depend on an untrusted invocation directory.
+    static func searchDirectories(_ paths: [String]) -> [String] {
+        paths.filter { $0.hasPrefix("/") }
+    }
+
     public static func effectivePATH(
         purposes _: Set<PathPurpose>,
         env: [String: String] = ProcessInfo.processInfo.environment,
         loginPATH: [String]? = LoginShellPathCache.shared.current,
         home _: String = NSHomeDirectory()) -> String
     {
-        var parts: [String] = []
-
-        if let loginPATH, !loginPATH.isEmpty {
-            parts.append(contentsOf: loginPATH)
-        }
-
-        if let existing = env["PATH"], !existing.isEmpty {
-            parts.append(contentsOf: existing.split(separator: ":").map(String.init))
-        }
-
-        if parts.isEmpty {
-            parts.append(contentsOf: ["/usr/bin", "/bin", "/usr/sbin", "/sbin"])
-        }
+        let existing = (env["PATH"] ?? "").split(separator: ":").map(String.init)
+        let parts = self.searchDirectories((loginPATH ?? []) + existing)
+        if parts.isEmpty { return self.fallbackDirectories.joined(separator: ":") }
 
         var seen = Set<String>()
-        let deduped = parts.compactMap { part -> String? in
-            guard !part.isEmpty else { return nil }
-            if seen.insert(part).inserted {
-                return part
-            }
-            return nil
-        }
-
-        return deduped.joined(separator: ":")
+        return parts.filter { seen.insert($0).inserted }.joined(separator: ":")
     }
 
     public static func debugSnapshot(
@@ -1158,21 +1028,13 @@ public enum PathBuilder {
         home: String = NSHomeDirectory()) -> PathDebugSnapshot
     {
         let login = LoginShellPathCache.shared.current
-        let effective = self.effectivePATH(
-            purposes: purposes,
-            env: env,
-            loginPATH: login,
-            home: home)
-        let codex = BinaryLocator.resolveCodexBinary(env: env, loginPATH: login, home: home)
-        let claude = BinaryLocator.resolveClaudeBinary(env: env, loginPATH: login, home: home)
-        let gemini = BinaryLocator.resolveGeminiBinary(env: env, loginPATH: login, home: home)
-        let loginString = login?.joined(separator: ":")
+        let effective = self.effectivePATH(purposes: purposes, env: env, loginPATH: login, home: home)
         return PathDebugSnapshot(
-            codexBinary: codex,
-            claudeBinary: claude,
-            geminiBinary: gemini,
+            codexBinary: BinaryLocator.resolveCodexBinary(env: env, loginPATH: login, home: home),
+            claudeBinary: BinaryLocator.resolveClaudeBinary(env: env, loginPATH: login, home: home),
+            geminiBinary: BinaryLocator.resolveGeminiBinary(env: env, loginPATH: login, home: home),
             effectivePATH: effective,
-            loginShellPATH: loginString)
+            loginShellPATH: login?.joined(separator: ":"))
     }
 
     public static func debugSnapshotAsync(
@@ -1187,27 +1049,13 @@ public enum PathBuilder {
 }
 
 enum LoginShellPathCapturer {
-    static let defaultTimeout: TimeInterval = 6.0
-
     static func capture(
-        shell: String? = ProcessInfo.processInfo.environment["SHELL"],
-        timeout: TimeInterval = Self.defaultTimeout) -> [String]?
+        shell: String?,
+        timeout: TimeInterval) -> [String]?
     {
-        let shellPath = (shell?.isEmpty == false) ? shell! : "/bin/zsh"
-        let isCI = ["1", "true"].contains(ProcessInfo.processInfo.environment["CI"]?.lowercased())
         let marker = "__CODEXBAR_PATH__"
-        // Skip interactive login shells in CI to avoid noisy init hooks.
-        let args = isCI
-            ? ["-c", "printf '\(marker)%s\(marker)' \"$PATH\""]
-            : ["-l", "-i", "-c", "printf '\(marker)%s\(marker)' \"$PATH\""]
-        guard let data = ShellCommandLocator.runShellCommand(
-            shell: shellPath,
-            arguments: args,
-            timeout: timeout),
-            let raw = String(data: data, encoding: .utf8),
-            !raw.isEmpty
-        else { return nil }
-
+        let command = "printf '\(marker)%s\(marker)' \"$PATH\""
+        guard let raw = ShellCommandLocator.runShellCapture(shell, timeout, command) else { return nil }
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         let extracted = if let start = trimmed.range(of: marker),
                            let end = trimmed.range(of: marker, options: .backwards),
@@ -1238,10 +1086,7 @@ public final class LoginShellPathCache: @unchecked Sendable {
     }
 
     public var current: [String]? {
-        self.lock.lock()
-        let value = self.captured
-        self.lock.unlock()
-        return value
+        self.lock.withLock { self.captured }
     }
 
     public func captureOnce(
@@ -1271,16 +1116,7 @@ public final class LoginShellPathCache: @unchecked Sendable {
         let capture = self.capture
         DispatchQueue.global(qos: .utility).async { [weak self] in
             let result = capture(shell, timeout)
-            guard let self else { return }
-
-            self.lock.lock()
-            self.captured = result
-            self.isCapturing = false
-            let callbacks = self.callbacks
-            self.callbacks.removeAll()
-            self.lock.unlock()
-
-            callbacks.forEach { $0(result) }
+            self?.finishCapture(result)
         }
     }
 
@@ -1311,6 +1147,11 @@ public final class LoginShellPathCache: @unchecked Sendable {
         self.lock.unlock()
 
         let result = self.capture(shell, timeout)
+        self.finishCapture(result)
+        return result
+    }
+
+    private func finishCapture(_ result: [String]?) {
         self.lock.lock()
         self.captured = result
         self.isCapturing = false
@@ -1319,6 +1160,39 @@ public final class LoginShellPathCache: @unchecked Sendable {
         self.lock.unlock()
 
         callbacks.forEach { $0(result) }
-        return result
+    }
+}
+
+/// Resolves bundle ownership from the executable, never argv[0] or the invocation directory.
+enum ExecutableLocation {
+    static func appBundleURL(containing executableURL: URL) -> URL? {
+        let directory = executableURL.resolvingSymlinksInPath().deletingLastPathComponent()
+        let contents = directory.deletingLastPathComponent()
+        let app = contents.deletingLastPathComponent()
+        guard ["MacOS", "Helpers"].contains(directory.lastPathComponent),
+              contents.lastPathComponent == "Contents", app.pathExtension == "app" else { return nil }
+        return app
+    }
+
+    static func runningURL(bundle: Bundle) -> URL? {
+        if let executableURL = bundle.executableURL {
+            return executableURL
+        }
+
+        #if canImport(Darwin)
+        var size: UInt32 = 0
+        guard _NSGetExecutablePath(nil, &size) != 0 else { return nil }
+        var buffer = [Int8](repeating: 0, count: Int(size))
+        guard _NSGetExecutablePath(&buffer, &size) == 0 else { return nil }
+        let pathBytes = buffer.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }
+        guard let path = String(bytes: pathBytes, encoding: .utf8) else { return nil }
+        return URL(fileURLWithPath: path)
+        #elseif os(Linux)
+        let path = "/proc/self/exe"
+        guard FileManager.default.fileExists(atPath: path) else { return nil }
+        return URL(fileURLWithPath: path)
+        #else
+        return nil
+        #endif
     }
 }

@@ -8,6 +8,39 @@ import Testing
 // swiftlint:disable:next type_body_length
 struct CostHistoryChartMenuViewTests {
     @Test
+    func `recorded model costs do not claim token price estimation`() {
+        let entry = CostUsageDailyReport.Entry(
+            date: "2026-10-26",
+            inputTokens: nil,
+            outputTokens: nil,
+            totalTokens: nil,
+            costUSD: 3,
+            modelsUsed: ["fixture-model"],
+            modelBreakdowns: [
+                .init(modelName: "fixture-model", costUSD: 3, totalTokens: nil, sourceRecorded: true),
+            ])
+        #expect(CostHistoryChartMenuView.estimateDisclaimer(provider: .codex, daily: [entry]) == nil)
+        #expect(CostHistoryChartMenuView.estimateDisclaimer(provider: .codex) != nil)
+    }
+
+    @Test
+    func `source recorded spend has a visible label and invalidates its render fingerprint`() {
+        let native = CostUsageDailyReport.ModelBreakdown(modelName: "fixture-model", costUSD: 0, totalTokens: 10)
+        let recorded = CostUsageDailyReport.ModelBreakdown(
+            modelName: "fixture-model", costUSD: 0, totalTokens: 10, sourceRecorded: true)
+        let chart = CostHistoryChartMenuView(
+            provider: .codex,
+            daily: [],
+            totalCostUSD: 0,
+            hidePersonalInfo: false,
+            width: 320)
+        #expect(chart.modelBreakdownModeSubtitle(native) == nil)
+        #expect(chart.modelBreakdownModeSubtitle(recorded) == L("Recorded spend"))
+        #expect(CostHistoryChartMenuView.VisibleModelBreakdownFingerprint(native)
+            != CostHistoryChartMenuView.VisibleModelBreakdownFingerprint(recorded))
+    }
+
+    @Test
     func `privacy masks project and source identity without changing visible costs or grouping`() {
         let projects = Self.makeProjects(count: 6, sourcesPerProject: 3)
         let snapshot = Self.makeSnapshot(projects: projects)
@@ -83,20 +116,45 @@ struct CostHistoryChartMenuViewTests {
     }
 
     @Test
+    func `pi render fingerprint tracks projects and sessions`() {
+        let session = CostUsageSessionBreakdown(
+            sessionID: "pi-session",
+            lastActivity: Date(timeIntervalSince1970: 1_750_000_000),
+            inputTokens: 10,
+            cachedInputTokens: nil,
+            outputTokens: 5,
+            totalTokens: 15,
+            requestCount: 1,
+            costUSD: 0.01,
+            modelBreakdowns: [],
+            title: "Refactor parser")
+        let project = Self.project(path: "/Users/test/projects/alpha", sourcePath: "/Users/test/projects/alpha")
+        let pi = Self.fingerprint(projects: [project], sessions: [session], provider: .pi)
+        #expect(CostHistoryChartMenuView.showsLocalBreakdowns(provider: .pi))
+        #expect(!CostHistoryChartMenuView.showsLocalBreakdowns(provider: .vertexai))
+        #expect(pi.projects.count == 1)
+        #expect(pi.sessions.map(\.sessionID) == ["pi-session"])
+        #expect(pi != Self.fingerprint(projects: [project], sessions: [], provider: .pi))
+        let vertex = Self.fingerprint(projects: [project], sessions: [session], provider: .vertexai)
+        #expect(vertex.projects.isEmpty)
+        #expect(vertex.sessions.isEmpty)
+    }
+
+    @Test
     func `partial Codex token history is marked refreshing until coverage completes`() {
-        #expect(CostHistoryChartMenuView._showsHistoryRefreshingForTesting(
+        #expect(CostHistoryChartMenuView.showsHistoryRefreshing(
             provider: .codex,
             metric: .tokens,
             historyCoverageIsEstablished: false))
-        #expect(!CostHistoryChartMenuView._showsHistoryRefreshingForTesting(
+        #expect(!CostHistoryChartMenuView.showsHistoryRefreshing(
             provider: .codex,
             metric: .tokens,
             historyCoverageIsEstablished: true))
-        #expect(!CostHistoryChartMenuView._showsHistoryRefreshingForTesting(
+        #expect(!CostHistoryChartMenuView.showsHistoryRefreshing(
             provider: .codex,
             metric: .cost,
             historyCoverageIsEstablished: false))
-        #expect(!CostHistoryChartMenuView._showsHistoryRefreshingForTesting(
+        #expect(!CostHistoryChartMenuView.showsHistoryRefreshing(
             provider: .claude,
             metric: .tokens,
             historyCoverageIsEstablished: false))
@@ -107,7 +165,7 @@ struct CostHistoryChartMenuViewTests {
         let hongKong = try #require(TimeZone(identifier: "Asia/Hong_Kong"))
         var sourceCalendar = Calendar(identifier: .buddhist)
         sourceCalendar.timeZone = hongKong
-        let date = try #require(CostHistoryChartMenuView._dateFromDayKeyForTesting(
+        let date = try #require(CostHistoryChartMenuView.dateFromDayKey(
             "2026-08-14",
             provider: .codex,
             calendar: sourceCalendar))
@@ -127,11 +185,11 @@ struct CostHistoryChartMenuViewTests {
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = hongKong
 
-        #expect(CostHistoryChartMenuView._dateFromDayKeyForTesting(
+        #expect(CostHistoryChartMenuView.dateFromDayKey(
             "2026-8-14",
             provider: .codex,
             calendar: calendar) == nil)
-        #expect(CostHistoryChartMenuView._dateFromDayKeyForTesting(
+        #expect(CostHistoryChartMenuView.dateFromDayKey(
             "2026-02-30",
             provider: .codex,
             calendar: calendar) == nil)
@@ -142,7 +200,7 @@ struct CostHistoryChartMenuViewTests {
         let losAngeles = try #require(TimeZone(identifier: "America/Los_Angeles"))
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = losAngeles
-        let date = try #require(CostHistoryChartMenuView._dateFromDayKeyForTesting(
+        let date = try #require(CostHistoryChartMenuView.dateFromDayKey(
             "2026-08-14",
             provider: .mistral,
             calendar: calendar))
@@ -190,8 +248,8 @@ struct CostHistoryChartMenuViewTests {
             Self.dailyEntry(date: "2026-08-12", totalTokens: 1_250_000, costUSD: 1.25),
         ]
 
-        #expect(CostHistoryChartMenuView._defaultMetricForTesting(provider: .codex, daily: daily) == .tokens)
-        #expect(CostHistoryChartMenuView._defaultMetricForTesting(provider: .claude, daily: daily) == .cost)
+        #expect(CostHistoryChartMenuView.defaultMetric(provider: .codex, daily: daily) == .tokens)
+        #expect(CostHistoryChartMenuView.defaultMetric(provider: .claude, daily: daily) == .cost)
     }
 
     @Test
@@ -200,8 +258,8 @@ struct CostHistoryChartMenuViewTests {
             Self.dailyEntry(date: "2026-08-12", totalTokens: nil, costUSD: 1.25),
         ]
 
-        #expect(CostHistoryChartMenuView._availableMetricsForTesting(provider: .codex, daily: daily) == [.cost])
-        #expect(CostHistoryChartMenuView._defaultMetricForTesting(provider: .codex, daily: daily) == .cost)
+        #expect(CostHistoryChartMenuView.availableMetrics(provider: .codex, daily: daily) == [.cost])
+        #expect(CostHistoryChartMenuView.defaultMetric(provider: .codex, daily: daily) == .cost)
     }
 
     @Test
@@ -212,7 +270,7 @@ struct CostHistoryChartMenuViewTests {
         ]
 
         #expect(
-            CostHistoryChartMenuView._availableMetricsForTesting(provider: .codex, daily: daily)
+            CostHistoryChartMenuView.availableMetrics(provider: .codex, daily: daily)
                 == [.tokens, .cost])
         #expect(
             CostHistoryChartMenuView._chartValuesForTesting(
@@ -248,8 +306,8 @@ struct CostHistoryChartMenuViewTests {
 
     @Test
     func `token axis uses compact token labels instead of currency`() {
-        #expect(CostHistoryChartMenuView._yAxisTokenStringForTesting(1_250_000) == "1.2M")
-        #expect(!CostHistoryChartMenuView._yAxisTokenStringForTesting(1_250_000).contains("$"))
+        #expect(CostHistoryChartMenuView.yAxisTokenString(1_250_000) == "1.2M")
+        #expect(!CostHistoryChartMenuView.yAxisTokenString(1_250_000).contains("$"))
     }
 
     @Test
@@ -284,6 +342,66 @@ struct CostHistoryChartMenuViewTests {
         #expect(CostHistoryChartMenuView.detailRowsNeedScrolling(itemCount: ordered.count))
         #expect(CostHistoryChartMenuView.detailOverflowHint(itemCount: ordered.count) == "Scroll to see more models")
         #expect(CostHistoryChartMenuView.detailOverflowHint(itemCount: 4) == nil)
+    }
+
+    @Test(arguments: [UsageProvider.grok, .codex, .claude])
+    func `token history shows observed names without inventing model totals`(provider: UsageProvider) {
+        func entry(_ names: [String], breakdown: [CostUsageDailyReport.ModelBreakdown]? = nil)
+            -> CostUsageDailyReport.Entry
+        {
+            .init(
+                date: "2026-06-07",
+                inputTokens: nil,
+                outputTokens: nil,
+                totalTokens: 150,
+                costUSD: nil,
+                modelsUsed: names,
+                modelBreakdowns: breakdown)
+        }
+        let names = ["fictional-model-a", "fictional-model-b", " fictional-model-a ", " "]
+        let daily = entry(names)
+        let rows = CostHistoryChartMenuView._detailRowsForTesting(
+            provider: provider, daily: [daily], selectedDateKey: daily.date)
+        #expect(Set(rows.map(\.title)) == ["fictional-model-a", "fictional-model-b"])
+        #expect(rows.count == 2)
+        #expect(rows.allSatisfy { $0.subtitle == nil })
+        #expect(CostHistoryChartMenuView._detailViewportConfigurationForTesting(
+            provider: provider, daily: [daily]).rowCount == 2)
+        let before = CostHistoryChartMenuView.renderFingerprint(
+            from: Self.makeSnapshot(daily: [daily]),
+            provider: provider)
+        let after = CostHistoryChartMenuView.renderFingerprint(
+            from: Self.makeSnapshot(daily: [entry(["fictional-model-c"])]), provider: provider)
+        #expect(before != after)
+        let emptyBreakdown = entry(names, breakdown: [])
+        #expect(CostHistoryChartMenuView._detailRowsForTesting(
+            provider: provider, daily: [emptyBreakdown], selectedDateKey: daily.date).count == 2)
+        let measured = entry(names, breakdown: [.init(modelName: "measured-model", costUSD: nil, totalTokens: 150)])
+        let measuredRows = CostHistoryChartMenuView._detailRowsForTesting(
+            provider: provider, daily: [measured], selectedDateKey: daily.date)
+        #expect(measuredRows.map(\.title) == ["measured-model"])
+        #expect(measuredRows.first?.subtitle?.contains("150") == true)
+    }
+
+    @Test
+    func `model rows preserve standard and fast subtitles with display currency conversion`() {
+        let entry = Self.entry(modelBreakdowns: [.init(
+            modelName: "fixture-model",
+            costUSD: 3,
+            totalTokens: 300,
+            standardCostUSD: 1,
+            priorityCostUSD: 2,
+            standardTokens: 100,
+            priorityTokens: 200)])
+        let view = CostHistoryChartMenuView(
+            provider: .codex,
+            daily: [entry],
+            totalCostUSD: 3,
+            costMultiplier: 2,
+            hidePersonalInfo: true,
+            width: 320)
+        let rows = view.breakdownRows(entry: entry, barColor: .blue)
+        #expect(rows.first?.modeSubtitle == "Std $2.00 · 100 / Fast $4.00 · 200")
     }
 
     @Test
@@ -495,24 +613,24 @@ struct CostHistoryChartMenuViewTests {
     @Test
     @MainActor
     func `y-axis tick values are empty for flat or no data`() {
-        #expect(CostHistoryChartMenuView._yAxisTickValuesForTesting(maxCostUSD: 0).isEmpty)
-        #expect(CostHistoryChartMenuView._yAxisTickValuesForTesting(maxCostUSD: -1).isEmpty)
+        #expect(CostHistoryChartMenuView.yAxisTickValues(maxCostUSD: 0).isEmpty)
+        #expect(CostHistoryChartMenuView.yAxisTickValues(maxCostUSD: -1).isEmpty)
     }
 
     @Test
     @MainActor
     func `y-axis tick values use two ticks for small ranges`() {
-        let ticks = CostHistoryChartMenuView._yAxisTickValuesForTesting(maxCostUSD: 0.50)
+        let ticks = CostHistoryChartMenuView.yAxisTickValues(maxCostUSD: 0.50)
         #expect(ticks == [0, 0.50])
     }
 
     @Test
     @MainActor
     func `y-axis tick values use three ticks for ranges at or above one dollar`() {
-        let ticks = CostHistoryChartMenuView._yAxisTickValuesForTesting(maxCostUSD: 12.0)
+        let ticks = CostHistoryChartMenuView.yAxisTickValues(maxCostUSD: 12.0)
         #expect(ticks == [0, 6.0, 12.0])
 
-        let large = CostHistoryChartMenuView._yAxisTickValuesForTesting(maxCostUSD: 1000.0)
+        let large = CostHistoryChartMenuView.yAxisTickValues(maxCostUSD: 1000.0)
         #expect(large == [0, 500.0, 1000.0])
     }
 
@@ -526,7 +644,7 @@ struct CostHistoryChartMenuViewTests {
         value: Double,
         expected: String)
     {
-        #expect(CostHistoryChartMenuView._yAxisCostStringForTesting(value) == expected)
+        #expect(CostHistoryChartMenuView.yAxisCostString(value, currencyCode: "USD") == expected)
     }
 
     @Test
@@ -575,6 +693,27 @@ struct CostHistoryChartMenuViewTests {
         let withBreakdown = [Self.entry(date: "2026-06-07", modelCount: 1)]
 
         #expect(Self.renderedHeight(daily: noBreakdown) < Self.renderedHeight(daily: withBreakdown))
+    }
+
+    @Test
+    func `overflowing model list spans the cost history content width`() throws {
+        let chart = CostHistoryChartMenuView(
+            provider: .codex,
+            daily: [Self.entry(date: "2026-06-08", modelCount: 5)],
+            totalCostUSD: nil,
+            hidePersonalInfo: false,
+            width: 320)
+        let hosting = MenuHostingView(rootView: chart)
+        let viewport = CostHistoryMenuScrollView(hosting: hosting, width: 320, maximumHeight: 620)
+        viewport.layoutSubtreeIfNeeded()
+        hosting.layoutSubtreeIfNeeded()
+
+        let modelList = try #require(Self.descendant(of: hosting, as: NSScrollView.self))
+        let listFrame = modelList.convert(modelList.bounds, to: hosting)
+        let contentFrame = hosting.bounds.insetBy(dx: 16, dy: 0)
+
+        #expect(abs(listFrame.minX - contentFrame.minX) <= 1)
+        #expect(abs(listFrame.maxX - contentFrame.maxX) <= 1)
     }
 
     @Test
@@ -860,16 +999,50 @@ struct CostHistoryChartMenuViewTests {
 
     @Test
     @MainActor
-    func `render fingerprint excludes projects hidden for non-codex providers`() {
+    func `render fingerprint excludes projects for providers without breakdowns`() {
         let first = Self.fingerprint(
             projects: [Self.makeProject(index: 0, sourceCount: 2)],
-            provider: .claude)
+            provider: .vertexai)
         let changed = Self.fingerprint(
             projects: [Self.makeProject(index: 0, sourceCount: 2, totalCostUSD: 99)],
-            provider: .claude)
+            provider: .vertexai)
 
         #expect(first.projects.isEmpty)
         #expect(first == changed)
+    }
+
+    @Test
+    @MainActor
+    func `claude render fingerprint includes projects and sessions`() {
+        func session(costUSD: Double) -> CostUsageSessionBreakdown {
+            CostUsageSessionBreakdown(
+                sessionID: "session-alpha-1",
+                lastActivity: Date(timeIntervalSince1970: 100),
+                inputTokens: 100,
+                cachedInputTokens: 0,
+                outputTokens: 10,
+                totalTokens: 110,
+                requestCount: 1,
+                costUSD: costUSD,
+                modelBreakdowns: [])
+        }
+        let base = Self.fingerprint(
+            projects: [Self.makeProject(index: 0, sourceCount: 1)],
+            sessions: [session(costUSD: 0.01)],
+            provider: .claude)
+
+        #expect(base.projects.count == 1)
+        #expect(base.sessions.count == 1)
+        #expect(base != Self.fingerprint(
+            projects: [Self.makeProject(index: 0, sourceCount: 1, totalCostUSD: 99)],
+            sessions: [session(costUSD: 0.01)],
+            provider: .claude))
+        #expect(base != Self.fingerprint(
+            projects: [Self.makeProject(index: 0, sourceCount: 1)],
+            sessions: [session(costUSD: 0.02)],
+            provider: .claude))
+        #expect(CostHistoryChartMenuView.showsLocalBreakdowns(provider: .claude))
+        #expect(!CostHistoryChartMenuView.showsLocalBreakdowns(provider: .vertexai))
     }
 
     @Test
@@ -1264,6 +1437,35 @@ extension CostHistoryChartMenuViewTests {
     }
 
     @Test
+    func `conversation title changes invalidate visible rows but not privacy masked rows`() {
+        let untitled = CostUsageSessionBreakdown(
+            sessionID: "01a10000-0000-0000-0000-00006c0a5925",
+            lastActivity: Date(timeIntervalSince1970: 100),
+            inputTokens: 100,
+            cachedInputTokens: 20,
+            outputTokens: 10,
+            totalTokens: 110,
+            requestCount: 1,
+            costUSD: 0.88,
+            modelBreakdowns: [])
+        let titled = untitled.withTitle("Python Complexity Tools")
+        let renamed = untitled.withTitle("OpenAPI CLI Tools")
+
+        let fallback = L("Session %@", "01a1...6c0a5925")
+        #expect(Self.fingerprint(sessions: [titled, untitled, untitled.withTitle(" \n ")])
+            .sessions.map(\.name) == ["Python Complexity Tools", fallback, fallback])
+        #expect(Self.fingerprint(sessions: [untitled]) != Self.fingerprint(sessions: [titled]))
+        #expect(Self.fingerprint(sessions: [titled]) != Self.fingerprint(sessions: [renamed]))
+        let hidden = CostHistoryChartMenuView.renderFingerprint(
+            from: Self.makeSnapshot(sessions: [titled]), provider: .codex, hidePersonalInfo: true)
+        #expect(hidden.sessions.map(\.name) == [fallback])
+        #expect(hidden == CostHistoryChartMenuView.renderFingerprint(
+            from: Self.makeSnapshot(sessions: [renamed]), provider: .codex, hidePersonalInfo: true))
+        #expect(hidden == CostHistoryChartMenuView.renderFingerprint(
+            from: Self.makeSnapshot(sessions: [untitled]), provider: .codex, hidePersonalInfo: true))
+    }
+
+    @Test
     @MainActor
     func `render fingerprint tracks displayed session token components`() {
         func session(input: Int?, cached: Int?, output: Int?) -> CostUsageSessionBreakdown {
@@ -1283,5 +1485,17 @@ extension CostHistoryChartMenuViewTests {
         #expect(base != Self.fingerprint(sessions: [session(input: 90, cached: 20, output: 10)]))
         #expect(base != Self.fingerprint(sessions: [session(input: 100, cached: 10, output: 10)]))
         #expect(base != Self.fingerprint(sessions: [session(input: 100, cached: 20, output: 20)]))
+    }
+}
+
+extension CostHistoryChartMenuView {
+    static func _detailRowsForTesting(
+        provider: UsageProvider,
+        daily: [DailyEntry],
+        selectedDateKey: String) -> [(title: String, subtitle: String?)]
+    {
+        let view = Self(provider: provider, daily: daily, totalCostUSD: nil, hidePersonalInfo: false, width: 320)
+        return view.breakdownRows(entry: daily.first { $0.date == selectedDateKey }, barColor: .blue)
+            .map { ($0.title, $0.subtitle) }
     }
 }

@@ -6,8 +6,8 @@ import Testing
 
 struct CursorLinuxTests {
     @Test
-    func `Cursor automatic source supports Linux app authentication`() {
-        #expect(!CodexBarCLI.sourceModeRequiresWebSupport(
+    func `Cursor automatic source supports Linux app authentication`() async {
+        #expect(await !CodexBarCLI.sourceModeRequiresWebSupport(
             .auto,
             provider: .cursor,
             settings: ProviderSettingsSnapshot.make(
@@ -17,6 +17,20 @@ struct CursorLinuxTests {
     @Test
     func `Cursor descriptor accepts explicit web source`() {
         #expect(CursorProviderDescriptor.descriptor.fetchPlan.sourceModes.contains(.web))
+    }
+
+    @Test
+    func `Grok Build display name keeps the cursor provider id`() {
+        let descriptor = CursorProviderDescriptor.descriptor
+        #expect(descriptor.id == .cursor)
+        #expect(descriptor.metadata.displayName == "Grok Build")
+        #expect(descriptor.metadata.toggleTitle == "Show Grok Build usage")
+        #expect(descriptor.metadata.sharePlanLabels["pro"] == "Cursor Pro")
+        #expect(descriptor.cli.name == "cursor")
+        #expect(descriptor.cli.aliases == ["grok-build", "grokbuild"])
+        #expect(ProviderDescriptorRegistry.cliNameMap["cursor"] == .cursor)
+        #expect(ProviderDescriptorRegistry.cliNameMap["grok-build"] == .cursor)
+        #expect(ProviderDescriptorRegistry.cliNameMap["grokbuild"] == .cursor)
     }
 
     @Test
@@ -76,8 +90,8 @@ struct CursorLinuxTests {
     }
 
     @Test
-    func `Cursor manual cookie does not require macOS web support`() {
-        #expect(!CodexBarCLI.sourceModeRequiresWebSupport(
+    func `Cursor manual cookie does not require macOS web support`() async {
+        #expect(await !CodexBarCLI.sourceModeRequiresWebSupport(
             .web,
             provider: .cursor,
             settings: ProviderSettingsSnapshot.make(
@@ -87,8 +101,8 @@ struct CursorLinuxTests {
     }
 
     @Test
-    func `empty Cursor manual cookie still requires macOS web support`() {
-        #expect(CodexBarCLI.sourceModeRequiresWebSupport(
+    func `empty Cursor manual cookie still requires macOS web support`() async {
+        #expect(await CodexBarCLI.sourceModeRequiresWebSupport(
             .web,
             provider: .cursor,
             settings: ProviderSettingsSnapshot.make(
@@ -98,8 +112,8 @@ struct CursorLinuxTests {
     }
 
     @Test
-    func `disabled Cursor web source still requires macOS web support`() {
-        #expect(CodexBarCLI.sourceModeRequiresWebSupport(
+    func `disabled Cursor web source still requires macOS web support`() async {
+        #expect(await CodexBarCLI.sourceModeRequiresWebSupport(
             .web,
             provider: .cursor,
             settings: ProviderSettingsSnapshot.make(

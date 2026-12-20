@@ -30,17 +30,14 @@ public enum GroqProviderDescriptor {
                 cliName: "groqcloud",
                 defaultEnabled: false,
                 widgetSelectable: false,
-                isPrimaryProvider: false,
-                usesAccountFallback: false,
                 debugLogUnavailableMessage: "Groq debug log not yet implemented",
-                browserCookieOrder: nil,
                 dashboardURL: "https://console.groq.com/dashboard/usage",
                 statusPageURL: nil,
                 statusLinkURL: "https://status.groq.com"),
             branding: ProviderBranding(
                 iconStyle: .init(provider: .groq),
                 iconResourceName: "ProviderIcon-groq",
-                color: ProviderColor(red: 245 / 255, green: 104 / 255, blue: 68 / 255),
+                color: ProviderColor(hex: 0xF56844),
                 confettiPalette: [
                     ProviderColor(hex: 0xF43E01),
                     ProviderColor(hex: 0xFFFFFF),
@@ -105,10 +102,6 @@ struct GroqConsoleWebFetchStrategy: ProviderFetchStrategy {
         let sessions = GroqConsoleSession.resolveSessions(
             environment: context.env,
             browserDetection: context.browserDetection)
-        guard !sessions.isEmpty else {
-            throw GroqConsoleError.missingSession
-        }
-
         var lastError: Error?
         for session in sessions {
             do {
@@ -127,13 +120,8 @@ struct GroqConsoleWebFetchStrategy: ProviderFetchStrategy {
 
     func shouldFallback(on error: Error, context _: ProviderFetchContext) -> Bool {
         // Fall back to the Prometheus API key path when there's no usable session.
-        guard let consoleError = error as? GroqConsoleError else { return false }
-        switch consoleError {
-        case .missingSession, .invalidSession, .accessDenied:
-            return true
-        case .apiError, .parseFailed:
-            return false
-        }
+        if case GroqConsoleError.missingSession = error { return true }
+        return Self.shouldRetryNextSession(for: error)
     }
 
     private static func shouldRetryNextSession(for error: Error) -> Bool {

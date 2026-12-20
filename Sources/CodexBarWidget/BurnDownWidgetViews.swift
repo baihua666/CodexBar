@@ -18,24 +18,27 @@ struct BurnDownWidgetView: View {
             if let state, let window = state.selectedWindow {
                 BurnDownLayout(
                     window: window,
+                    title: state.selectedTitle,
                     provider: self.entry.provider,
                     blankChart: state.blankPrimaryChart,
                     resetsAtOverride: state.selectedResetOverride)
             } else {
-                self.emptyState
+                BurnDownEmptyState()
             }
         }
         .containerBackground(for: .widget) {
             BurnWidgetBackground()
         }
     }
+}
 
-    private var emptyState: some View {
+struct BurnDownEmptyState: View {
+    var body: some View {
         VStack(spacing: 6) {
-            Text("Open CodexBar")
+            Text(W("Open CodexBar"))
                 .font(.body)
                 .fontWeight(.semibold)
-            Text("Usage data will appear once the app refreshes.")
+            Text(W("No data"))
                 .font(.caption)
                 .multilineTextAlignment(.center)
                 .opacity(0.55)
@@ -51,6 +54,7 @@ private struct BurnDownLayout: View {
     @Environment(\.colorScheme) private var colorScheme
 
     let window: RateWindow
+    let title: String
     let provider: UsageProvider
     /// True when the session window is blocked because the weekly budget is exhausted:
     /// suppress the chart and retarget "Resets in" to the weekly reset.
@@ -63,40 +67,20 @@ private struct BurnDownLayout: View {
         let dark = self.colorScheme == .dark
         let isMonochrome = self.renderingMode != .fullColor
         let geom = BurnGeom(window: self.window)
-        let theme = BurnTheme(provider: self.provider, geom: geom, dark: dark, isMonochrome: isMonochrome)
+        let theme = BurnTheme(provider: self.provider, status: geom.status, dark: dark, isMonochrome: isMonochrome)
         let windowMins = self.window.windowMinutes ?? 300
         let isDailyWindow = windowMins >= 1440
         let now = Date()
-        let estimatedResetMinutes = self.blankChart || geom.tNow >= 1
-            ? nil
-            : (1 - geom.tNow) * Double(windowMins)
-        let explicitReset = self.blankChart
-            ? self.resetsAtOverride
-            : self.resetsAtOverride ?? self.window.resetsAt
-        let effectiveResetAt = burnEffectiveResetDate(
-            explicitResetAt: explicitReset,
-            estimatedResetMinutes: estimatedResetMinutes,
-            now: now)
+        let effectiveResetAt = geom.resetDate(
+            window: self.window, blankChart: self.blankChart, override: self.resetsAtOverride, now: now)
         let resetsIn = effectiveResetAt.map { max(0, $0.timeIntervalSince(now) / 60) } ?? 0
         let outInMins = geom.slope < -0.01 ? (geom.vNow / -geom.slope) * Double(windowMins) : Double.infinity
-        // Very early in the window a single sample can't forecast a credible run-out: a
-        // tiny burst right after reset extrapolates to "runs dry in minutes" even at ~99%
-        // remaining. Match the design's fresh-window behaviour ("Runs out: after reset")
-        // and only surface the estimate once enough of the window has elapsed to trust the
-        // average burn rate.
-        let windowEstablished = geom.tNow >= 0.08
-        let runsDryBefore = geom.runsOut && outInMins < resetsIn && windowEstablished
+        // A burst just after reset cannot yet predict a credible run-out.
+        let runsDryBefore = geom.runsOut && outInMins < resetsIn && geom.tNow >= 0.08
 
         let sign = geom.margin >= 0 ? "+" : "−"
         let badgeNum = "\(sign)\(abs(Int(geom.margin.rounded())))%"
-        // Per the design's edge states, "fresh" and "spent" show only the glyph + word
-        // (◆ full / ■ spent) with no pace number — the margin is meaningless once the
-        // budget is full or gone.
         let showBadgeNumber = !geom.depleted && !geom.fresh
-        let statusWord: String = geom.depleted ? "spent" : geom.fresh ? "full"
-            : geom.status == .ahead ? "conserving" : geom.status == .behind ? "over pace" : "on pace"
-        let arrow: String = geom.depleted ? "■" : geom.fresh ? "◆"
-            : geom.status == .ahead ? "▲" : geom.status == .behind ? "▼" : "●"
 
         let axisDates = burnAxisDateRange(
             effectiveResetAt: effectiveResetAt,
@@ -114,12 +98,12 @@ private struct BurnDownLayout: View {
                             .fill(theme.brandDot)
                             .frame(width: 7, height: 7)
                             .shadow(color: theme.brandDot.opacity(0.7), radius: 3.5)
-                        Text(burnProviderName(self.provider))
+                        Text(ProviderTitle.text(for: self.provider))
                             .font(.system(size: 14.5, weight: .semibold))
                             .foregroundStyle(theme.text)
                             .lineLimit(1)
                     }
-                    Text(burnWindowLabel(self.window.windowMinutes))
+                    Text("\(self.title) · \(burnWindowLabel(self.window.windowMinutes))")
                         .font(.system(size: 11))
                         .foregroundStyle(theme.sub)
                         .kerning(0.2)
@@ -135,10 +119,10 @@ private struct BurnDownLayout: View {
                             .monospacedDigit()
                     }
                     HStack(spacing: 3) {
-                        Text(arrow)
+                        Text(geom.arrow)
                             .font(.system(size: 8))
                             .foregroundStyle(theme.statusColor)
-                        Text(statusWord)
+                        Text(geom.paceWord(ahead: "conserving"))
                             .font(.system(size: 10.5))
                             .foregroundStyle(theme.sub)
                     }
@@ -152,10 +136,10 @@ private struct BurnDownLayout: View {
                     VStack(spacing: 5) {
                         BurnResetStatRow(resetAt: effectiveResetAt, theme: theme)
                         BurnStatRow(
-                            label: geom.depleted ? "Ran out" : runsDryBefore ? "Runs out in" : "Runs out",
+                            label: geom.depleted ? W("Ran out") : runsDryBefore ? W("Runs out in") : W("Runs out"),
                             value: geom
-                                .depleted ? "budget spent" : runsDryBefore ? "~\(burnFmtDuration(outInMins))" :
-                                "after reset",
+                                .depleted ? W("budget spent") : runsDryBefore ? "~\(burnFmtDuration(outInMins))" :
+                                W("after reset"),
                             theme: theme,
                             danger: geom.depleted || runsDryBefore)
                     }
@@ -173,7 +157,7 @@ private struct BurnDownLayout: View {
                         Text("%")
                             .font(.system(size: 19, weight: .medium))
                             .foregroundStyle(theme.sub)
-                        Text("left")
+                        Text(W("left"))
                             .font(.system(size: 11))
                             .foregroundStyle(theme.sub)
                     }
@@ -219,7 +203,7 @@ private struct BurnStatRow: View {
 
     var body: some View {
         HStack(alignment: .firstTextBaseline) {
-            Text(self.label)
+            Text(W(self.label))
                 .font(.system(size: 11.5))
                 .foregroundStyle(self.theme.sub)
             Spacer()
@@ -238,12 +222,12 @@ private struct BurnResetStatRow: View {
 
     var body: some View {
         HStack(alignment: .firstTextBaseline) {
-            Text("Resets in")
+            Text(W("Resets in"))
                 .font(.system(size: 11.5))
                 .foregroundStyle(self.theme.sub)
             Spacer()
             if let resetAt {
-                Text(resetAt, style: .relative)
+                WidgetDateText.offset(resetAt)
                     .font(.system(size: 12.5, weight: .semibold))
                     .foregroundStyle(self.theme.text)
                     .monospacedDigit()
@@ -289,7 +273,7 @@ private struct BurnAxisRow: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
 
                 if showNow {
-                    Text("now")
+                    Text(W("now"))
                         .font(.system(size: 9.5, weight: .semibold))
                         .foregroundStyle(self.theme.text)
                         .position(x: nowX, y: geo.size.height / 2)
@@ -307,15 +291,17 @@ private struct BurnAxisRow: View {
 
 // MARK: - Chart Canvas
 
-private struct BurnChartCanvas: View {
+struct BurnChartCanvas: View {
     let geom: BurnGeom
     let theme: BurnTheme
+    var periods: Int?
+    var dark = false
 
     var body: some View {
         Canvas { context, size in
             let w = size.width
             let h = size.height
-            let padT: CGFloat = 8
+            let padT: CGFloat = self.periods == nil ? 8 : 5
             let padB: CGFloat = 2
             let padL: CGFloat = 1
             let padR: CGFloat = 1
@@ -329,6 +315,86 @@ private struct BurnChartCanvas: View {
 
             let tNow = self.geom.tNow
             let vNow = self.geom.vNow
+
+            if let periods = self.periods {
+                let barColor = self.dark ? Color.white : Color.black
+
+                // --- Usage bars (background texture) ---
+                // Drawn first so the actual line renders on top.
+                // Heights are relative-to-ideal: idealPerPeriod maps to ~46% of plot height.
+                let plotH = h - padT - padB
+                let refH = 0.46 * plotH // reference height = ideal-pace bar height
+                let idealPerPeriod = 100.0 / Double(periods)
+                let burnRate = tNow > 0.001 ? (100.0 - vNow) / tNow : 0.0 // %/unit-t
+                let slotW = (w - padL - padR) / CGFloat(periods)
+
+                for i in 0..<periods {
+                    let slotStart = Double(i) / Double(periods)
+                    let slotEnd = Double(i + 1) / Double(periods)
+                    let slotX = padL + CGFloat(slotStart) * (w - padL - padR)
+
+                    if slotEnd <= tNow {
+                        // Completed period — full-width bar
+                        let consumed = burnRate * (slotEnd - slotStart)
+                        let ratio = consumed / idealPerPeriod
+                        let totalBarH = CGFloat(ratio) * refH
+                        let baseH = min(totalBarH, refH)
+
+                        if baseH > 0 {
+                            let rect = CGRect(
+                                x: slotX,
+                                y: h - padB - baseH,
+                                width: slotW - 1,
+                                height: baseH)
+                            context.fill(Path(rect), with: .color(barColor.opacity(0.17)))
+                        }
+                        // Overage segment — above ideal reference line
+                        if totalBarH > refH {
+                            let overH = totalBarH - refH
+                            let rect = CGRect(
+                                x: slotX,
+                                y: h - padB - totalBarH,
+                                width: slotW - 1,
+                                height: overH)
+                            context.fill(Path(rect), with: .color(barColor.opacity(0.34)))
+                        }
+                    } else if slotStart < tNow {
+                        // Current (partial) period — narrower bar ending at tNow
+                        let partialFrac = (tNow - slotStart) / (slotEnd - slotStart)
+                        let consumed = burnRate * (tNow - slotStart)
+                        let ratio = consumed / idealPerPeriod
+                        let totalBarH = CGFloat(ratio) * refH
+                        let baseH = min(totalBarH, refH)
+                        let barW = CGFloat(partialFrac) * (slotW - 1)
+
+                        if baseH > 0 {
+                            let rect = CGRect(
+                                x: slotX,
+                                y: h - padB - baseH,
+                                width: barW,
+                                height: baseH)
+                            context.fill(Path(rect), with: .color(barColor.opacity(0.13)))
+                        }
+                        if totalBarH > refH {
+                            let overH = totalBarH - refH
+                            let rect = CGRect(
+                                x: slotX,
+                                y: h - padB - totalBarH,
+                                width: barW,
+                                height: overH)
+                            context.fill(Path(rect), with: .color(barColor.opacity(0.26)))
+                        }
+                    } else {
+                        // Future period — faint full-height placeholder
+                        let rect = CGRect(
+                            x: slotX,
+                            y: h - padB - refH,
+                            width: slotW - 1,
+                            height: refH)
+                        context.fill(Path(rect), with: .color(barColor.opacity(0.045)))
+                    }
+                }
+            }
 
             // --- Now vertical hairline ---
             do {
@@ -347,7 +413,7 @@ private struct BurnChartCanvas: View {
             }
 
             // --- Area fill (gradient from actual line down to baseline) ---
-            do {
+            if self.periods == nil {
                 var p = Path()
                 p.move(to: CGPoint(x: X(0), y: Y(100)))
                 p.addLine(to: CGPoint(x: X(tNow), y: Y(vNow)))
@@ -356,8 +422,8 @@ private struct BurnChartCanvas: View {
                 p.closeSubpath()
 
                 let gradient = Gradient(stops: [
-                    .init(color: self.theme.chartFillTop.opacity(self.theme.chartFillTopOpacity), location: 0),
-                    .init(color: self.theme.chartFillTop.opacity(0), location: 0.92),
+                    .init(color: self.theme.chartLine.opacity(self.theme.chartFillTopOpacity), location: 0),
+                    .init(color: self.theme.chartLine.opacity(0), location: 0.92),
                 ])
                 context.fill(
                     p,
@@ -448,12 +514,10 @@ struct BurnTheme {
     let text: Color
     let sub: Color
     let hair: Color
-    let accent: Color
     let statusColor: Color
     let danger: Color
     let brandDot: Color
     let chartLine: Color
-    let chartFillTop: Color
     let chartFillTopOpacity: Double
     let chartIdeal: Color
     let chartProj: Color
@@ -461,18 +525,16 @@ struct BurnTheme {
     let chartNowDot: Color
     let chartNowRing: Color
 
-    init(provider: UsageProvider, geom: BurnGeom, dark: Bool, isMonochrome: Bool) {
+    init(provider: UsageProvider, status: BurnGeom.Status, dark: Bool, isMonochrome: Bool) {
         if isMonochrome {
             let fg = dark ? Color.white : Color.black
             self.text = fg.opacity(dark ? 0.95 : 0.90)
             self.sub = fg.opacity(dark ? 0.50 : 0.46)
             self.hair = fg.opacity(dark ? 0.13 : 0.11)
-            self.accent = fg.opacity(dark ? 0.95 : 0.85)
             self.statusColor = fg.opacity(dark ? 0.90 : 0.80)
             self.danger = fg.opacity(dark ? 0.95 : 0.85)
             self.brandDot = fg.opacity(dark ? 0.85 : 0.72)
             self.chartLine = fg.opacity(dark ? 0.95 : 0.85)
-            self.chartFillTop = fg.opacity(dark ? 0.95 : 0.85)
             self.chartFillTopOpacity = dark ? 0.20 : 0.16
             self.chartIdeal = fg.opacity(dark ? 0.36 : 0.30)
             self.chartProj = fg.opacity(dark ? 0.60 : 0.48)
@@ -482,8 +544,7 @@ struct BurnTheme {
                 ? Color(red: 0.10, green: 0.10, blue: 0.12).opacity(0.92)
                 : Color(red: 0.96, green: 0.96, blue: 0.97).opacity(0.95)
         } else {
-            let accentColor = Self.accentColor(geom.status, dark: dark)
-            self.accent = accentColor
+            let accentColor = Self.accentColor(status, dark: dark)
             self.statusColor = accentColor
             self.text = dark ? Color.white.opacity(0.98) : Color(white: 0.20)
             self.sub = dark ? Color(white: 0.60) : Color(white: 0.45)
@@ -491,11 +552,10 @@ struct BurnTheme {
             self.danger = BurnPalette.behindDark
             self.brandDot = Self.brandDotColor(provider)
             self.chartLine = accentColor
-            self.chartFillTop = accentColor
             self.chartFillTopOpacity = dark ? 0.30 : 0.22
             self.chartIdeal = dark ? Color.white.opacity(0.45) : Color.black.opacity(0.50)
             // Projection goes red when behind (the one allowed color cue in full-color mode)
-            self.chartProj = geom.status == .behind ? BurnPalette.behindDark : accentColor
+            self.chartProj = status == .behind ? BurnPalette.behindDark : accentColor
             self.chartGrid = dark ? Color.white.opacity(0.10) : Color.black.opacity(0.09)
             self.chartNowDot = accentColor
             self.chartNowRing = dark ? BurnPalette.darkBgBottom : BurnPalette.lightBgBottom
@@ -544,8 +604,7 @@ struct BurnGeom {
 
     let vNow: Double // % remaining (0..100)
     let tNow: Double // position in window (0..1)
-    let idealNow: Double // what you should have left = 100 * (1 - tNow)
-    let margin: Double // vNow - idealNow; + = conserving, − = over pace
+    let margin: Double // Remaining percentage above or below the ideal pace.
     let slope: Double // %/unit-t (negative = burning)
     let projT: Double // t where projection ends
     let projV: Double // v where projection ends
@@ -563,6 +622,26 @@ struct BurnGeom {
         self.vNow >= 99.5
     }
 
+    var arrow: String {
+        if self.depleted { return "■" }
+        if self.fresh { return "◆" }
+        return self.status == .ahead ? "▲" : self.status == .behind ? "▼" : "●"
+    }
+
+    func paceWord(ahead: String) -> String {
+        if self.depleted { return W("spent") }
+        if self.fresh { return W("full") }
+        return self.status == .ahead ? W(ahead) : self.status == .behind ? W("over pace") : W("on pace")
+    }
+
+    func resetDate(window: RateWindow, blankChart: Bool, override: Date?, now: Date) -> Date? {
+        // When weekly usage blocks the session, only the weekly reset can restore it.
+        burnEffectiveResetDate(
+            explicitResetAt: blankChart ? override : override ?? window.resetsAt,
+            estimatedResetMinutes: blankChart ? nil : (1 - self.tNow) * Double(window.windowMinutes ?? 300),
+            now: now)
+    }
+
     init(window: RateWindow) {
         let remaining = max(0, min(100, window.remainingPercent))
         self.vNow = remaining
@@ -576,27 +655,19 @@ struct BurnGeom {
             t = max(0.001, min(0.999, window.usedPercent / 100.0))
         }
         self.tNow = t
-        self.idealNow = 100.0 * (1.0 - t)
-        self.margin = remaining - self.idealNow
+        self.margin = remaining - 100.0 * (1.0 - t)
 
         let slope = t > 0.001 ? (remaining - 100.0) / t : -remaining
         self.slope = slope
 
-        if slope < -0.01 {
-            let tOut = t + remaining / -slope
-            if tOut <= 1.0 {
-                self.projT = tOut
-                self.projV = 0
-                self.runsOut = true
-            } else {
-                self.projT = 1.0
-                self.projV = max(0, remaining + slope * (1.0 - t))
-                self.runsOut = false
-            }
+        let burning = slope < -0.01
+        let tOut = burning ? t + remaining / -slope : Double.infinity
+        self.runsOut = tOut <= 1
+        self.projT = self.runsOut ? tOut : 1
+        if self.runsOut {
+            self.projV = 0
         } else {
-            self.projT = 1.0
-            self.projV = remaining
-            self.runsOut = false
+            self.projV = burning ? max(0, remaining + slope * (1 - t)) : remaining
         }
     }
 }
@@ -604,15 +675,13 @@ struct BurnGeom {
 // MARK: - Helpers
 
 func burnWindowLabel(_ windowMinutes: Int?) -> String {
-    guard let mins = windowMinutes else { return "Usage limit" }
+    guard let mins = windowMinutes else { return W("Usage limit") }
     if mins < 60 {
-        return "\(mins)-minute limit"
+        return W("%@-minute limit", String(describing: mins))
     }
-    let hours = mins / 60
-    if hours < 24 {
-        return "\(hours)-hour limit"
-    }
-    return "\(hours / 24)-day limit"
+    if mins % 1440 == 0 { return W("%@-day limit", String(describing: mins / 1440)) }
+    if mins % 60 == 0 { return W("%@-hour limit", String(describing: mins / 60)) }
+    return W("%@-minute limit", String(describing: mins))
 }
 
 func burnEffectiveResetDate(
@@ -638,14 +707,9 @@ func burnAxisDateRange(
 
 func burnCompactWindowLabel(_ windowMinutes: Int?, fallback: String) -> String {
     guard let minutes = windowMinutes else { return fallback }
-    if minutes < 60 {
-        return "\(minutes)M"
-    }
-    let hours = minutes / 60
-    if hours < 24 {
-        return "\(hours)H"
-    }
-    return "\(hours / 24)D"
+    if minutes > 1440, minutes % 1440 == 0 { return W("%@D", String(describing: minutes / 1440)) }
+    if minutes % 60 == 0 { return W("%@H", String(describing: minutes / 60)) }
+    return W("%@M", String(describing: minutes))
 }
 
 func burnFmtDuration(_ minutes: Double) -> String {
@@ -653,14 +717,14 @@ func burnFmtDuration(_ minutes: Double) -> String {
     if minutes >= 1440 {
         let d = Int(minutes / 1440)
         let h = Int(minutes / 60) % 24
-        return "\(d)d \(h)h"
+        return W("%@d %@h", String(describing: d), String(describing: h))
     }
     let h = Int(minutes / 60)
     let m = Int(minutes) % 60
     if h <= 0 {
-        return "\(max(1, m))m"
+        return W("%@m", String(describing: max(1, m)))
     }
-    return "\(h)h \(String(format: "%02d", m))m"
+    return W("%@h %@m", String(describing: h), String(format: "%02d", m))
 }
 
 func burnAxisLabel(_ date: Date, isDailyWindow: Bool) -> String {
@@ -675,8 +739,4 @@ func burnAxisLabel(_ date: Date, isDailyWindow: Bool) -> String {
         f.timeStyle = .short
     }
     return f.string(from: date)
-}
-
-func burnProviderName(_ provider: UsageProvider) -> String {
-    ProviderDefaults.metadata[provider]?.displayName ?? provider.rawValue.capitalized
 }

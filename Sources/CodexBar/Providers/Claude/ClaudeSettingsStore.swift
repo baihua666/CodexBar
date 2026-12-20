@@ -1,23 +1,26 @@
 import CodexBarCore
 import Foundation
 
+extension ClaudeUsageDataSource {
+    var sourceMode: ProviderSourceMode {
+        switch self {
+        case .auto: .auto
+        case .api: .api
+        case .oauth: .oauth
+        case .web: .web
+        case .cli: .cli
+        }
+    }
+}
+
 extension SettingsStore {
     var claudeUsageDataSource: ClaudeUsageDataSource {
         get {
-            let source = self.configSnapshot.providerConfig(for: .claude)?.source
-            return Self.claudeUsageDataSource(from: source)
+            ClaudeProviderDescriptor
+                .sourceDataSource(from: self.configSnapshot.providerConfig(for: .claude)?.source ?? .auto)
         }
         set {
-            let source: ProviderSourceMode? = switch newValue {
-            case .auto: .auto
-            case .api: .api
-            case .oauth: .oauth
-            case .web: .web
-            case .cli: .cli
-            }
-            self.updateProviderConfig(provider: .claude) { entry in
-                entry.source = source
-            }
+            self.updateProviderConfig(provider: .claude) { $0.source = newValue.sourceMode }
             self.logProviderModeChange(provider: .claude, field: "usageSource", value: newValue.rawValue)
             if newValue != .cli {
                 self.claudeWebExtrasEnabled = false
@@ -35,9 +38,28 @@ extension SettingsStore {
         set { self.setCookieSource(newValue, provider: .claude) }
     }
 
+    var claudeDesktopCookiesEnabled: Bool {
+        get { self.configSnapshot.providerConfig(for: .claude)?.claudeDesktopCookiesEnabled ?? false }
+        set { self.updateProviderConfig(provider: .claude) { $0.claudeDesktopCookiesEnabled = newValue } }
+    }
+
+    var claudeWorkspaceSpendEnabled: Bool {
+        get { self.configSnapshot.providerConfig(for: .claude)?.claudeWorkspaceSpendEnabled ?? false }
+        set {
+            self.updateProviderConfig(provider: .claude) { $0.claudeWorkspaceSpendEnabled = newValue }
+        }
+    }
+
     var claudeAdminAPIKey: String {
         get { self[providerConfig: .claude, field: .apiKey] }
         set { self[providerConfig: .claude, field: .apiKey] = newValue }
+    }
+
+    var claudeSwapCostDeclarations: [ClaudeCostDeclaration] {
+        get { self.configSnapshot.providerConfig(for: .claude)?.claudeSwapCostDeclarations ?? [] }
+        set {
+            self.updateProviderConfig(provider: .claude) { $0.claudeSwapCostDeclarations = newValue }
+        }
     }
 
     var claudeSwapEnabled: Bool {
@@ -75,6 +97,16 @@ extension SettingsStore {
                 value: newValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "cleared" : "set")
         }
     }
+
+    var claudeSwapSource: ClaudeSwapAccountSource {
+        get { self.configSnapshot.providerConfig(for: .claude)?.resolvedClaudeSwapSource ?? .claudeSwap }
+        set {
+            self.updateProviderConfig(provider: .claude) { entry in
+                entry.claudeSwapSource = newValue == .claudeSwap ? nil : newValue.rawValue
+            }
+            self.logProviderModeChange(provider: .claude, field: "claudeSwapSource", value: newValue.rawValue)
+        }
+    }
 }
 
 extension SettingsStore {
@@ -87,25 +119,12 @@ extension SettingsStore {
                 routing: routing,
                 hasSelectedAccount: account != nil),
             webExtrasEnabled: self.claudeWebExtrasEnabled,
-            cookieSource: self.claudeSnapshotCookieSource(tokenOverride: tokenOverride, routing: routing),
+            cookieSource: self.claudeSnapshotCookieSource(routing: routing),
             manualCookieHeader: self.claudeSnapshotCookieHeader(
                 routing: routing,
                 hasSelectedAccount: account != nil),
-            organizationID: account?.sanitizedOrganizationID)
-    }
-
-    private static func claudeUsageDataSource(from source: ProviderSourceMode?) -> ClaudeUsageDataSource {
-        guard let source else { return .auto }
-        switch source {
-        case .auto, .api:
-            return source == .api ? .api : .auto
-        case .web:
-            return .web
-        case .cli:
-            return .cli
-        case .oauth:
-            return .oauth
-        }
+            organizationID: account?.sanitizedOrganizationID,
+            desktopCookiesEnabled: self.claudeDesktopCookiesEnabled)
     }
 
     private func claudeSnapshotCookieHeader(
@@ -142,7 +161,6 @@ extension SettingsStore {
     }
 
     private func claudeSnapshotCookieSource(
-        tokenOverride: TokenAccountOverride?,
         routing: ClaudeCredentialRouting) -> ProviderCookieSource
     {
         let fallback = self.claudeCookieSource
@@ -173,5 +191,17 @@ extension SettingsStore {
             provider: .claude,
             settings: self,
             override: tokenOverride)
+    }
+}
+
+extension UsageStore {
+    var claudeTokenCostConfigDirectory: String? {
+        guard !self.settings.claudeSwapEnabled || !ClaudeSwapMenuPrecedence.prefersClaudeSwap(
+            provider: .claude,
+            accountCount: self.claudeSwapAccountSnapshots.count,
+            showSingleAccount: self.settings.claudeSwapShowSingleAccount)
+        else { return nil }
+        return self.settings.effectiveSelectedTokenAccount(for: .claude)?.claudeConfigDirectory
+            .flatMap { $0.isEmpty ? nil : $0 }
     }
 }

@@ -8,6 +8,7 @@ import Darwin
 import Glibc
 #endif
 
+@Suite(.timeLimit(.minutes(1)))
 struct SubprocessRunnerTests {
     @Test(arguments: [Double(Int.max) / 1_000_000_000, Double.greatestFiniteMagnitude])
     func `large finite subprocess timeouts retain successful output`(timeout: Double) async throws {
@@ -26,7 +27,7 @@ struct SubprocessRunnerTests {
             binary: "/usr/bin/python3",
             arguments: ["-c", "print('x' * 1_000_000)"],
             environment: ProcessInfo.processInfo.environment,
-            timeout: 15,
+            timeout: .infinity,
             label: "python large stdout")
 
         #expect(result.stdout.count >= 1_000_000)
@@ -39,7 +40,7 @@ struct SubprocessRunnerTests {
             binary: "/usr/bin/python3",
             arguments: ["-c", "print('x' * 2_000_000)"],
             environment: ProcessInfo.processInfo.environment,
-            timeout: 5,
+            timeout: .infinity,
             label: "python oversized stdout")
 
         #expect(result.stdout.utf8.count == ProcessPipeCapture.defaultMaxBytes)
@@ -53,7 +54,7 @@ struct SubprocessRunnerTests {
                 binary: "/usr/bin/python3",
                 arguments: ["-c", "print('x' * 10_000)"],
                 environment: ProcessInfo.processInfo.environment,
-                timeout: 5,
+                timeout: .infinity,
                 maxOutputBytes: 1024,
                 label: "python strict output limit")
             Issue.record("Expected strict output limit failure")
@@ -76,7 +77,7 @@ struct SubprocessRunnerTests {
             binary: "/usr/bin/python3",
             arguments: ["-c", script],
             environment: ProcessInfo.processInfo.environment,
-            timeout: 5,
+            timeout: .infinity,
             label: "python split utf8 stdout")
 
         #expect(result.stdout.count == ProcessPipeCapture.defaultMaxBytes)
@@ -100,7 +101,7 @@ struct SubprocessRunnerTests {
             binary: "/usr/bin/python3",
             arguments: ["-c", script],
             environment: ProcessInfo.processInfo.environment,
-            timeout: 10,
+            timeout: .infinity,
             label: "python simultaneous oversized output")
 
         #expect(result.stdout.utf8.count == ProcessPipeCapture.defaultMaxBytes)
@@ -114,7 +115,7 @@ struct SubprocessRunnerTests {
                 binary: "/usr/bin/python3",
                 arguments: ["-c", "import sys; sys.stderr.write('e' * 2_000_000); sys.exit(7)"],
                 environment: ProcessInfo.processInfo.environment,
-                timeout: 5,
+                timeout: .infinity,
                 label: "python oversized stderr")
             Issue.record("Expected non-zero exit")
         } catch let error as SubprocessRunnerError {
@@ -151,26 +152,29 @@ struct SubprocessRunnerTests {
         import subprocess
         import sys
 
+        ready_read, ready_write = os.pipe()
         child = subprocess.Popen(
-            [sys.executable, "-c", "import time; time.sleep(5)"],
+            [sys.executable, "-c", "import os,signal,sys; os.write(int(sys.argv[1]), b'R'); signal.pause()",
+             str(ready_write)],
             start_new_session=True,
+            pass_fds=(ready_write,),
         )
         with open(os.environ["CODEXBAR_TEST_CHILD_PID_FILE"], "w") as handle:
             handle.write(str(child.pid))
+        os.read(ready_read, 1)
         print("parent-output", flush=True)
         """
 
-        let start = Date()
         let result = try await SubprocessRunner.run(
             binary: "/usr/bin/python3",
             arguments: ["-c", script],
             environment: environment,
-            timeout: 5,
+            timeout: .infinity,
             label: "detached-output-holder")
-        let elapsed = Date().timeIntervalSince(start)
 
         #expect(result.stdout.contains("parent-output"))
-        #expect(elapsed < 3, "Output drain should not wait for the detached child, took \(elapsed)s")
+        let childPID = try #require(KiroProcessTestSupport.readPID(from: childPIDFile))
+        #expect(kill(childPID, 0) == 0)
     }
 
     /// Regression test for #474: a hung subprocess must be killed and throw `.timedOut`
@@ -181,13 +185,19 @@ struct SubprocessRunnerTests {
     /// to `DispatchQueue.global()`, making this test reliable.
     @Test
     func `throws timed out when process hangs`() async throws {
-        let start = Date()
+        let stdin = Pipe()
+        defer {
+            try? stdin.fileHandleForWriting.close()
+            try? stdin.fileHandleForReading.close()
+        }
+        // Hold stdin open so only termination, not natural completion, can release the child.
         do {
             _ = try await SubprocessRunner.run(
-                binary: "/bin/sleep",
-                arguments: ["5"],
-                environment: ProcessInfo.processInfo.environment,
+                binary: "/bin/cat",
+                arguments: [],
+                environment: [:],
                 timeout: 1,
+                standardInput: stdin,
                 label: "hung-process-test")
             Issue.record("Expected SubprocessRunnerError.timedOut but no error was thrown")
         } catch let error as SubprocessRunnerError {
@@ -199,10 +209,6 @@ struct SubprocessRunnerTests {
         } catch {
             Issue.record("Expected SubprocessRunnerError.timedOut, got unexpected error: \(error)")
         }
-
-        let elapsed = Date().timeIntervalSince(start)
-        // Must complete in well under 5s (the sleep duration). Allow generous bound for CI.
-        #expect(elapsed < 3, "Timeout should fire in ~1s, not wait for process to exit naturally")
     }
 
     @Test
@@ -219,93 +225,125 @@ struct SubprocessRunnerTests {
         import os
         import subprocess
         import sys
-        import time
+        import signal
 
         child = subprocess.Popen(
-            [sys.executable, "-c", "import time; time.sleep(30)"],
+            [sys.executable, "-c", "import signal; signal.pause()"],
             start_new_session=True,
         )
         with open(os.environ["CODEXBAR_TEST_CHILD_PID_FILE"], "w") as handle:
             handle.write(str(child.pid))
-        time.sleep(30)
+        sys.stdin.read(1)
         """
 
+        let stdin = Pipe()
+        defer { try? stdin.fileHandleForWriting.close() }
+        let timeouts = AsyncStream.makeStream(of: (@Sendable () -> Void).self)
+        defer { timeouts.continuation.finish() }
+        let schedule: @Sendable (TimeInterval, @escaping @Sendable () -> Void) -> Void = { budget, fire in
+            #expect(budget == 0)
+            timeouts.continuation.yield(fire)
+        }
+        let task = Task {
+            try await SubprocessRunner.$scheduleTimeout.withValue(schedule) {
+                try await SubprocessRunner.run(
+                    binary: "/usr/bin/python3",
+                    arguments: ["-c", script],
+                    environment: environment,
+                    timeout: 0,
+                    standardInput: stdin,
+                    label: "escaped-descendant")
+            }
+        }
+        defer { task.cancel() }
+        let childPID = try await KiroProcessTestSupport.waitForPID(in: childPIDFile)
+        defer { _ = kill(childPID, SIGKILL) }
+        var iterator = timeouts.stream.makeAsyncIterator()
+        let fire = try #require(await iterator.next())
+        DispatchQueue.global().async(execute: fire)
         do {
-            _ = try await SubprocessRunner.run(
-                binary: "/usr/bin/python3",
-                arguments: ["-c", script],
-                environment: environment,
-                // Python must start and fork before the timeout can exercise descendant cleanup.
-                // Even the loaded-runner budget stays well below the fixture's 30-second lifetime.
-                timeout: 3 * TestTimingBudget.slowdownFactor,
-                label: "escaped-descendant")
+            _ = try await task.value
             Issue.record("Expected the escaped-descendant timeout")
         } catch let error as SubprocessRunnerError {
             guard case let .timedOut(label) = error else { throw error }
             #expect(label == "escaped-descendant")
         }
 
-        let text = try String(contentsOf: childPIDFile, encoding: .utf8)
-        let childPID = try #require(pid_t(text.trimmingCharacters(in: .whitespacesAndNewlines)))
-        defer { _ = kill(childPID, SIGKILL) }
-
-        let deadline = Date().addingTimeInterval(1)
-        while kill(childPID, 0) == 0, Date() < deadline {
-            try await Task.sleep(for: .milliseconds(20))
-        }
+        try await KiroProcessTestSupport.waitForExit(
+            of: childPID, timeout: .seconds(20), description: "escaped descendant exit after timeout")
         #expect(kill(childPID, 0) == -1)
     }
 
     /// Multiple concurrent hung subprocesses must all time out independently, proving that
     /// one blocked subprocess does not starve the timeout mechanism of others.
     /// This is the core scenario that caused the original permanent-refresh-stall bug.
-    @Test
+    @Test(.timeLimit(.minutes(1)))
     func `concurrent hung processes all time out`() async {
-        let start = Date()
         let count = 8
-
-        await withTaskGroup(of: Void.self) { group in
-            for i in 0..<count {
-                group.addTask {
-                    do {
-                        _ = try await SubprocessRunner.run(
-                            binary: "/bin/sleep",
-                            arguments: ["30"],
-                            environment: ProcessInfo.processInfo.environment,
-                            timeout: 2,
-                            label: "concurrent-hung-\(i)")
-                        Issue.record("Expected .timedOut for concurrent-hung-\(i)")
-                    } catch let error as SubprocessRunnerError {
-                        guard case .timedOut = error else {
-                            Issue.record("Expected .timedOut for concurrent-hung-\(i), got \(error)")
-                            return
+        let fired = AsyncStream.makeStream(of: Void.self)
+        let release = DispatchSemaphore(value: 0)
+        let holdTimeout: @Sendable () -> Void = {
+            fired.continuation.yield(())
+            #expect(release.wait(timeout: .now() + 30) == .success)
+        }
+        let outcomes = Task {
+            defer { fired.continuation.finish() }
+            return await SubprocessRunner.$timeoutWillFire.withValue(holdTimeout) {
+                await withTaskGroup(of: Bool.self, returning: [Bool].self) { group in
+                    for index in 0..<count {
+                        group.addTask {
+                            let stdin = Pipe()
+                            defer {
+                                try? stdin.fileHandleForWriting.close()
+                                try? stdin.fileHandleForReading.close()
+                            }
+                            do {
+                                _ = try await SubprocessRunner.run(
+                                    binary: "/bin/cat",
+                                    arguments: [],
+                                    environment: [:],
+                                    timeout: 0.1,
+                                    standardInput: stdin,
+                                    label: "concurrent-hung-\(index)")
+                                return false
+                            } catch SubprocessRunnerError.timedOut {
+                                return true
+                            } catch {
+                                Issue.record("Unexpected error: \(error)")
+                                return false
+                            }
                         }
-                    } catch {
-                        Issue.record("Unexpected error for concurrent-hung-\(i): \(error)")
                     }
+                    return await group.reduce(into: []) { $0.append($1) }
                 }
             }
         }
-
-        let elapsed = Date().timeIntervalSince(start)
-        // Under release-load parallel tests the runner can be CPU-starved, but it should still finish far before
-        // the natural sleep exit and below a serial 8 * 2s timeout chain.
-        #expect(
-            elapsed < 15,
-            "All \(count) concurrent timeouts should fire in ~2s, took \(elapsed)s")
+        var reached = 0
+        for await _ in fired.stream {
+            reached += 1
+            if reached == count { break }
+        }
+        #expect(reached == count)
+        // All timeout handlers must be in flight together, before any is allowed to kill its child.
+        for _ in 0..<count {
+            release.signal()
+        }
+        #expect(await outcomes.value == Array(repeating: true, count: count))
     }
 
-    /// Stress-test the timeout race guard: with very short timeouts, the exit-code task
-    /// and the timeout task race tightly, exercising the KillFlag synchronization path.
+    /// Forced exits must retain timeout classification even when the caller resumes after process exit.
     @Test
     func `timeout race stress`() async {
         for i in 0..<20 {
+            let stdin = Pipe()
+            defer { try? stdin.fileHandleForWriting.close() }
             do {
                 _ = try await SubprocessRunner.run(
-                    binary: "/bin/sleep",
-                    arguments: ["1"],
-                    environment: ProcessInfo.processInfo.environment,
-                    timeout: 0.1,
+                    binary: "/bin/cat",
+                    arguments: [],
+                    environment: [:],
+                    timeout: 0,
+                    standardInput: stdin,
                     label: "race-stress-\(i)")
                 Issue.record("Expected .timedOut for iteration \(i)")
             } catch let error as SubprocessRunnerError {
@@ -321,30 +359,37 @@ struct SubprocessRunnerTests {
 
     @Test
     func `cancellation terminates hung process promptly`() async throws {
-        let start = Date()
+        let pidFile = FileManager.default.temporaryDirectory
+            .appendingPathComponent("codexbar-cancelled-process-\(UUID().uuidString).pid")
+        defer {
+            if let pid = KiroProcessTestSupport.readPID(from: pidFile) { _ = kill(pid, SIGKILL) }
+            try? FileManager.default.removeItem(at: pidFile)
+        }
         let task = Task {
             try await SubprocessRunner.run(
-                binary: "/bin/sleep",
-                arguments: ["10"],
-                environment: ProcessInfo.processInfo.environment,
-                timeout: 30,
+                binary: "/usr/bin/python3",
+                arguments: [
+                    "-c",
+                    "import os,signal,sys; " +
+                        "open(sys.argv[1], 'w').write(str(os.getpid())); signal.pause()",
+                    pidFile.path,
+                ],
+                environment: [:],
+                timeout: .infinity,
                 label: "cancelled-hung-process")
         }
-
-        try await Task.sleep(for: .milliseconds(100))
+        defer { task.cancel() }
+        let pid = try await KiroProcessTestSupport.waitForPID(in: pidFile)
+        #expect(kill(pid, 0) == 0)
         task.cancel()
 
         do {
             _ = try await task.value
             Issue.record("Expected CancellationError but subprocess completed")
         } catch is CancellationError {
-            // Expected: cancellation should tear down the child process immediately.
-        } catch {
-            Issue.record("Expected CancellationError, got \(error)")
+            // There is no timeout or natural exit path to mask missing cancellation teardown.
         }
-
-        let elapsed = Date().timeIntervalSince(start)
-        #expect(elapsed < 5, "Cancelled subprocess should not wait for timeout or natural exit")
+        #expect(kill(pid, 0) == -1)
     }
 
     /// Verify that many concurrent SubprocessRunner calls complete without starving each other.
@@ -354,10 +399,10 @@ struct SubprocessRunnerTests {
             for i in 0..<20 {
                 group.addTask {
                     try await SubprocessRunner.run(
-                        binary: "/bin/sleep",
-                        arguments: ["0.2"],
-                        environment: ProcessInfo.processInfo.environment,
-                        timeout: 10,
+                        binary: "/bin/echo",
+                        arguments: ["fixture"],
+                        environment: [:],
+                        timeout: .infinity,
                         label: "concurrent-\(i)")
                 }
             }
@@ -368,5 +413,51 @@ struct SubprocessRunnerTests {
             }
             #expect(count == 20, "All 20 concurrent calls should complete")
         }
+    }
+
+    @Test
+    func `reapDescendants kills a session-escaped child after the parent exits`() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("codexbar-reap-\(UUID().uuidString)", isDirectory: true)
+        let childPIDFile = root.appendingPathComponent("child.pid")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer {
+            if let text = try? String(contentsOf: childPIDFile, encoding: .utf8),
+               let childPID = pid_t(text.trimmingCharacters(in: .whitespacesAndNewlines))
+            {
+                _ = kill(childPID, SIGKILL)
+            }
+            try? FileManager.default.removeItem(at: root)
+        }
+
+        let environment = ["CODEXBAR_TEST_CHILD_PID_FILE": childPIDFile.path]
+        let script = """
+        import os
+        import subprocess
+        import sys
+        import signal
+
+        child = subprocess.Popen(
+            [sys.executable, "-c", "import signal; signal.pause()"],
+            start_new_session=True,
+        )
+        with open(os.environ["CODEXBAR_TEST_CHILD_PID_FILE"], "w") as handle:
+            handle.write(str(child.pid))
+        """
+
+        _ = try await SubprocessRunner.run(
+            binary: "/usr/bin/python3",
+            arguments: ["-c", script],
+            environment: environment,
+            timeout: .infinity,
+            currentDirectoryURL: root,
+            reapDescendants: true,
+            label: "reap-escaped-child")
+
+        let text = try String(contentsOf: childPIDFile, encoding: .utf8)
+        let childPID = try #require(pid_t(text.trimmingCharacters(in: .whitespacesAndNewlines)))
+        try await KiroProcessTestSupport.waitForExit(
+            of: childPID, timeout: .seconds(20), description: "escaped descendant exit after ownership cleanup")
+        #expect(kill(childPID, 0) == -1)
     }
 }

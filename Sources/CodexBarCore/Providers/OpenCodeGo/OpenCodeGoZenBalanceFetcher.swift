@@ -3,80 +3,6 @@ import Foundation
 import FoundationNetworking
 #endif
 
-private final class OpenCodeGoZenBalanceTaskRace: @unchecked Sendable {
-    private let lock = NSLock()
-    private let sourceTask: Task<Double?, Error>
-    private var result: Result<Double?, Error>?
-    private var continuation: CheckedContinuation<Double?, Error>?
-    private var observerTask: Task<Void, Never>?
-    private var timeoutTask: Task<Void, Never>?
-
-    init(sourceTask: Task<Double?, Error>) {
-        self.sourceTask = sourceTask
-    }
-
-    func value(timeout: Duration? = nil) async throws -> Double? {
-        try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { continuation in
-                self.lock.lock()
-                if let result = self.result {
-                    self.lock.unlock()
-                    continuation.resume(with: result)
-                    return
-                }
-
-                self.continuation = continuation
-                let sourceTask = self.sourceTask
-                self.observerTask = Task { [weak self] in
-                    do {
-                        let value = try await sourceTask.value
-                        self?.resolve(.success(value), cancelSource: false)
-                    } catch {
-                        self?.resolve(.failure(error), cancelSource: false)
-                    }
-                }
-                if let timeout {
-                    self.timeoutTask = Task { [weak self] in
-                        do {
-                            try await Task.sleep(for: timeout)
-                            self?.resolve(.success(nil), cancelSource: true)
-                        } catch {
-                            // The source completed or the caller canceled the race.
-                        }
-                    }
-                }
-                self.lock.unlock()
-            }
-        } onCancel: {
-            self.resolve(.failure(CancellationError()), cancelSource: true)
-        }
-    }
-
-    private func resolve(_ result: Result<Double?, Error>, cancelSource: Bool) {
-        self.lock.lock()
-        guard self.result == nil else {
-            self.lock.unlock()
-            return
-        }
-
-        self.result = result
-        let continuation = self.continuation
-        self.continuation = nil
-        let observerTask = self.observerTask
-        let timeoutTask = self.timeoutTask
-        self.observerTask = nil
-        self.timeoutTask = nil
-        self.lock.unlock()
-
-        if cancelSource {
-            self.sourceTask.cancel()
-        }
-        observerTask?.cancel()
-        timeoutTask?.cancel()
-        continuation?.resume(with: result)
-    }
-}
-
 extension OpenCodeGoUsageFetcher {
     static let optionalZenBalanceTimeout: TimeInterval = 5
     static let optionalZenBalanceStartDelay: Duration = .milliseconds(25)
@@ -91,37 +17,12 @@ extension OpenCodeGoUsageFetcher {
         return url
     }
 
-    static func fetchOptionalZenBalance(
-        workspaceID: String,
-        cookieHeader: String,
-        timeout: TimeInterval,
-        session: URLSession) async throws -> Double?
-    {
-        do {
-            let balance = try await self.fetchZenBalance(
-                workspaceID: workspaceID,
-                cookieHeader: cookieHeader,
-                timeout: timeout,
-                session: session)
-            try Task.checkCancellation()
-            return balance
-        } catch is CancellationError {
-            throw CancellationError()
-        } catch {
-            if Task.isCancelled {
-                throw CancellationError()
-            }
-            return nil
-        }
-    }
-
     static func completedOptionalZenBalance(
         from task: Task<Double?, Error>,
         timeout: Duration? = Self.optionalZenBalanceJoinGrace) async throws -> Double?
     {
-        let race = OpenCodeGoZenBalanceTaskRace(sourceTask: task)
         do {
-            return try await race.value(timeout: timeout)
+            return try await self.completedZenBalance(from: task, timeout: timeout)
         } catch is CancellationError {
             throw CancellationError()
         } catch {
@@ -134,48 +35,50 @@ extension OpenCodeGoUsageFetcher {
     /// grace is unchanged; only completeness reads use the optional-balance timeout.
     static func optionalZenBalanceJoinTimeout(
         since startedAt: ContinuousClock.Instant,
-        waitForZenBalance: Bool) -> Duration
+        waitForZenBalance: Bool,
+        now: ContinuousClock.Instant = ContinuousClock.now) -> Duration
     {
         guard waitForZenBalance else { return self.optionalZenBalanceJoinGrace }
-        let remaining = .seconds(Self.optionalZenBalanceTimeout) - (ContinuousClock.now - startedAt)
+        let elapsed = startedAt.duration(to: now)
+        let remaining = Duration.seconds(Self.optionalZenBalanceTimeout) - elapsed
         return max(Duration.zero, remaining)
     }
 
-    static func completedRequiredZenBalance(from task: Task<Double?, Error>) async throws -> Double? {
-        let race = OpenCodeGoZenBalanceTaskRace(sourceTask: task)
-        return try await race.value()
-    }
-
-    static func parseZenBalance(text: String) -> Double? {
-        OpenCodeGoZenBalanceParser.parse(text: text)
-    }
-
-    static func fetchZenBalance(
-        workspaceID: String,
-        cookieHeader: String,
-        timeout: TimeInterval,
-        session: URLSession) async throws -> Double?
+    static func completedZenBalance(
+        from task: Task<Double?, Error>,
+        timeout: Duration?) async throws -> Double?
     {
-        let text = try await self.fetchPageText(
-            url: self.zenDashboardURL(workspaceID: workspaceID),
-            cookieHeader: cookieHeader,
-            timeout: timeout,
-            session: session)
-        if self.looksSignedOut(text: text) {
-            throw OpenCodeGoUsageError.invalidCredentials
+        switch await BoundedTaskJoin(sourceTask: task).value(joinGrace: timeout) {
+        case let .value(value): value
+        case .timedOut: nil
+        case let .failure(error): throw error
         }
-        if let balance = self.parseZenBalance(text: text) {
-            return balance
-        }
+    }
 
-        let billingText = try await self.fetchZenBillingText(
-            workspaceID: workspaceID,
-            cookieHeader: cookieHeader,
-            timeout: timeout,
-            session: session)
-        if self.looksSignedOut(text: billingText) {
-            throw OpenCodeGoUsageError.invalidCredentials
-        }
-        return OpenCodeGoZenBalanceParser.parseBillingServerResponse(text: billingText)
+    static func fetchZenBalance(_ request: ZenBalanceRequest) async throws -> Double? {
+        try await OpenCodeLegacyFallback.fetch(
+            cookieHeader: request.cookieHeader,
+            isUsableLegacyValue: { $0 != nil },
+            console: {
+                let text = try await self.fetchConsoleText(
+                    url: self.consoleBillingStatusURL,
+                    workspaceID: request.workspaceID,
+                    cookieHeader: request.cookieHeader,
+                    timeout: request.timeout,
+                    session: request.session)
+                return try OpenCodeGoZenBalanceParser.parseConsoleBillingStatus(text: text)
+            },
+            legacy: {
+                let text = try await self.fetchPageText(
+                    url: self.zenDashboardURL(workspaceID: request.workspaceID),
+                    cookieHeader: request.cookieHeader,
+                    timeout: request.timeout,
+                    session: request.session)
+                if let balance = OpenCodeGoZenBalanceParser.parse(text: text) {
+                    return balance
+                }
+                let billingText = try await self.fetchZenBillingText(request)
+                return OpenCodeGoZenBalanceParser.parseBillingServerResponse(text: billingText)
+            })
     }
 }

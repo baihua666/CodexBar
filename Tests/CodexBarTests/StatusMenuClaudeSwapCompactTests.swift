@@ -17,6 +17,7 @@ final class StatusMenuClaudeSwapCompactTests: XCTestCase {
         StatusItemController.setMenuRefreshEnabledForTesting(false)
         let settings = testSettingsStore(
             suiteName: "StatusMenuClaudeSwapCompactTests",
+            userDefaults: InMemoryUserDefaults(),
             tokenAccountStore: InMemoryTokenAccountStore())
         settings.providerDetectionCompleted = true
         settings.statusChecksEnabled = false
@@ -48,10 +49,11 @@ final class StatusMenuClaudeSwapCompactTests: XCTestCase {
         isActive: Bool = false,
         sessionUsed: Double,
         weeklyUsed: Double,
-        canActivate: Bool = true) -> ProviderAccountUsageSnapshot
+        canActivate: Bool = true,
+        source: String = "claude-swap") -> ProviderAccountUsageSnapshot
     {
         ProviderAccountUsageSnapshot(
-            id: ProviderAccountIdentity(source: "claude-swap", opaqueID: String(slot)),
+            id: ProviderAccountIdentity(source: source, opaqueID: String(slot)),
             provider: .claude,
             displayLabel: email,
             isActive: isActive,
@@ -170,6 +172,32 @@ final class StatusMenuClaudeSwapCompactTests: XCTestCase {
         XCTAssertFalse(self.representedIDs(in: menu).contains { $0.hasPrefix("menuCard") })
     }
 
+    func test_segmentedClaudeSwapMenuKeepsSwitchHeadingAndNoActiveNotice() {
+        let inactive = self.account(slot: 7, email: "inactive@example.com", sessionUsed: 10, weeklyUsed: 20)
+        let other = self.account(slot: 9, email: "other@example.com", sessionUsed: 30, weeklyUsed: 40)
+        let (controller, _) = self.makeController(accounts: [inactive, other], layout: .segmented)
+        defer { controller.releaseStatusItemsForTesting() }
+        let menu = controller.makeMenu(for: .claude)
+        controller.menuWillOpen(menu)
+        XCTAssertTrue(menu.items.contains { $0.title == "Switch Claude Code account" })
+        XCTAssertFalse(menu.items.contains { $0.title == "Claude accounts in tcr" })
+        XCTAssertTrue(menu.items.contains { $0.title == "No active account" })
+    }
+
+    func test_segmentedTcrMenuNamesThePoolWithoutSwitchOrNoActiveNotice() {
+        let first = self.account(
+            slot: 1, email: "alice@example.com", sessionUsed: 10, weeklyUsed: 20, canActivate: false, source: "tcr")
+        let second = self.account(
+            slot: 2, email: "bob@example.com", sessionUsed: 30, weeklyUsed: 40, canActivate: false, source: "tcr")
+        let (controller, _) = self.makeController(accounts: [first, second], layout: .segmented)
+        defer { controller.releaseStatusItemsForTesting() }
+        let menu = controller.makeMenu(for: .claude)
+        controller.menuWillOpen(menu)
+        XCTAssertTrue(menu.items.contains { $0.title == "Claude accounts in tcr" })
+        XCTAssertFalse(menu.items.contains { $0.title == "Switch Claude Code account" })
+        XCTAssertFalse(menu.items.contains { $0.title == "No active account" })
+    }
+
     func test_segmentedInspectionPreservesNoActiveAccountNotice() {
         let sentinel = self.account(
             slot: 9, email: "expired@example.com", sessionUsed: 0, weeklyUsed: 0, canActivate: false)
@@ -223,7 +251,7 @@ final class StatusMenuClaudeSwapCompactTests: XCTestCase {
     func test_expandedHealthyTailShowsAllCompactRows() {
         let (controller, _) = self.makeController(accounts: self.sixAccounts())
         defer { controller.releaseStatusItemsForTesting() }
-        controller.compactAccountExpandedHealthyTailProviders = [.claude]
+        controller.menuSession.toggleHealthyTail(for: .claude)
 
         let menu = controller.makeMenu(for: .claude)
         controller.menuWillOpen(menu)
@@ -236,6 +264,7 @@ final class StatusMenuClaudeSwapCompactTests: XCTestCase {
             "claudeSwapCompact-2",
             "claudeSwapCompact-6",
             "claudeSwapCompact-3",
+            "claudeSwapCollapsed",
         ])
     }
 
@@ -252,18 +281,24 @@ final class StatusMenuClaudeSwapCompactTests: XCTestCase {
         XCTAssertEqual(ids, ["menuCard-0", "menuCard-1", "menuCard-2"])
     }
 
-    func test_menuCloseResetsExpansionState() {
+    func test_menuClosePreservesExpandedCardsAndHealthyTail() {
         let accounts = self.sixAccounts()
         let (controller, _) = self.makeController(accounts: accounts)
         defer { controller.releaseStatusItemsForTesting() }
         controller.compactAccountExpandedIDs = [accounts[4].id]
-        controller.compactAccountExpandedHealthyTailProviders = [.claude]
+        controller.menuSession.toggleHealthyTail(for: .claude)
 
         let menu = controller.makeMenu(for: .claude)
         controller.menuWillOpen(menu)
         controller.menuDidClose(menu)
 
-        XCTAssertTrue(controller.compactAccountExpandedIDs.isEmpty)
-        XCTAssertTrue(controller.compactAccountExpandedHealthyTailProviders.isEmpty)
+        XCTAssertEqual(controller.compactAccountExpandedIDs, [accounts[4].id])
+        XCTAssertEqual(controller.menuSession.expandedHealthyTailProviders, [.claude])
+
+        controller.menuWillOpen(menu)
+        let ids = self.representedIDs(in: menu)
+        XCTAssertTrue(ids.contains("claudeSwapCard-\(accounts[4].id.opaqueID)"))
+        XCTAssertFalse(ids.contains("claudeSwapCompact-\(accounts[4].id.opaqueID)"))
+        controller.menuDidClose(menu)
     }
 }

@@ -13,22 +13,14 @@ struct CodexConsumerProjectionTests {
         store._setSnapshotForTesting(
             UsageSnapshot(
                 primary: nil,
-                secondary: RateWindow(
-                    usedPercent: 25,
-                    windowMinutes: 10080,
-                    resetsAt: now.addingTimeInterval(3600),
-                    resetDescription: nil),
+                secondary: Self.window(usedPercent: 25, windowMinutes: 10080, resetsAt: now.addingTimeInterval(3600)),
                 updatedAt: now),
             provider: .codex)
         store.credits = CreditsSnapshot(remaining: 42, events: [], updatedAt: now)
         store.openAIDashboard = OpenAIDashboardSnapshot(
             signedInEmail: "codex@example.com",
             codeReviewRemainingPercent: 88,
-            codeReviewLimit: RateWindow(
-                usedPercent: 12,
-                windowMinutes: nil,
-                resetsAt: now.addingTimeInterval(7200),
-                resetDescription: nil),
+            codeReviewLimit: Self.window(usedPercent: 12, windowMinutes: nil, resetsAt: now.addingTimeInterval(7200)),
             creditEvents: [],
             dailyBreakdown: [OpenAIDashboardDailyBreakdown(day: "2024-01-01", services: [], totalCreditsUsed: 3)],
             usageBreakdown: [OpenAIDashboardDailyBreakdown(day: "2024-01-01", services: [], totalCreditsUsed: 4)],
@@ -57,16 +49,8 @@ struct CodexConsumerProjectionTests {
 
         store._setSnapshotForTesting(
             UsageSnapshot(
-                primary: RateWindow(
-                    usedPercent: 15,
-                    windowMinutes: 300,
-                    resetsAt: now.addingTimeInterval(1800),
-                    resetDescription: nil),
-                secondary: RateWindow(
-                    usedPercent: 30,
-                    windowMinutes: 10080,
-                    resetsAt: now.addingTimeInterval(3600),
-                    resetDescription: nil),
+                primary: Self.window(usedPercent: 15, windowMinutes: 300, resetsAt: now.addingTimeInterval(1800)),
+                secondary: Self.window(usedPercent: 30, windowMinutes: 10080, resetsAt: now.addingTimeInterval(3600)),
                 updatedAt: now),
             provider: .codex)
         store.openAIDashboard = OpenAIDashboardSnapshot(
@@ -96,11 +80,7 @@ struct CodexConsumerProjectionTests {
 
         store._setSnapshotForTesting(
             UsageSnapshot(
-                primary: RateWindow(
-                    usedPercent: 18,
-                    windowMinutes: 300,
-                    resetsAt: now.addingTimeInterval(1800),
-                    resetDescription: nil),
+                primary: Self.window(usedPercent: 18, windowMinutes: 300, resetsAt: now.addingTimeInterval(1800)),
                 secondary: nil,
                 updatedAt: now),
             provider: .codex)
@@ -119,11 +99,7 @@ struct CodexConsumerProjectionTests {
         store._setErrorForTesting("Live codex error", provider: .codex)
 
         let overrideSnapshot = UsageSnapshot(
-            primary: RateWindow(
-                usedPercent: 55,
-                windowMinutes: 300,
-                resetsAt: now.addingTimeInterval(1200),
-                resetDescription: nil),
+            primary: Self.window(usedPercent: 55, windowMinutes: 300, resetsAt: now.addingTimeInterval(1200)),
             secondary: nil,
             updatedAt: now)
 
@@ -209,16 +185,8 @@ struct CodexConsumerProjectionTests {
 
         store._setSnapshotForTesting(
             UsageSnapshot(
-                primary: RateWindow(
-                    usedPercent: 100,
-                    windowMinutes: 300,
-                    resetsAt: now.addingTimeInterval(1800),
-                    resetDescription: nil),
-                secondary: RateWindow(
-                    usedPercent: 40,
-                    windowMinutes: 10080,
-                    resetsAt: now.addingTimeInterval(3600),
-                    resetDescription: nil),
+                primary: Self.window(usedPercent: 100, windowMinutes: 300, resetsAt: now.addingTimeInterval(1800)),
+                secondary: Self.window(usedPercent: 40, windowMinutes: 10080, resetsAt: now.addingTimeInterval(3600)),
                 updatedAt: now),
             provider: .codex)
         store.credits = CreditsSnapshot(remaining: 80, events: [], updatedAt: now)
@@ -235,11 +203,7 @@ struct CodexConsumerProjectionTests {
 
         store._setSnapshotForTesting(
             UsageSnapshot(
-                primary: RateWindow(
-                    usedPercent: 100,
-                    windowMinutes: 300,
-                    resetsAt: now.addingTimeInterval(1800),
-                    resetDescription: nil),
+                primary: Self.window(usedPercent: 100, windowMinutes: 300, resetsAt: now.addingTimeInterval(1800)),
                 secondary: nil,
                 updatedAt: now),
             provider: .codex)
@@ -316,11 +280,7 @@ struct CodexConsumerProjectionTests {
 
         store._setSnapshotForTesting(
             UsageSnapshot(
-                primary: RateWindow(
-                    usedPercent: 20,
-                    windowMinutes: 300,
-                    resetsAt: now.addingTimeInterval(1800),
-                    resetDescription: nil),
+                primary: Self.window(usedPercent: 20, windowMinutes: 300, resetsAt: now.addingTimeInterval(1800)),
                 secondary: nil,
                 updatedAt: now),
             provider: .codex)
@@ -456,11 +416,7 @@ struct CodexConsumerProjectionTests {
     func `existing rate limit meter wins over monthly credit limit`() {
         let store = self.makeStore(suite: "CodexConsumerProjectionTests-rate-limit-priority")
         let now = Date(timeIntervalSince1970: 1_700_000_000)
-        let primary = RateWindow(
-            usedPercent: 12,
-            windowMinutes: 300,
-            resetsAt: now.addingTimeInterval(3600),
-            resetDescription: nil)
+        let primary = Self.window(usedPercent: 12, windowMinutes: 300, resetsAt: now.addingTimeInterval(3600))
 
         store._setSnapshotForTesting(
             UsageSnapshot(
@@ -501,16 +457,8 @@ struct CodexConsumerProjectionTests {
 
         store._setSnapshotForTesting(
             UsageSnapshot(
-                primary: RateWindow(
-                    usedPercent: 1,
-                    windowMinutes: 300,
-                    resetsAt: sessionReset,
-                    resetDescription: nil),
-                secondary: RateWindow(
-                    usedPercent: 157,
-                    windowMinutes: 10080,
-                    resetsAt: weeklyReset,
-                    resetDescription: nil),
+                primary: Self.window(usedPercent: 1, windowMinutes: 300, resetsAt: sessionReset),
+                secondary: Self.window(usedPercent: 157, windowMinutes: 10080, resetsAt: weeklyReset),
                 updatedAt: now),
             provider: .codex)
 
@@ -534,16 +482,8 @@ struct CodexConsumerProjectionTests {
 
         store._setSnapshotForTesting(
             UsageSnapshot(
-                primary: RateWindow(
-                    usedPercent: 100,
-                    windowMinutes: 300,
-                    resetsAt: sessionReset,
-                    resetDescription: nil),
-                secondary: RateWindow(
-                    usedPercent: 157,
-                    windowMinutes: 10080,
-                    resetsAt: weeklyReset,
-                    resetDescription: nil),
+                primary: Self.window(usedPercent: 100, windowMinutes: 300, resetsAt: sessionReset),
+                secondary: Self.window(usedPercent: 157, windowMinutes: 10080, resetsAt: weeklyReset),
                 updatedAt: now),
             provider: .codex)
 
@@ -592,11 +532,7 @@ struct CodexConsumerProjectionTests {
 
         store._setSnapshotForTesting(
             UsageSnapshot(
-                primary: RateWindow(
-                    usedPercent: 100,
-                    windowMinutes: 300,
-                    resetsAt: nil,
-                    resetDescription: nil),
+                primary: Self.window(usedPercent: 100, windowMinutes: 300),
                 secondary: RateWindow(
                     usedPercent: 100,
                     windowMinutes: 10080,
@@ -626,11 +562,7 @@ struct CodexConsumerProjectionTests {
                     windowMinutes: 300,
                     resetsAt: sessionReset,
                     resetDescription: "in 42m"),
-                secondary: RateWindow(
-                    usedPercent: 100,
-                    windowMinutes: 10080,
-                    resetsAt: nil,
-                    resetDescription: nil),
+                secondary: Self.window(usedPercent: 100, windowMinutes: 10080),
                 updatedAt: now),
             provider: .codex)
 
@@ -652,16 +584,8 @@ struct CodexConsumerProjectionTests {
 
         store._setSnapshotForTesting(
             UsageSnapshot(
-                primary: RateWindow(
-                    usedPercent: 1,
-                    windowMinutes: 300,
-                    resetsAt: sessionReset,
-                    resetDescription: nil),
-                secondary: RateWindow(
-                    usedPercent: 100,
-                    windowMinutes: 10080,
-                    resetsAt: weeklyReset,
-                    resetDescription: nil),
+                primary: Self.window(usedPercent: 1, windowMinutes: 300, resetsAt: sessionReset),
+                secondary: Self.window(usedPercent: 100, windowMinutes: 10080, resetsAt: weeklyReset),
                 updatedAt: snapshotCapturedAt),
             provider: .codex)
         store.credits = CreditsSnapshot(remaining: 80, events: [], updatedAt: now)
@@ -683,16 +607,8 @@ struct CodexConsumerProjectionTests {
 
         store._setSnapshotForTesting(
             UsageSnapshot(
-                primary: RateWindow(
-                    usedPercent: 1,
-                    windowMinutes: 300,
-                    resetsAt: sessionReset,
-                    resetDescription: nil),
-                secondary: RateWindow(
-                    usedPercent: 100,
-                    windowMinutes: 10080,
-                    resetsAt: weeklyReset,
-                    resetDescription: nil),
+                primary: Self.window(usedPercent: 1, windowMinutes: 300, resetsAt: sessionReset),
+                secondary: Self.window(usedPercent: 100, windowMinutes: 10080, resetsAt: weeklyReset),
                 updatedAt: now),
             provider: .codex)
 
@@ -711,16 +627,8 @@ struct CodexConsumerProjectionTests {
 
         store._setSnapshotForTesting(
             UsageSnapshot(
-                primary: RateWindow(
-                    usedPercent: 1,
-                    windowMinutes: 300,
-                    resetsAt: sessionReset,
-                    resetDescription: nil),
-                secondary: RateWindow(
-                    usedPercent: 100,
-                    windowMinutes: 10080,
-                    resetsAt: now,
-                    resetDescription: nil),
+                primary: Self.window(usedPercent: 1, windowMinutes: 300, resetsAt: sessionReset),
+                secondary: Self.window(usedPercent: 100, windowMinutes: 10080, resetsAt: now),
                 updatedAt: now.addingTimeInterval(-3600)),
             provider: .codex)
 
@@ -738,16 +646,14 @@ struct CodexConsumerProjectionTests {
 
         store._setSnapshotForTesting(
             UsageSnapshot(
-                primary: RateWindow(
+                primary: Self.window(
                     usedPercent: 55,
                     windowMinutes: 43200,
-                    resetsAt: now.addingTimeInterval(24 * 86400),
-                    resetDescription: nil),
-                secondary: RateWindow(
+                    resetsAt: now.addingTimeInterval(24 * 86400)),
+                secondary: Self.window(
                     usedPercent: 5,
                     windowMinutes: 10080,
-                    resetsAt: now.addingTimeInterval(7 * 86400),
-                    resetDescription: nil),
+                    resetsAt: now.addingTimeInterval(7 * 86400)),
                 updatedAt: now),
             provider: .codex)
 
@@ -764,16 +670,8 @@ struct CodexConsumerProjectionTests {
         let store = self.makeStore(suite: "CodexConsumerProjectionTests-30day-automatic")
         let now = Date(timeIntervalSince1970: 1_800_000_000)
         let snapshot = UsageSnapshot(
-            primary: RateWindow(
-                usedPercent: 55,
-                windowMinutes: 43200,
-                resetsAt: now.addingTimeInterval(24 * 86400),
-                resetDescription: nil),
-            secondary: RateWindow(
-                usedPercent: 5,
-                windowMinutes: 10080,
-                resetsAt: now.addingTimeInterval(7 * 86400),
-                resetDescription: nil),
+            primary: Self.window(usedPercent: 55, windowMinutes: 43200, resetsAt: now.addingTimeInterval(24 * 86400)),
+            secondary: Self.window(usedPercent: 5, windowMinutes: 10080, resetsAt: now.addingTimeInterval(7 * 86400)),
             updatedAt: now)
 
         let projection = store.codexConsumerProjection(
@@ -786,20 +684,41 @@ struct CodexConsumerProjectionTests {
     }
 
     @Test
+    func `automatic forecast preserves source slot after weekly reclassification`() {
+        let store = self.makeStore(suite: "CodexConsumerProjectionTests-source-pace-slot")
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let snapshot = UsageSnapshot(
+            primary: Self.window(usedPercent: 60, windowMinutes: 10080, resetsAt: now.addingTimeInterval(6 * 86400)),
+            secondary: nil,
+            updatedAt: now)
+        let selection = store.codexConsumerProjection(
+            surface: .menuBar,
+            snapshotOverride: snapshot,
+            now: now).automaticMenuBarSelection()
+
+        #expect(selection?.window == snapshot.primary)
+        #expect(selection?.eta == nil)
+    }
+
+    @Test
+    func `automatic menu bar metric chooses busy weekly quota over empty session`() {
+        let store = self.makeStore(suite: "CodexConsumerProjectionTests-busy-weekly")
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let snapshot = UsageSnapshot(
+            primary: Self.window(usedPercent: 0, windowMinutes: 300),
+            secondary: Self.window(usedPercent: 90, windowMinutes: 10080),
+            updatedAt: now)
+
+        #expect(store.codexMenuBarMetricWindow(snapshot: snapshot, now: now) == snapshot.secondary)
+    }
+
+    @Test
     func `automatic menu bar metric keeps the standard five hour session primary`() {
         let store = self.makeStore(suite: "CodexConsumerProjectionTests-standard-automatic")
         let now = Date(timeIntervalSince1970: 1_800_000_000)
         let snapshot = UsageSnapshot(
-            primary: RateWindow(
-                usedPercent: 55,
-                windowMinutes: 300,
-                resetsAt: now.addingTimeInterval(3 * 3600),
-                resetDescription: nil),
-            secondary: RateWindow(
-                usedPercent: 5,
-                windowMinutes: 10080,
-                resetsAt: now.addingTimeInterval(7 * 86400),
-                resetDescription: nil),
+            primary: Self.window(usedPercent: 55, windowMinutes: 300, resetsAt: now.addingTimeInterval(3 * 3600)),
+            secondary: Self.window(usedPercent: 5, windowMinutes: 10080, resetsAt: now.addingTimeInterval(7 * 86400)),
             updatedAt: now)
 
         let window = store.codexMenuBarMetricWindow(snapshot: snapshot, now: now)
@@ -865,5 +784,18 @@ struct CodexConsumerProjectionTests {
             browserDetection: BrowserDetection(cacheTTL: 0),
             settings: settings,
             startupBehavior: .testing)
+    }
+
+    private static func window(
+        usedPercent: Double,
+        windowMinutes: Int?,
+        resetsAt: Date? = nil,
+        resetDescription: String? = nil) -> RateWindow
+    {
+        RateWindow(
+            usedPercent: usedPercent,
+            windowMinutes: windowMinutes,
+            resetsAt: resetsAt,
+            resetDescription: resetDescription)
     }
 }

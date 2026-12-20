@@ -4,6 +4,21 @@ import Testing
 
 struct ClaudeWebUsageExtraWindowTests {
     @Test
+    func `boolean scoped percentages do not become zero or one percent`() throws {
+        let json = #"""
+        {"five_hour":{"utilization":12},"limits":[
+          {"kind":"weekly_scoped","group":"weekly","percent":true,"scope":{"model":{"display_name":"Fable"}}},
+          {"kind":"weekly_scoped","group":"weekly","percent":false,"scope":{"model":{"display_name":"Story"}}}
+        ]}
+        """#
+        let data = Data(json.utf8)
+        let web = try ClaudeWebAPIFetcher.parseUsageResponse(data)
+        let oauth = try ClaudeUsageFetcher._mapOAuthUsageForTesting(data)
+        #expect(web.extraRateWindows.isEmpty)
+        #expect(oauth.extraRateWindows.isEmpty)
+    }
+
+    @Test
     func `parses claude web API sonnet usage response`() throws {
         let json = """
         {
@@ -12,7 +27,7 @@ struct ClaudeWebUsageExtraWindowTests {
         }
         """
         let data = Data(json.utf8)
-        let parsed = try ClaudeWebAPIFetcher._parseUsageResponseForTesting(data)
+        let parsed = try ClaudeWebAPIFetcher.parseUsageResponse(data)
         #expect(parsed.opusPercentUsed == 6)
     }
 
@@ -55,7 +70,7 @@ struct ClaudeWebUsageExtraWindowTests {
             balance: 100,
             updatedAt: now.addingTimeInterval(1))
 
-        let merged = try #require(ClaudeUsageFetcher._mergeProviderCostForTesting(
+        let merged = try #require(ClaudeUsageFetcher.mergeProviderCost(
             primary: primary,
             web: web))
 
@@ -83,7 +98,7 @@ struct ClaudeWebUsageExtraWindowTests {
             balance: 100,
             updatedAt: now)
 
-        let merged = try #require(ClaudeUsageFetcher._mergeProviderCostForTesting(
+        let merged = try #require(ClaudeUsageFetcher.mergeProviderCost(
             primary: primary,
             web: web))
 
@@ -176,6 +191,71 @@ struct ClaudeWebUsageExtraWindowTests {
                 organizationUuid: "org-other")))
     }
 
+    @Test(arguments: [false, true], [false, true])
+    func `CLI web extras require matching emails even when organization names match`(
+        primaryHasEmail: Bool,
+        webHasEmail: Bool)
+    {
+        let snapshot = Self.identitySnapshot(email: primaryHasEmail ? " USER@example.com " : nil)
+        let webData = Self.identityWebData(email: webHasEmail ? "user@example.com" : nil)
+
+        #expect(ClaudeUsageFetcher.webExtrasAccountMatches(
+            snapshot: snapshot,
+            webData: webData,
+            oauthProfile: nil) == (primaryHasEmail && webHasEmail))
+    }
+
+    @Test
+    func `CLI matching emails still reject known organization mismatch`() {
+        #expect(!ClaudeUsageFetcher.webExtrasAccountMatches(
+            snapshot: Self.identitySnapshot(email: "user@example.com"),
+            webData: Self.identityWebData(email: "user@example.com", organization: "Other Team"),
+            oauthProfile: nil))
+    }
+
+    @Test
+    func `OAuth organization UUID retains identity when account email is unavailable`() {
+        #expect(ClaudeUsageFetcher.webExtrasAccountMatches(
+            snapshot: Self.identitySnapshot(email: nil),
+            webData: Self.identityWebData(email: nil),
+            oauthProfile: OAuthProfileResponse(emailAddress: nil, organizationUuid: "org-123")))
+        #expect(!ClaudeUsageFetcher.webExtrasAccountMatches(
+            snapshot: Self.identitySnapshot(email: nil),
+            webData: Self.identityWebData(email: nil),
+            oauthProfile: OAuthProfileResponse(emailAddress: nil, organizationUuid: nil)))
+    }
+
+    private static func identitySnapshot(email: String?) -> ClaudeUsageSnapshot {
+        ClaudeUsageSnapshot(
+            primary: RateWindow(usedPercent: 7, windowMinutes: 300, resetsAt: nil, resetDescription: nil),
+            secondary: nil,
+            opus: nil,
+            providerCost: nil,
+            updatedAt: Date(timeIntervalSince1970: 1_800_000_000),
+            accountEmail: email,
+            accountOrganization: "Shared Team",
+            loginMethod: "Pro",
+            rawText: nil)
+    }
+
+    private static func identityWebData(
+        email: String?,
+        organization: String = "Shared Team") -> ClaudeWebAPIFetcher.WebUsageData
+    {
+        ClaudeWebAPIFetcher.WebUsageData(
+            sessionPercentUsed: 7,
+            sessionResetsAt: nil,
+            weeklyPercentUsed: nil,
+            weeklyResetsAt: nil,
+            opusPercentUsed: nil,
+            extraRateWindows: [],
+            extraUsageCost: nil,
+            accountOrganization: organization,
+            accountOrganizationID: "org-123",
+            accountEmail: email,
+            loginMethod: "Pro")
+    }
+
     @Test
     func `ignores merged claude web API omelette usage window`() throws {
         let json = """
@@ -186,7 +266,7 @@ struct ClaudeWebUsageExtraWindowTests {
         }
         """
         let data = Data(json.utf8)
-        let parsed = try ClaudeWebAPIFetcher._parseUsageResponseForTesting(data)
+        let parsed = try ClaudeWebAPIFetcher.parseUsageResponse(data)
         #expect(parsed.extraRateWindows.count == 1)
         #expect(parsed.extraRateWindows.contains { $0.id == "claude-design" } == false)
         #expect(parsed.extraRateWindows.first(where: { $0.id == "claude-routines" })?.window.usedPercent == 11)
@@ -202,7 +282,7 @@ struct ClaudeWebUsageExtraWindowTests {
         }
         """
         let data = Data(json.utf8)
-        let parsed = try ClaudeWebAPIFetcher._parseUsageResponseForTesting(data)
+        let parsed = try ClaudeWebAPIFetcher.parseUsageResponse(data)
         #expect(parsed.extraRateWindows.contains { $0.id == "claude-routines" } == false)
         #expect(parsed.extraRateWindows.contains { $0.id == "claude-design" } == false)
     }
@@ -211,30 +291,9 @@ struct ClaudeWebUsageExtraWindowTests {
     func `surfaces Fable scoped weekly limit from claude web API limits array`() throws {
         // Real shape observed 2026-07-03 from claude.ai/api/organizations/{org}/usage during
         // Anthropic's Fable 5 promotional access window (up to 50% of the weekly limit).
-        let json = """
-        {
-          "five_hour": { "utilization": 16, "resets_at": "2026-07-03T00:30:00.440902+00:00" },
-          "seven_day": { "utilization": 10, "resets_at": "2026-07-08T09:00:00.440924+00:00" },
-          "limits": [
-            {
-              "kind": "session", "group": "session", "percent": 16,
-              "resets_at": "2026-07-03T00:30:00.440902+00:00", "scope": null, "is_active": true
-            },
-            {
-              "kind": "weekly_all", "group": "weekly", "percent": 10,
-              "resets_at": "2026-07-08T09:00:00.440924+00:00", "scope": null, "is_active": false
-            },
-            {
-              "kind": "weekly_scoped", "group": "weekly", "percent": 5,
-              "resets_at": "2026-07-08T09:00:00.441154+00:00",
-              "scope": { "model": { "id": null, "display_name": "Fable" }, "surface": null },
-              "is_active": false
-            }
-          ]
-        }
-        """
-        let data = Data(json.utf8)
-        let parsed = try ClaudeWebAPIFetcher._parseUsageResponseForTesting(data)
+        let data = try Self.scopedUsage(
+            models: [("Fable", 5)], session: 16, weekly: 10, routines: nil, includeAggregateLimits: true)
+        let parsed = try ClaudeWebAPIFetcher.parseUsageResponse(data)
         let fable = parsed.extraRateWindows.first(where: { $0.id == "claude-weekly-scoped-fable" })
         #expect(fable?.title == "Fable only")
         #expect(fable?.window.usedPercent == 5)
@@ -243,51 +302,63 @@ struct ClaudeWebUsageExtraWindowTests {
 
     @Test
     func `orders scoped weekly windows before daily routines`() throws {
-        let json = """
-        {
-          "five_hour": { "utilization": 9, "resets_at": "2026-07-03T00:30:00.440902+00:00" },
-          "seven_day": { "utilization": 20, "resets_at": "2026-07-08T09:00:00.440924+00:00" },
-          "seven_day_cowork": { "utilization": 11, "resets_at": "2026-07-08T09:00:00.440924+00:00" },
-          "limits": [
-            {
-              "kind": "weekly_scoped", "group": "weekly", "percent": 29,
-              "resets_at": "2026-07-08T09:00:00.441154+00:00",
-              "scope": { "model": { "id": null, "display_name": "Fable" }, "surface": null },
-              "is_active": false
-            }
-          ]
-        }
-        """
-        let data = Data(json.utf8)
-        let parsed = try ClaudeWebAPIFetcher._parseUsageResponseForTesting(data)
+        let data = try Self.scopedUsage(models: [("Fable", 29)])
+        let parsed = try ClaudeWebAPIFetcher.parseUsageResponse(data)
         #expect(parsed.extraRateWindows.map(\.title) == ["Fable only", "Daily Routines"])
     }
 
     @Test
     func `keeps multiple scoped weekly windows in payload order before routines`() throws {
-        let json = """
-        {
-          "five_hour": { "utilization": 9, "resets_at": "2026-07-03T00:30:00.440902+00:00" },
-          "seven_day": { "utilization": 20, "resets_at": "2026-07-08T09:00:00.440924+00:00" },
-          "seven_day_cowork": { "utilization": 11, "resets_at": "2026-07-08T09:00:00.440924+00:00" },
-          "limits": [
-            {
-              "kind": "weekly_scoped", "group": "weekly", "percent": 12,
-              "resets_at": "2026-07-08T09:00:00.441154+00:00",
-              "scope": { "model": { "id": null, "display_name": "Opus" }, "surface": null },
-              "is_active": false
-            },
-            {
-              "kind": "weekly_scoped", "group": "weekly", "percent": 29,
-              "resets_at": "2026-07-08T09:00:00.441154+00:00",
-              "scope": { "model": { "id": null, "display_name": "Fable" }, "surface": null },
-              "is_active": false
-            }
-          ]
-        }
-        """
-        let data = Data(json.utf8)
-        let parsed = try ClaudeWebAPIFetcher._parseUsageResponseForTesting(data)
+        let data = try Self.scopedUsage(models: [("Opus", 12), ("Fable", 29)])
+        let parsed = try ClaudeWebAPIFetcher.parseUsageResponse(data)
         #expect(parsed.extraRateWindows.map(\.title) == ["Opus only", "Fable only", "Daily Routines"])
+    }
+
+    private static func scopedUsage(
+        models: [(String, Double)],
+        session: Double = 9,
+        weekly: Double = 20,
+        routines: Double? = 11,
+        includeAggregateLimits: Bool = false) throws -> Data
+    {
+        let sessionReset = "2026-07-03T00:30:00.440902+00:00"
+        let weeklyReset = "2026-07-08T09:00:00.440924+00:00"
+        var limits: [[String: Any]] = models.map { model, percent in
+            [
+                "kind": "weekly_scoped", "group": "weekly", "percent": percent,
+                "resets_at": "2026-07-08T09:00:00.441154+00:00",
+                "scope": ["model": ["id": NSNull(), "display_name": model], "surface": NSNull()],
+                "is_active": false,
+            ]
+        }
+        if includeAggregateLimits {
+            limits.insert(contentsOf: [
+                [
+                    "kind": "session",
+                    "group": "session",
+                    "percent": session,
+                    "resets_at": sessionReset,
+                    "scope": NSNull(),
+                    "is_active": true,
+                ],
+                [
+                    "kind": "weekly_all",
+                    "group": "weekly",
+                    "percent": weekly,
+                    "resets_at": weeklyReset,
+                    "scope": NSNull(),
+                    "is_active": false,
+                ],
+            ], at: 0)
+        }
+        var response: [String: Any] = [
+            "five_hour": ["utilization": session, "resets_at": sessionReset],
+            "seven_day": ["utilization": weekly, "resets_at": weeklyReset],
+            "limits": limits,
+        ]
+        if let routines {
+            response["seven_day_cowork"] = ["utilization": routines, "resets_at": weeklyReset]
+        }
+        return try JSONSerialization.data(withJSONObject: response)
     }
 }

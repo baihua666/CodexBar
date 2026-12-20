@@ -26,12 +26,18 @@ public enum VeniceWebUsageFetcher {
         timeout: TimeInterval = Self.defaultTimeout,
         now: Date = Date()) async throws -> UsageSnapshot
     {
-        let header = try Self.requireSessionCookieHeader(cookieHeader)
+        guard let header = VeniceCookieHeader.header(from: cookieHeader),
+              let cookie = CookieHeaderNormalizer.pairs(from: header).first
+        else { throw VeniceUsageError.missingCredentials }
         var request = URLRequest(url: self.sessionURL)
         request.httpShouldHandleCookies = false
         request.httpMethod = "GET"
         request.timeoutInterval = timeout
-        request.setValue(header, forHTTPHeaderField: "Cookie")
+        if cookie.name == VeniceCookieHeader.sessionCookieName {
+            request.setValue(header, forHTTPHeaderField: "Cookie")
+        } else {
+            request.setValue("Bearer \(cookie.value)", forHTTPHeaderField: "Authorization")
+        }
         request.setValue("application/json", forHTTPHeaderField: "Accept")
 
         let response: ProviderHTTPResponse
@@ -56,7 +62,7 @@ public enum VeniceWebUsageFetcher {
 
     static func snapshot(fromSessionData data: Data, now: Date = Date()) throws -> UsageSnapshot {
         let object = try self.sessionObject(from: data)
-        guard let token = self.string(object["token"]), !token.isEmpty else {
+        guard let token = self.string(object["token"]) else {
             throw VeniceUsageError.invalidCredentials
         }
         guard let claims = UsageFetcher.parseJWT(token) else {
@@ -73,11 +79,8 @@ public enum VeniceWebUsageFetcher {
             throw VeniceUsageError.anonymousSession
         }
 
-        guard let usage = claims["bundledCreditsUsage"] as? [String: Any] else {
-            throw VeniceUsageError.missingQuota
-        }
-
-        guard let usedThisCycle = self.finiteNonNegative(usage["usedThisCycle"]),
+        guard let usage = claims["bundledCreditsUsage"] as? [String: Any],
+              let usedThisCycle = self.finiteNonNegative(usage["usedThisCycle"]),
               let monthlyRefillCredits = self.finiteNonNegative(usage["monthlyRefillCredits"]),
               monthlyRefillCredits > 0
         else {
@@ -90,15 +93,32 @@ public enum VeniceWebUsageFetcher {
         let tierCap = self.finiteNonNegative(usage["tierCap"])
         let nextRefillAt = self.date(fromEpoch: self.finiteNonNegative(usage["nextRefillAt"]))
 
-        let details = Self.makeDetails(CreditDetails(
-            usedThisCycle: usedThisCycle,
-            monthlyRefillCredits: monthlyRefillCredits,
-            availableCredits: availableCredits,
-            veniceCredits: veniceCredits,
-            tierCap: tierCap,
-            nextRefillAt: nextRefillAt,
-            now: now,
-            userType: userType))
+        var rows: [ProviderDetailSection.Row] = []
+        if let availableCredits {
+            rows.append(.makeRow(
+                label: "Subscription credits available", value: self.formatCredits(availableCredits)))
+        }
+        if let veniceCredits {
+            rows.append(.makeRow(label: "Total credits available", value: self.formatCredits(veniceCredits)))
+        }
+        let progress = (usedThisCycle / monthlyRefillCredits * 100).isFinite
+            ? try? ProviderDetailSection.Row.Progress(used: usedThisCycle, total: monthlyRefillCredits)
+            : nil
+        rows.append(.makeRow(
+            label: "Used this cycle",
+            value: self.formatCredits(usedThisCycle),
+            secondaryValue: "Monthly refill: \(self.formatCredits(monthlyRefillCredits))",
+            progress: progress))
+        if let tierCap {
+            rows.append(.makeRow(label: "Bank cap", value: self.formatCredits(tierCap)))
+        }
+        if let nextRefillAt {
+            rows.append(.makeRow(
+                label: "Next refill", value: UsageFormatter.resetDescription(from: nextRefillAt, now: now)))
+        }
+        if let userType {
+            rows.append(.makeRow(label: "Plan", value: userType))
+        }
 
         let identity = ProviderIdentitySnapshot(
             providerID: .venice,
@@ -109,17 +129,10 @@ public enum VeniceWebUsageFetcher {
         return UsageSnapshot(
             primary: nil,
             secondary: nil,
-            details: details,
+            details: [.makeSection(title: "Credits", rows: rows)],
             updatedAt: now,
             identity: identity,
             dataConfidence: .exact)
-    }
-
-    private static func requireSessionCookieHeader(_ raw: String) throws -> String {
-        guard let header = VeniceCookieHeader.header(from: raw) else {
-            throw VeniceUsageError.missingCredentials
-        }
-        return header
     }
 
     private static func sessionObject(from data: Data) throws -> [String: Any] {
@@ -133,47 +146,6 @@ public enum VeniceWebUsageFetcher {
             throw VeniceUsageError.parseFailed("session response is not an object")
         }
         return object
-    }
-
-    private struct CreditDetails {
-        let usedThisCycle: Double
-        let monthlyRefillCredits: Double
-        let availableCredits: Double?
-        let veniceCredits: Double?
-        let tierCap: Double?
-        let nextRefillAt: Date?
-        let now: Date
-        let userType: String?
-    }
-
-    private static func makeDetails(_ details: CreditDetails) -> [ProviderDetailSection] {
-        var rows: [ProviderDetailSection.Row] = []
-        if let availableCredits = details.availableCredits {
-            rows.append(.makeRow(
-                label: "Subscription credits available", value: self.formatCredits(availableCredits)))
-        }
-        if let veniceCredits = details.veniceCredits {
-            rows.append(.makeRow(label: "Total credits available", value: self.formatCredits(veniceCredits)))
-        }
-        let progress = (details.usedThisCycle / details.monthlyRefillCredits * 100).isFinite
-            ? try? ProviderDetailSection.Row.Progress(used: details.usedThisCycle, total: details.monthlyRefillCredits)
-            : nil
-        rows.append(.makeRow(
-            label: "Used this cycle",
-            value: self.formatCredits(details.usedThisCycle),
-            secondaryValue: "Monthly refill: \(self.formatCredits(details.monthlyRefillCredits))",
-            progress: progress))
-        if let tierCap = details.tierCap {
-            rows.append(.makeRow(label: "Bank cap", value: self.formatCredits(tierCap)))
-        }
-        if let nextRefillAt = details.nextRefillAt {
-            rows.append(.makeRow(
-                label: "Next refill", value: UsageFormatter.resetDescription(from: nextRefillAt, now: details.now)))
-        }
-        if let userType = details.userType, !userType.isEmpty {
-            rows.append(ProviderDetailSection.makeRow(label: "Plan", value: userType))
-        }
-        return [ProviderDetailSection.makeSection(title: "Credits", rows: rows)]
     }
 
     private static func validateExpiration(in claims: [String: Any], now: Date) throws {
@@ -194,22 +166,18 @@ public enum VeniceWebUsageFetcher {
     }
 
     private static func finiteNonNegative(_ value: Any?) -> Double? {
-        guard let number = self.finiteNumber(value), number >= 0 else { return nil }
-        return number
-    }
-
-    private static func finiteNumber(_ value: Any?) -> Double? {
+        let double: Double
         if let number = value as? NSNumber {
             #if canImport(CoreFoundation)
             guard CFGetTypeID(number as CFTypeRef) != CFBooleanGetTypeID() else { return nil }
             #endif
-            let double = number.doubleValue
-            return double.isFinite ? double : nil
+            double = number.doubleValue
+        } else if let string = value as? String, let parsed = Double(string) {
+            double = parsed
+        } else {
+            return nil
         }
-        if let string = value as? String, let double = Double(string), double.isFinite {
-            return double
-        }
-        return nil
+        return double.isFinite && double >= 0 ? double : nil
     }
 
     private static func string(_ value: Any?) -> String? {

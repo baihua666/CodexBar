@@ -1,3 +1,9 @@
+---
+summary: "June 2026 Overview scroll-stutter investigation, candidate designs, and measured evidence."
+read_when:
+  - Investigating Overview selection or scrolling performance
+---
+
 # Overview Scroll Stutter Investigation
 
 Status: draft context for external review  
@@ -60,19 +66,19 @@ The sample stack maps cleanly onto current `origin/main` around commit `8c4bdd63
 
 Key source paths:
 
-- `Sources/CodexBar/StatusItemController+Menu.swift`
+- `Sources/CodexBar/StatusItem/StatusItemController+Menu.swift`
   - `addOverviewRows` builds each Overview provider row as a custom menu card.
   - It installs provider-detail submenus and click handling.
-- `Sources/CodexBar/StatusItemController+MenuTypes.swift`
+- `Sources/CodexBar/StatusItem/StatusItemController+MenuTypes.swift`
   - `OverviewMenuCardRowView` is the SwiftUI view rendered inside each Overview row.
   - It subscribes to menu highlight environment.
-- `Sources/CodexBar/MenuCardView.swift`
+- `Sources/CodexBar/Menu/MenuCardView.swift`
   - `UsageMenuCardUsageSectionView` renders usage content.
   - It resolves live menu-card models through `MenuCardRefreshMonitor`.
-- `Sources/CodexBar/InlineUsageDashboardContent.swift`
+- `Sources/CodexBar/Menu/InlineUsageDashboardContent.swift`
   - Uses `LazyVGrid` and mini chart/bar content.
   - This matches the `LazyVGridLayout lengthAndSpacing` sample fragment.
-- `Sources/CodexBar/StatusItemController+OverviewScroll.swift`
+- `Sources/CodexBar/StatusItem/StatusItemController+OverviewScroll.swift`
   - Handles scroll-wheel navigation on Overview rows.
   - Moves highlight by calling menu highlight paths and posting synthetic mouse movement over row views.
 
@@ -161,7 +167,7 @@ It intentionally moves rich charts/details out of the Overview row and leaves th
 
 Changed files:
 
-- `Sources/CodexBar/StatusItemController+MenuTypes.swift`
+- `Sources/CodexBar/StatusItem/StatusItemController+MenuTypes.swift`
 - `Tests/CodexBarTests/OverviewMenuCardRowViewTests.swift`
 
 Key implementation points:
@@ -243,10 +249,10 @@ This follows the `build-macos-apps:appkit-interop` guidance: cross only the narr
 
 Changed files:
 
-- `Sources/CodexBar/StatusItemController+Menu.swift`
-- `Sources/CodexBar/StatusItemController+MenuCardItems.swift`
-- `Sources/CodexBar/StatusItemController+MenuPresentation.swift`
-- `Sources/CodexBar/StatusItemController+MenuTypes.swift`
+- `Sources/CodexBar/StatusItem/StatusItemController+Menu.swift`
+- `Sources/CodexBar/StatusItem/StatusItemController+MenuCardItems.swift`
+- `Sources/CodexBar/StatusItem/StatusItemController+MenuPresentation.swift`
+- `Sources/CodexBar/StatusItem/StatusItemController+MenuTypes.swift`
 - `Tests/CodexBarTests/MenuCardViewRecyclingTests.swift`
 
 Key implementation points:
@@ -425,16 +431,16 @@ On `main`, only the unchanged baseline symbols (`addOverviewRows`, `OverviewMenu
 
 For Lite row review:
 
-- Start with `OverviewMenuCardRowView` in `Sources/CodexBar/StatusItemController+MenuTypes.swift`.
+- Start with `OverviewMenuCardRowView` in `Sources/CodexBar/StatusItem/StatusItemController+MenuTypes.swift`.
 - Check `resolvedLiveModel(refreshMonitor:)`.
 - Check `LiteSummary.make(for:)`.
 - Check `OverviewMenuCardRowViewTests`.
 
 For Rich row review:
 
-- Start with `OverviewMenuRowHostingView` in `Sources/CodexBar/StatusItemController+MenuPresentation.swift`.
-- Check `makeOverviewMenuRowItem` in `Sources/CodexBar/StatusItemController+MenuCardItems.swift`.
-- Check `addOverviewRows` in `Sources/CodexBar/StatusItemController+Menu.swift`.
+- Start with `OverviewMenuRowHostingView` in `Sources/CodexBar/StatusItem/StatusItemController+MenuPresentation.swift`.
+- Check `makeOverviewMenuRowItem` in `Sources/CodexBar/StatusItem/StatusItemController+MenuCardItems.swift`.
+- Check `addOverviewRows` in `Sources/CodexBar/StatusItem/StatusItemController+Menu.swift`.
 - Check `MenuCardViewRecyclingTests`.
 
 For shared behavior:
@@ -550,4 +556,4 @@ A signed isolated host on macOS 26.6.2 (25G83) measured setHighlighted, layout, 
 
 An additional run recorded every sample to locate outliers: the original wrappers had samples above 1 ms at indices 0, 1, and 3 (maximum 50.589 ms); the candidate had one at index 2 (6.962 ms). All later updates were below 1 ms in both. These shared-host measurements include startup work and do not establish a hard 120 Hz frame-time guarantee. They support retaining the cheap steady-state GPU path instead of returning every selection step to SwiftUI recoloring.
 
-The opt-in StatusMenuProviderNativeProofTests harness accepts CODEXBAR_STATUS_PROVIDER_PROOF_BENCHMARK=1 alongside its existing proof-directory, Overview, and credential-isolation settings. It writes first-use, per-sample, mean, p95, maximum, and vibrancy/highlight-state receipts; ordinary CI runs skip this native mode.
+These measurements used the opt-in `StatusMenuProviderNativeProofTests` capture harness, since removed from the test target. Active scrolling, sizing, and highlight regressions remain in `StatusMenuOverviewScrollTests` and `MenuCardViewRecyclingTests`.

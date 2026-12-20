@@ -103,7 +103,7 @@ struct CodexProfileHomeAccountTests {
         let profileASnapshot = Self.costSnapshot(cost: 12, tokens: 1200, model: "fictional-profile-a")
         fixture.store._setTokenSnapshotForTesting(profileASnapshot, provider: .codex)
         let originalModel = ProvidersPane(settings: fixture.settings, store: fixture.store)
-            ._test_menuCardModel(for: .codex)
+            .store.menuCardModel(for: .codex, context: .settings)
 
         #expect(originalModel.tokenUsage?.sessionLine.contains("$12") == true)
         #expect(originalModel.inlineUsageDashboard?.points.isEmpty == false)
@@ -112,7 +112,7 @@ struct CodexProfileHomeAccountTests {
         fixture.settings.selectDisplayedCodexVisibleAccount(fixture.secondAccount)
 
         let switchedModel = ProvidersPane(settings: fixture.settings, store: fixture.store)
-            ._test_menuCardModel(for: .codex)
+            .store.menuCardModel(for: .codex, context: .settings)
 
         #expect(fixture.store.tokenSnapshotPublications[.codex]?.snapshot == profileASnapshot)
         #expect(fixture.store.tokenSnapshotPublicationForCurrentProviderConfig(for: .codex) == nil)
@@ -177,7 +177,7 @@ struct CodexProfileHomeAccountTests {
         await gate.waitUntilStarted()
 
         let loadingModel = ProvidersPane(settings: fixture.settings, store: fixture.store)
-            ._test_menuCardModel(for: .codex)
+            .store.menuCardModel(for: .codex, context: .settings)
         #expect(fixture.store.isTokenRefreshInFlight(for: .codex))
         #expect(loadingModel.tokenUsage == nil)
         #expect(loadingModel.inlineUsageDashboard == nil)
@@ -186,7 +186,7 @@ struct CodexProfileHomeAccountTests {
         await refresh.value
 
         let completedModel = ProvidersPane(settings: fixture.settings, store: fixture.store)
-            ._test_menuCardModel(for: .codex)
+            .store.menuCardModel(for: .codex, context: .settings)
         #expect(fixture.store.tokenSnapshot(for: .codex) == profileBSnapshot)
         #expect(completedModel.tokenUsage?.sessionLine.contains("$34") == true)
         #expect(completedModel.tokenUsage?.sessionLine.contains("$12") == false)
@@ -217,7 +217,7 @@ struct CodexProfileHomeAccountTests {
             updatedAt: now)
         fixture.store._setTokenSnapshotForTesting(snapshot, provider: .codex)
         let model = ProvidersPane(settings: fixture.settings, store: fixture.store)
-            ._test_menuCardModel(for: .codex)
+            .store.menuCardModel(for: .codex, context: .settings)
         #expect(model.inlineUsageDashboard?.points.map(\.id) == ["2026-08-25"])
         #expect(model.inlineUsageDashboard?.points.map(\.value) == [3])
     }
@@ -239,7 +239,7 @@ struct CodexProfileHomeAccountTests {
         fixture.store.prepareCodexAccountScopedRefreshIfNeeded()
 
         let model = ProvidersPane(settings: fixture.settings, store: fixture.store)
-            ._test_menuCardModel(for: .codex)
+            .store.menuCardModel(for: .codex, context: .settings)
         #expect(fixture.store.tokenSnapshot(for: .codex) == ambientSnapshot)
         #expect(model.tokenUsage?.sessionLine.contains("$56") == true)
         let points = try #require(model.inlineUsageDashboard?.points)
@@ -434,7 +434,7 @@ struct CodexProfileHomeAccountTests {
                 matchesCodexEmail: false)
         }
 
-        let imported = await store.importOpenAIDashboardCookiesIfNeeded(targetEmail: nil, force: true)
+        let imported = await store.importOpenAIDashboardCookiesIfNeeded(targetEmail: nil)
 
         #expect(imported == nil)
         #expect(importAttempts == 0)
@@ -515,6 +515,7 @@ struct CodexProfileHomeAccountTests {
 
         func cleanup() {
             self.store._test_tokenUsageSnapshotLoaderOverride = nil
+            self.store._test_codexCostCatchUpStatusOverride = nil
             self.settings._test_codexReconciliationEnvironment = nil
             try? FileManager.default.removeItem(at: self.root)
         }
@@ -563,6 +564,9 @@ struct CodexProfileHomeAccountTests {
             settings: settings,
             startupBehavior: .testing,
             environmentBase: environment)
+        store._test_codexCostCatchUpStatusOverride = { _ in
+            CostUsageFetcher.CodexScanCatchUpStatus(pending: false, progressKey: "isolated-complete")
+        }
         return ProfileHomeCostFixture(
             settings: settings,
             store: store,

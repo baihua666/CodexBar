@@ -20,24 +20,13 @@ struct CursorMenuCardModelTests {
                 loginMethod: "Cursor Pro",
                 accountID: "auth0|app-user"))
 
-        let model = UsageMenuCardView.Model.make(.init(
+        let model = ProviderMenuCardTestFixture.make(
             provider: .cursor,
             metadata: metadata,
             snapshot: snapshot,
-            credits: nil,
-            creditsError: nil,
-            dashboardError: nil,
-            tokenSnapshot: nil,
-            tokenError: nil,
             account: AccountInfo(email: "web@example.com", plan: nil),
-            isRefreshing: false,
-            lastError: nil,
-            usageBarsShowUsed: false,
-            resetTimeDisplayStyle: .countdown,
-            tokenCostUsageEnabled: false,
-            showOptionalCreditsAndExtraUsage: true,
             hidePersonalInfo: hidePersonalInfo,
-            now: now))
+            now: now)
 
         #expect(model.email == (hidePersonalInfo ? "" : "app-user"))
     }
@@ -66,24 +55,13 @@ struct CursorMenuCardModelTests {
                     updatedAt: now),
                 updatedAt: now,
                 identity: nil)
-            return UsageMenuCardView.Model.make(.init(
+            return ProviderMenuCardTestFixture.make(
                 provider: .cursor,
                 metadata: metadata,
                 snapshot: snapshot,
-                credits: nil,
-                creditsError: nil,
-                dashboardError: nil,
-                tokenSnapshot: nil,
-                tokenError: nil,
-                account: AccountInfo(email: nil, plan: nil),
-                isRefreshing: false,
-                lastError: nil,
-                usageBarsShowUsed: false,
-                resetTimeDisplayStyle: .countdown,
-                tokenCostUsageEnabled: false,
                 showOptionalCreditsAndExtraUsage: showOptionalUsage,
                 hidePersonalInfo: false,
-                now: now))
+                now: now)
         }
 
         let personal = makeModel(personalUsed: 44.71)
@@ -115,24 +93,12 @@ struct CursorMenuCardModelTests {
             identity: nil)
         let metadata = try #require(ProviderDefaults.metadata[.cursor])
 
-        let model = UsageMenuCardView.Model.make(.init(
+        let model = ProviderMenuCardTestFixture.make(
             provider: .cursor,
             metadata: metadata,
             snapshot: snapshot,
-            credits: nil,
-            creditsError: nil,
-            dashboardError: nil,
-            tokenSnapshot: nil,
-            tokenError: nil,
-            account: AccountInfo(email: nil, plan: nil),
-            isRefreshing: false,
-            lastError: nil,
-            usageBarsShowUsed: false,
-            resetTimeDisplayStyle: .countdown,
-            tokenCostUsageEnabled: false,
-            showOptionalCreditsAndExtraUsage: true,
             hidePersonalInfo: false,
-            now: now))
+            now: now)
 
         #expect(model.metrics.map(\.title) == ["Total", "Cursor", "Third Party"])
         for metric in model.metrics {
@@ -161,24 +127,12 @@ struct CursorMenuCardModelTests {
             identity: nil)
         let metadata = try #require(ProviderDefaults.metadata[.cursor])
 
-        let model = UsageMenuCardView.Model.make(.init(
+        let model = ProviderMenuCardTestFixture.make(
             provider: .cursor,
             metadata: metadata,
             snapshot: snapshot,
-            credits: nil,
-            creditsError: nil,
-            dashboardError: nil,
-            tokenSnapshot: nil,
-            tokenError: nil,
-            account: AccountInfo(email: nil, plan: nil),
-            isRefreshing: false,
-            lastError: nil,
-            usageBarsShowUsed: false,
-            resetTimeDisplayStyle: .countdown,
-            tokenCostUsageEnabled: false,
-            showOptionalCreditsAndExtraUsage: true,
             hidePersonalInfo: false,
-            now: now))
+            now: now)
 
         #expect(model.metrics.map(\.title) == ["Total", "Cursor", "Third Party"])
         for metric in model.metrics {
@@ -211,24 +165,12 @@ struct CursorMenuCardModelTests {
             identity: nil)
         let metadata = try #require(ProviderDefaults.metadata[.cursor])
 
-        let model = UsageMenuCardView.Model.make(.init(
+        let model = ProviderMenuCardTestFixture.make(
             provider: .cursor,
             metadata: metadata,
             snapshot: snapshot,
-            credits: nil,
-            creditsError: nil,
-            dashboardError: nil,
-            tokenSnapshot: nil,
-            tokenError: nil,
-            account: AccountInfo(email: nil, plan: nil),
-            isRefreshing: false,
-            lastError: nil,
-            usageBarsShowUsed: false,
-            resetTimeDisplayStyle: .countdown,
-            tokenCostUsageEnabled: false,
-            showOptionalCreditsAndExtraUsage: true,
             hidePersonalInfo: false,
-            now: now))
+            now: now)
 
         #expect(model.metrics.map(\.title) == ["Requests"])
         #expect(model.metrics.first?.detailText == "Request quota: 347 / 500")
@@ -257,24 +199,12 @@ struct CursorMenuCardModelTests {
             identity: nil)
         let metadata = try #require(ProviderDefaults.metadata[.cursor])
 
-        let model = UsageMenuCardView.Model.make(.init(
+        let model = ProviderMenuCardTestFixture.make(
             provider: .cursor,
             metadata: metadata,
             snapshot: snapshot,
-            credits: nil,
-            creditsError: nil,
-            dashboardError: nil,
-            tokenSnapshot: nil,
-            tokenError: nil,
-            account: AccountInfo(email: nil, plan: nil),
-            isRefreshing: false,
-            lastError: nil,
-            usageBarsShowUsed: false,
-            resetTimeDisplayStyle: .countdown,
-            tokenCostUsageEnabled: false,
-            showOptionalCreditsAndExtraUsage: true,
             hidePersonalInfo: false,
-            now: now))
+            now: now)
 
         #expect(model.metrics.map(\.title) == ["Total", "Cursor", "Third Party", "Grok Bot"])
         #expect(model.metrics.last?.percentLabel == "0% left")
@@ -327,25 +257,14 @@ struct CursorMenuCardModelTests {
         let monthlyPace = try #require(UsagePace.weekly(window: monthlyWindow, now: now))
 
         let metadata = try #require(ProviderDefaults.metadata[.cursor])
-        let model = UsageMenuCardView.Model.make(.init(
+        let model = ProviderMenuCardTestFixture.make(
             provider: .cursor,
             metadata: metadata,
             snapshot: snapshot,
-            credits: nil,
-            creditsError: nil,
-            dashboardError: nil,
-            tokenSnapshot: nil,
-            tokenError: nil,
-            account: AccountInfo(email: nil, plan: nil),
-            isRefreshing: false,
-            lastError: nil,
             usageBarsShowUsed: true,
-            resetTimeDisplayStyle: .countdown,
-            tokenCostUsageEnabled: false,
-            showOptionalCreditsAndExtraUsage: true,
             hidePersonalInfo: false,
             weeklyPace: monthlyPace,
-            now: now))
+            now: now)
 
         let metrics = Dictionary(uniqueKeysWithValues: model.metrics.map { ($0.title, $0) })
         #expect(metrics["Total"]?.detailLeftText == "On pace")
@@ -354,6 +273,39 @@ struct CursorMenuCardModelTests {
         #expect(metrics["Grok Bot"]?.detailLeftText == "35% in reserve")
         #expect(metrics["Grok Bot"]?.detailRightText == "Lasts until reset")
         #expect(metrics["Grok Bot"]?.pacePercent != nil)
+    }
+
+    @Test(arguments: [false, true])
+    func `mid-week grok bot allowance shows reserve only when paid`(isTrial: Bool) throws {
+        let now = try #require(ISO8601DateFormatter().date(from: "2026-10-03T00:02:00Z"))
+        let status = CursorSandUsageStatus(
+            currentPeriodStart: "2026-10-02T18:03:04Z",
+            nextResetTimestampUtc: "2026-10-05T11:20:04Z",
+            usagePercent: 44.935,
+            hasAvailableUsage: true,
+            includedLimitZero: isTrial,
+            sandTrialExpiresAt: "2026-10-05T11:20:04Z")
+        let extra = try #require(status.extraRateWindow(now: now, resetDescription: { _ in "Resets" }))
+        let snapshot = UsageSnapshot(
+            primary: nil,
+            secondary: nil,
+            tertiary: nil,
+            extraRateWindows: [extra],
+            updatedAt: now,
+            identity: nil)
+        let metadata = try #require(ProviderDefaults.metadata[.cursor])
+        let model = ProviderMenuCardTestFixture.make(
+            provider: .cursor,
+            metadata: metadata,
+            snapshot: snapshot,
+            usageBarsShowUsed: true,
+            hidePersonalInfo: false,
+            now: now)
+
+        let grok = try #require(model.metrics.first(where: { $0.title == "Grok Bot" }))
+        #expect(grok.detailLeftText == (isTrial ? nil : "20% in reserve"))
+        #expect(grok.detailRightText == (isTrial ? nil : "Lasts until reset"))
+        #expect((grok.pacePercent == nil) == isTrial)
     }
 
     @Test
@@ -386,24 +338,13 @@ struct CursorMenuCardModelTests {
             updatedAt: now,
             identity: nil)
         let metadata = try #require(ProviderDefaults.metadata[.cursor])
-        let model = UsageMenuCardView.Model.make(.init(
+        let model = ProviderMenuCardTestFixture.make(
             provider: .cursor,
             metadata: metadata,
             snapshot: snapshot,
-            credits: nil,
-            creditsError: nil,
-            dashboardError: nil,
-            tokenSnapshot: nil,
-            tokenError: nil,
-            account: AccountInfo(email: nil, plan: nil),
-            isRefreshing: false,
-            lastError: nil,
             usageBarsShowUsed: true,
-            resetTimeDisplayStyle: .countdown,
-            tokenCostUsageEnabled: false,
-            showOptionalCreditsAndExtraUsage: true,
             hidePersonalInfo: false,
-            now: now))
+            now: now)
 
         let grok = try #require(model.metrics.first(where: { $0.title == "Grok Bot" }))
         #expect(grok.detailLeftText == nil)

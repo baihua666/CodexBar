@@ -6,25 +6,13 @@ struct FactoryProviderImplementation: ProviderImplementation {
     let supportsLoginFlow: Bool = true
 
     @MainActor
-    func observeSettings(_ settings: SettingsStore) {
-        _ = settings.factoryUsageDataSource
-        _ = settings.factoryAPIKey
-        _ = settings.factoryCookieSource
-        _ = settings.factoryCookieHeader
-    }
-
-    @MainActor
     func defaultSourceLabel(context: ProviderSourceLabelContext) -> String? {
         context.settings.factoryUsageDataSource.rawValue
     }
 
     @MainActor
     func sourceMode(context: ProviderSourceModeContext) -> ProviderSourceMode {
-        switch context.settings.factoryUsageDataSource {
-        case .api: .api
-        case .web: .web
-        case .auto, .cli, .oauth: .auto
-        }
+        context.settings.factoryUsageDataSource
     }
 
     @MainActor

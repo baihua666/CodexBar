@@ -1,0 +1,227 @@
+import AppKit
+import CodexBarCore
+import Foundation
+
+extension SettingsStore {
+    func tokenAccountsData(for provider: UsageProvider) -> ProviderTokenAccountData? {
+        guard TokenAccountSupportCatalog.support(for: provider) != nil else { return nil }
+        return self.providerConfig(for: provider)?.tokenAccounts
+    }
+
+    func tokenAccounts(for provider: UsageProvider) -> [ProviderTokenAccount] {
+        self.tokenAccountsData(for: provider)?.accounts ?? []
+    }
+
+    func selectedTokenAccount(for provider: UsageProvider) -> ProviderTokenAccount? {
+        guard let data = self.tokenAccountsData(for: provider), !data.accounts.isEmpty else { return nil }
+        let index = data.clampedActiveIndex()
+        return data.accounts[index]
+    }
+
+    /// Returns the saved account that currently owns provider fetches and account-scoped state.
+    /// Cursor keeps saved manual credentials when browser login switches back to Automatic, but those credentials
+    /// stay passive until the user explicitly selects one again.
+    func effectiveSelectedTokenAccount(for provider: UsageProvider) -> ProviderTokenAccount? {
+        let support = TokenAccountSupportCatalog.support(for: provider)
+        if support?.passiveSourceModes.contains(self.providerConfig(for: provider)?.source ?? .auto) == true {
+            return nil
+        }
+        if support?.selectedAccountRequiresManualCookieSource == true,
+           (self.providerConfig(for: provider)?.cookieSource ?? .auto) == .auto
+        {
+            return nil
+        }
+        return self.selectedTokenAccount(for: provider)
+    }
+
+    func modelRateLimitScope(for provider: UsageProvider) -> ProviderModelRateLimitScope {
+        if let account = self.effectiveSelectedTokenAccount(for: provider) {
+            return .tokenAccount(account.id)
+        }
+        return .provider
+    }
+
+    func setActiveTokenAccountIndex(_ index: Int, for provider: UsageProvider) {
+        guard let data = self.tokenAccountsData(for: provider), !data.accounts.isEmpty else { return }
+        let clamped = min(max(index, 0), data.accounts.count - 1)
+        let updated = ProviderTokenAccountData(
+            version: data.version,
+            accounts: data.accounts,
+            activeIndex: clamped)
+        self.updateProviderConfig(provider: provider) { entry in
+            entry.tokenAccounts = updated
+        }
+        self.applyTokenAccountCookieSourceIfNeeded(provider: provider)
+        CodexBarLog.logger(LogCategories.tokenAccounts).info(
+            "Active token account updated",
+            metadata: [
+                "provider": provider.rawValue,
+                "index": "\(clamped)",
+            ])
+    }
+
+    func addTokenAccount(
+        provider: UsageProvider,
+        label: String,
+        token: String,
+        externalIdentifier: String? = nil,
+        usageScope: String? = nil,
+        organizationID: String? = nil,
+        workspaceID: String? = nil,
+        claudeConfigDirectory: String? = nil)
+    {
+        guard TokenAccountSupportCatalog.support(for: provider) != nil,
+              let trimmedToken = Self.normalizedConfigField(token) else { return }
+        let existing = self.tokenAccountsData(for: provider)
+        let accounts = existing?.accounts ?? []
+        let fallbackLabel = Self.normalizedConfigField(label) ?? "Account \(accounts.count + 1)"
+        let account = ProviderTokenAccount(
+            id: UUID(),
+            label: fallbackLabel,
+            token: trimmedToken,
+            addedAt: Date().timeIntervalSince1970,
+            lastUsed: nil,
+            externalIdentifier: Self.normalizedConfigField(externalIdentifier),
+            usageScope: Self.normalizedConfigField(usageScope),
+            organizationID: Self.normalizedConfigField(organizationID),
+            workspaceID: Self.normalizedConfigField(workspaceID),
+            claudeConfigDirectory: Self.normalizedConfigField(claudeConfigDirectory))
+        let updated = ProviderTokenAccountData(
+            version: existing?.version ?? 1,
+            accounts: accounts + [account],
+            activeIndex: accounts.count)
+        self.storeTokenAccounts(updated, for: provider)
+        self.applyTokenAccountCookieSourceIfNeeded(provider: provider)
+        CodexBarLog.logger(LogCategories.tokenAccounts).info(
+            "Token account added",
+            metadata: [
+                "provider": provider.rawValue,
+                "count": "\(updated.accounts.count)",
+            ])
+    }
+
+    func updateTokenAccount(
+        provider: UsageProvider,
+        accountID: UUID,
+        label: String? = nil,
+        token: String? = nil,
+        externalIdentifier: String?? = nil,
+        usageScope: String?? = nil,
+        organizationID: String?? = nil,
+        workspaceID: String?? = nil,
+        claudeConfigDirectory: String?? = nil,
+        seatCreditEntitlement: String?? = nil)
+    {
+        guard let data = self.tokenAccountsData(for: provider),
+              let index = data.accounts.firstIndex(where: { $0.id == accountID }) else { return }
+        let trimmedToken = token?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let trimmedToken, trimmedToken.isEmpty {
+            return
+        }
+
+        let existing = data.accounts[index]
+        let updatesEffectiveAccount = self.effectiveSelectedTokenAccount(for: provider)?.id == accountID
+        let updatedAccount = ProviderTokenAccount(
+            id: existing.id,
+            label: Self.normalizedConfigField(label) ?? existing.label,
+            token: trimmedToken ?? existing.token,
+            addedAt: existing.addedAt,
+            lastUsed: existing.lastUsed,
+            externalIdentifier: externalIdentifier.map(Self.normalizedConfigField) ?? existing.externalIdentifier,
+            usageScope: usageScope.map(Self.normalizedConfigField) ?? existing.usageScope,
+            organizationID: organizationID.map(Self.normalizedConfigField) ?? existing.organizationID,
+            workspaceID: workspaceID.map(Self.normalizedConfigField) ?? existing.workspaceID,
+            claudeConfigDirectory: claudeConfigDirectory.map(Self.normalizedConfigField)
+                ?? existing.claudeConfigDirectory,
+            seatCreditEntitlement: seatCreditEntitlement.map(Self.normalizedConfigField)
+                ?? existing.seatCreditEntitlement,
+            modelRateLimits: existing.modelRateLimits)
+
+        var accounts = data.accounts
+        accounts[index] = updatedAccount
+        let updated = ProviderTokenAccountData(
+            version: data.version,
+            accounts: accounts,
+            activeIndex: data.clampedActiveIndex())
+        self.storeTokenAccounts(updated, for: provider)
+        // Editing a dormant saved account must not switch the provider away from its live source.
+        if updatesEffectiveAccount {
+            self.applyTokenAccountCookieSourceIfNeeded(provider: provider)
+        }
+        CodexBarLog.logger(LogCategories.tokenAccounts).info(
+            "Token account updated",
+            metadata: [
+                "provider": provider.rawValue,
+                "count": "\(updated.accounts.count)",
+            ])
+    }
+
+    func moveTokenAccount(provider: UsageProvider, accountID: UUID, to destination: Int) {
+        guard let data = self.tokenAccountsData(for: provider),
+              data.accounts.indices.contains(destination),
+              let source = data.accounts.firstIndex(where: { $0.id == accountID }),
+              source != destination else { return }
+        let activeID = data.accounts[data.clampedActiveIndex()].id
+        var accounts = data.accounts
+        accounts.insert(accounts.remove(at: source), at: destination)
+        guard let activeIndex = accounts.firstIndex(where: { $0.id == activeID }) else { return }
+        self.updateProviderConfig(provider: provider) { entry in
+            entry.tokenAccounts = ProviderTokenAccountData(
+                version: data.version, accounts: accounts, activeIndex: activeIndex)
+        }
+    }
+
+    func removeTokenAccount(provider: UsageProvider, accountID: UUID) {
+        guard let data = self.tokenAccountsData(for: provider),
+              let removedIndex = data.accounts.firstIndex(where: { $0.id == accountID }) else { return }
+        let activeID = data.accounts[data.clampedActiveIndex()].id
+        let filtered = data.accounts.filter { $0.id != accountID }
+        let updated = filtered.isEmpty ? nil : ProviderTokenAccountData(
+            version: data.version,
+            accounts: filtered,
+            activeIndex: filtered.firstIndex { $0.id == activeID } ?? min(removedIndex, filtered.count - 1))
+        self.storeTokenAccounts(updated, for: provider)
+        CodexBarLog.logger(LogCategories.tokenAccounts).info(
+            "Token account removed",
+            metadata: [
+                "provider": provider.rawValue,
+                "count": "\(filtered.count)",
+            ])
+    }
+
+    private func storeTokenAccounts(_ updated: ProviderTokenAccountData?, for provider: UsageProvider) {
+        self.updateProviderConfig(provider: provider) { entry in
+            entry.tokenAccounts = updated
+            if TokenAccountSupportCatalog.support(for: provider)?.clearsAPIKeyOnMutation == true {
+                entry.apiKey = nil
+            }
+        }
+    }
+
+    func reloadTokenAccounts() {
+        self.reloadConfig(reason: "token-accounts", origin: .localFile)
+    }
+
+    func openTokenAccountsFile() {
+        do {
+            if !self.configNeedsReload {
+                try Self.writeConfig(
+                    self.config,
+                    to: self.configStore,
+                    watcher: self.configFileWatcher,
+                    permit: self.configPersistenceCoordinator.makeWritePermit())
+            }
+        } catch {
+            CodexBarLog.logger(LogCategories.tokenAccounts).error("Failed to persist config: \(error)")
+            return
+        }
+        NSWorkspace.shared.open(self.configStore.fileURL)
+    }
+
+    private func applyTokenAccountCookieSourceIfNeeded(provider: UsageProvider) {
+        guard let support = TokenAccountSupportCatalog.support(for: provider),
+              support.requiresManualCookieSource
+        else { return }
+        ProviderCatalog.implementation(for: provider)?.applyTokenAccountCookieSource(settings: self)
+    }
+}

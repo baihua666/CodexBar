@@ -21,6 +21,41 @@ struct CLIProviderSelectionTests {
             "|kiro|",
             "|warp|",
             "|ollama|",
+            "|devpass|",
+            "|atlascloud|",
+            "|vercel|",
+            "|llmman|",
+            "|aixy|",
+            "|raycast|",
+            "|xkiro|",
+            "|museai|",
+            "|lithosai|",
+            "|workbuddy|",
+            "|tavily|",
+            "|linkup|",
+            "|tinyapi|",
+            "|exa|",
+            "|cosmic|",
+            "|aerostack|",
+            "|sailresearch|",
+            "|sofya|",
+            "|fal|",
+            "|flora|",
+            "|parallel|",
+            "|siliconflow|",
+            "|claudeplatform|",
+            "|munito|",
+            "|soniox|",
+            "|traecn|",
+            "|chatbox|",
+            "|abliteration|",
+            "|tripo|",
+            "|googledeveloper|",
+            "|trustedrouter|",
+            "|morse|",
+            "|meshy|",
+            "|higgsfield|",
+            "|googleaiultra|",
             "|both|",
             "|all]",
         ]
@@ -74,50 +109,51 @@ struct CLIProviderSelectionTests {
         #expect(root.contains("codexbar --format toon"))
     }
 
-    @Test
-    func `provider selection respects override`() {
-        let selection = CodexBarCLI.providerSelection(rawOverride: "gemini", enabled: [.codex, .claude])
-        #expect(selection.asList == [.gemini])
+    @Test(arguments: [
+        ("gemini", [UsageProvider.codex, .claude], [UsageProvider.gemini]),
+        (
+            nil,
+            [.codex, .claude, .zai, .cursor, .gemini, .antigravity, .factory, .copilot],
+            [.codex, .claude, .zai, .cursor, .gemini, .antigravity, .factory, .copilot]),
+        (nil, [.codex, .claude, .copilot], [.codex, .claude, .copilot]),
+        (nil, [.codex, .claude], [.codex, .claude]),
+        (nil, [.codex, .gemini], [.codex, .gemini]),
+        ("kiro-cli", [.codex], [.kiro]),
+        ("claude-platform", [.claude], [.claudeplatform]),
+        (nil, [], []),
+    ] as [(String?, [UsageProvider], [UsageProvider])])
+    func `provider selection preserves overrides aliases and enabled providers`(
+        rawOverride: String?, enabled: [UsageProvider], expected: [UsageProvider]) throws
+    {
+        let selection = try CodexBarCLI.providerSelection(rawOverride: rawOverride, enabled: enabled)
+        #expect(selection.asList == expected)
     }
 
     @Test
-    func `provider selection uses enabled providers when three or more are enabled`() {
-        let selection = CodexBarCLI.providerSelection(
-            rawOverride: nil,
-            enabled: [.codex, .claude, .zai, .cursor, .gemini, .antigravity, .factory, .copilot])
-        #expect(selection.asList == [.codex, .claude, .zai, .cursor, .gemini, .antigravity, .factory, .copilot])
+    func `unknown explicit provider is an argument error naming the value`() {
+        #expect {
+            try CodexBarCLI.providerSelection(rawOverride: "not-a-real-provider", enabled: [.codex])
+        } throws: { error in
+            guard let error = error as? CLIArgumentError else { return false }
+            return error.message == "unknown provider 'not-a-real-provider'"
+        }
     }
 
     @Test
-    func `provider selection does not expand three enabled providers to all providers`() {
-        let enabled: [UsageProvider] = [.codex, .claude, .copilot]
-        let selection = CodexBarCLI.providerSelection(rawOverride: nil, enabled: enabled)
-        #expect(selection.asList == enabled)
-        #expect(!selection.asList.contains(.gemini))
+    func `unknown explicit provider does not fall back when nothing is enabled`() {
+        #expect(throws: CLIArgumentError.self) {
+            try CodexBarCLI.providerSelection(rawOverride: "nope", enabled: [])
+        }
     }
 
     @Test
-    func `provider selection uses both for codex and claude`() {
-        let selection = CodexBarCLI.providerSelection(rawOverride: nil, enabled: [.codex, .claude])
-        #expect(selection.asList == [.codex, .claude])
+    func `both and all stay valid explicit selections`() throws {
+        #expect(try CodexBarCLI.providerSelection(rawOverride: "both", enabled: []).asList.count >= 1)
+        #expect(try CodexBarCLI.providerSelection(rawOverride: "ALL", enabled: [.codex]).asList.count > 1)
     }
 
     @Test
-    func `provider selection uses custom for codex and gemini`() {
-        let enabled: [UsageProvider] = [.codex, .gemini]
-        let selection = CodexBarCLI.providerSelection(rawOverride: nil, enabled: enabled)
-        #expect(selection.asList == enabled)
-    }
-
-    @Test
-    func `provider selection accepts kiro alias`() {
-        let selection = CodexBarCLI.providerSelection(rawOverride: "kiro-cli", enabled: [.codex])
-        #expect(selection.asList == [.kiro])
-    }
-
-    @Test
-    func `provider selection honors empty enabled set`() {
-        let selection = CodexBarCLI.providerSelection(rawOverride: nil, enabled: [])
-        #expect(selection.asList == [])
+    func `default selection preserves a single enabled provider`() {
+        #expect(CodexBarCLI.defaultProviderSelection(enabled: [.codex]).asList == [.codex])
     }
 }

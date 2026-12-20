@@ -10,19 +10,7 @@ public enum OpenCodeCookieImporter {
     private static let cookieClient = BrowserCookieClient()
     private static let cookieDomains = ["opencode.ai", "app.opencode.ai"]
 
-    public struct SessionInfo: Sendable {
-        public let cookies: [HTTPCookie]
-        public let sourceLabel: String
-
-        public init(cookies: [HTTPCookie], sourceLabel: String) {
-            self.cookies = cookies
-            self.sourceLabel = sourceLabel
-        }
-
-        public var cookieHeader: String {
-            self.cookies.map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
-        }
-    }
+    public typealias SessionInfo = BrowserCookieImportSupport.SessionInfo<OpenCodeCookieImporter>
 
     public static func importSession(
         browserDetection: BrowserDetection,
@@ -44,8 +32,10 @@ public enum OpenCodeCookieImporter {
                 for source in sources where !source.records.isEmpty {
                     let httpCookies = BrowserCookieClient.makeHTTPCookies(source.records, origin: query.origin)
                     if !httpCookies.isEmpty {
+                        // A migrated workspace may carry only the console session cookie.
                         let hasAuthCookie = httpCookies.contains { cookie in
-                            cookie.name == "auth" || cookie.name == "__Host-auth"
+                            OpenCodeWebCookieSupport.sessionCookieNames.contains(cookie.name) ||
+                                OpenCodeWebCookieSupport.consoleSessionCookieNames.contains(cookie.name)
                         }
                         if !hasAuthCookie {
                             log("Skipping \(source.label) cookies: missing auth cookie")
@@ -62,22 +52,6 @@ public enum OpenCodeCookieImporter {
         }
 
         throw OpenCodeCookieImportError.noCookies
-    }
-
-    public static func hasSession(
-        browserDetection: BrowserDetection,
-        preferredBrowsers: [Browser] = [.chrome],
-        logger: ((String) -> Void)? = nil) -> Bool
-    {
-        do {
-            _ = try self.importSession(
-                browserDetection: browserDetection,
-                preferredBrowsers: preferredBrowsers,
-                logger: logger)
-            return true
-        } catch {
-            return false
-        }
     }
 }
 

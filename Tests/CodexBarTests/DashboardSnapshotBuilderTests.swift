@@ -87,16 +87,9 @@ struct DashboardSnapshotBuilderTests {
     func `producer defaults to full identity and keeps stable order and partial errors`() async throws {
         let generatedAt = Date(timeIntervalSince1970: 1_800_000_000)
         let healthy = self.identityPayload(email: "user@example.com")
-        let failed = ProviderPayload(
+        let failed = Self.usagePayload(
             provider: .codex,
-            account: nil,
-            version: nil,
             source: "auto",
-            status: nil,
-            usage: nil,
-            credits: nil,
-            antigravityPlanInfo: nil,
-            openaiDashboard: nil,
             error: ProviderErrorPayload(code: 1, message: "temporary failure", kind: .provider))
         let rows: [UsageProvider: ProviderPayload] = [.claude: healthy, .codex: failed]
         let producer = DashboardSnapshotProducer(
@@ -140,17 +133,9 @@ struct DashboardSnapshotBuilderTests {
                 await recorder.recordUsage(providers)
                 var output = UsageCommandOutput()
                 output.payload = providers.map { provider in
-                    ProviderPayload(
+                    Self.usagePayload(
                         provider: provider,
-                        account: nil,
-                        version: nil,
-                        source: "test",
-                        status: nil,
-                        usage: nil,
-                        credits: nil,
-                        antigravityPlanInfo: nil,
-                        openaiDashboard: nil,
-                        error: nil)
+                        source: "test")
                 }
                 return output
             },
@@ -199,6 +184,46 @@ struct DashboardSnapshotBuilderTests {
         #expect((providers[1]["display"] as? [String: Any])?["sortKey"] as? Int == 10)
     }
 
+    private static func usagePayload(
+        provider: UsageProvider,
+        source: String,
+        status: ProviderStatusPayload? = nil,
+        usage: UsageSnapshot? = nil,
+        credits: CreditsSnapshot? = nil,
+        error: ProviderErrorPayload? = nil) -> ProviderPayload
+    {
+        ProviderPayload(
+            provider: provider,
+            account: nil,
+            version: nil,
+            source: source,
+            status: status,
+            usage: usage,
+            credits: credits,
+            antigravityPlanInfo: nil,
+            openaiDashboard: nil,
+            error: error)
+    }
+
+    private static func snapshot(
+        usagePayloads: [ProviderPayload],
+        costPayloads: [CostPayload] = [],
+        config: CodexBarConfig = CodexBarConfig(providers: [ProviderConfig(id: .claude, enabled: true)]),
+        identityMode: DashboardIdentityMode = .redacted,
+        generatedAt: Date,
+        refreshInterval: TimeInterval = 60,
+        codexBarVersion: String? = nil) -> DashboardSnapshotPayload
+    {
+        DashboardSnapshotBuilder.makeSnapshot(
+            usagePayloads: usagePayloads,
+            costPayloads: costPayloads,
+            config: config,
+            identityMode: identityMode,
+            generatedAt: generatedAt,
+            refreshInterval: refreshInterval,
+            codexBarVersion: codexBarVersion)
+    }
+
     private func costCollectionContext() -> ServeCostCollectionContext {
         ServeCostCollectionContext(
             configFingerprint: "dashboard-cost-policy",
@@ -234,10 +259,8 @@ struct DashboardSnapshotBuilderTests {
                 accountOrganization: nil,
                 loginMethod: "pro"))
 
-        let payload = ProviderPayload(
+        let payload = Self.usagePayload(
             provider: .codex,
-            account: nil,
-            version: nil,
             source: "oauth",
             status: ProviderStatusPayload(
                 indicator: .none,
@@ -245,10 +268,7 @@ struct DashboardSnapshotBuilderTests {
                 updatedAt: updatedAt,
                 url: "https://status.example.com"),
             usage: usage,
-            credits: CreditsSnapshot(remaining: 112.4, events: [], updatedAt: updatedAt),
-            antigravityPlanInfo: nil,
-            openaiDashboard: nil,
-            error: nil)
+            credits: CreditsSnapshot(remaining: 112.4, events: [], updatedAt: updatedAt))
         let cost = CostPayload(
             provider: "codex",
             source: "local",
@@ -268,6 +288,13 @@ struct DashboardSnapshotBuilderTests {
                 costUSD: 1.04,
                 modelsUsed: nil,
                 modelBreakdowns: nil)],
+            projects: [CostProjectPayload(
+                name: "Private project",
+                path: "/private/work/project",
+                totalTokens: 1000,
+                totalCostUSD: 1.04,
+                daily: [],
+                modelBreakdowns: nil)],
             totals: nil,
             error: nil)
         let config = CodexBarConfig(providers: [
@@ -275,13 +302,11 @@ struct DashboardSnapshotBuilderTests {
             ProviderConfig(id: .claude, enabled: false),
         ])
 
-        let snapshot = DashboardSnapshotBuilder.makeSnapshot(
+        let snapshot = Self.snapshot(
             usagePayloads: [payload],
             costPayloads: [cost],
             config: config,
-            identityMode: .redacted,
             generatedAt: generatedAt,
-            refreshInterval: 60,
             codexBarVersion: "9.8.7")
         let object = try self.jsonObject(snapshot)
         let provider = try #require((object["providers"] as? [[String: Any]])?.first)
@@ -291,6 +316,11 @@ struct DashboardSnapshotBuilderTests {
         let windows = try #require(provider["windows"] as? [[String: Any]])
         let credits = try #require(provider["credits"] as? [String: Any])
         let costObject = try #require(provider["cost"] as? [String: Any])
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.withoutEscapingSlashes]
+        let encoded = try #require(String(data: encoder.encode(snapshot), encoding: .utf8))
+        #expect(!encoded.contains("Private project"))
+        #expect(!encoded.contains("/private/work/project"))
         let display = try #require(provider["display"] as? [String: Any])
 
         #expect(object["schemaVersion"] as? Int == 1)
@@ -309,7 +339,7 @@ struct DashboardSnapshotBuilderTests {
         #expect(status["level"] as? String == "ok")
         #expect(status["label"] as? String == "Operational")
         #expect(identity["accountEmail"] as? String == "redacted@example.com")
-        #expect(identity["plan"] as? String == "Pro 20x")
+        #expect(identity["plan"] as? String == "Pro")
 
         #expect(windows.count == 2)
         #expect(windows[0]["kind"] as? String == "session")
@@ -341,26 +371,15 @@ struct DashboardSnapshotBuilderTests {
                 accountEmail: "user@example.com",
                 accountOrganization: nil,
                 loginMethod: "pro"))
-        let payload = ProviderPayload(
+        let payload = Self.usagePayload(
             provider: .claude,
-            account: nil,
-            version: nil,
             source: "web",
-            status: nil,
-            usage: usage,
-            credits: nil,
-            antigravityPlanInfo: nil,
-            openaiDashboard: nil,
-            error: nil)
+            usage: usage)
 
-        let snapshot = DashboardSnapshotBuilder.makeSnapshot(
+        let snapshot = Self.snapshot(
             usagePayloads: [payload],
-            costPayloads: [],
-            config: CodexBarConfig(providers: [ProviderConfig(id: .claude, enabled: true)]),
             identityMode: .none,
-            generatedAt: Date(timeIntervalSince1970: 0),
-            refreshInterval: 60,
-            codexBarVersion: nil)
+            generatedAt: Date(timeIntervalSince1970: 0))
         let object = try self.jsonObject(snapshot)
         let provider = try #require((object["providers"] as? [[String: Any]])?.first)
 
@@ -386,26 +405,15 @@ struct DashboardSnapshotBuilderTests {
                 resetsAt: now.addingTimeInterval(29 * 24 * 60 * 60),
                 resetDescription: "renews in 29 days"))
             .toUsageSnapshot(now: now)
-        let payload = ProviderPayload(
+        let payload = Self.usagePayload(
             provider: .amp,
-            account: nil,
-            version: nil,
             source: "cli",
-            status: nil,
-            usage: usage,
-            credits: nil,
-            antigravityPlanInfo: nil,
-            openaiDashboard: nil,
-            error: nil)
+            usage: usage)
 
-        let snapshot = DashboardSnapshotBuilder.makeSnapshot(
+        let snapshot = Self.snapshot(
             usagePayloads: [payload],
-            costPayloads: [],
             config: CodexBarConfig(providers: [ProviderConfig(id: .amp, enabled: true)]),
-            identityMode: .redacted,
-            generatedAt: now,
-            refreshInterval: 60,
-            codexBarVersion: nil)
+            generatedAt: now)
         let object = try self.jsonObject(snapshot)
         let provider = try #require((object["providers"] as? [[String: Any]])?.first)
         let windows = try #require(provider["windows"] as? [[String: Any]])
@@ -416,22 +424,12 @@ struct DashboardSnapshotBuilderTests {
 
     @Test
     func `dashboard identity mode redacted hides local part but keeps domain`() throws {
-        let snapshot = DashboardSnapshotBuilder.makeSnapshot(
+        let snapshot = Self.snapshot(
             usagePayloads: [self.identityPayload(email: "user@example.com")],
-            costPayloads: [],
-            config: CodexBarConfig(providers: [ProviderConfig(id: .claude, enabled: true)]),
-            identityMode: .redacted,
-            generatedAt: Date(timeIntervalSince1970: 0),
-            refreshInterval: 60,
-            codexBarVersion: nil)
-        let domainless = DashboardSnapshotBuilder.makeSnapshot(
+            generatedAt: Date(timeIntervalSince1970: 0))
+        let domainless = Self.snapshot(
             usagePayloads: [self.identityPayload(email: "not-an-email")],
-            costPayloads: [],
-            config: CodexBarConfig(providers: [ProviderConfig(id: .claude, enabled: true)]),
-            identityMode: .redacted,
-            generatedAt: Date(timeIntervalSince1970: 0),
-            refreshInterval: 60,
-            codexBarVersion: nil)
+            generatedAt: Date(timeIntervalSince1970: 0))
 
         let identity = try #require(self.firstIdentity(snapshot))
         let domainlessIdentity = try #require(self.firstIdentity(domainless))
@@ -485,14 +483,9 @@ struct DashboardSnapshotBuilderTests {
 
     @Test
     func `dashboard redaction keeps only the final email domain`() throws {
-        let snapshot = DashboardSnapshotBuilder.makeSnapshot(
+        let snapshot = Self.snapshot(
             usagePayloads: [self.identityPayload(email: #""foo@bar"@example.com"#)],
-            costPayloads: [],
-            config: CodexBarConfig(providers: [ProviderConfig(id: .claude, enabled: true)]),
-            identityMode: .redacted,
-            generatedAt: Date(timeIntervalSince1970: 0),
-            refreshInterval: 60,
-            codexBarVersion: nil)
+            generatedAt: Date(timeIntervalSince1970: 0))
 
         let identity = try #require(self.firstIdentity(snapshot))
         #expect(identity["accountEmail"] as? String == "redacted@example.com")
@@ -500,26 +493,15 @@ struct DashboardSnapshotBuilderTests {
 
     @Test
     func `dashboard provider errors are projected without raw usage internals`() throws {
-        let payload = ProviderPayload(
+        let payload = Self.usagePayload(
             provider: .codex,
-            account: nil,
-            version: nil,
             source: "auto",
-            status: nil,
-            usage: nil,
-            credits: nil,
-            antigravityPlanInfo: nil,
-            openaiDashboard: nil,
             error: ProviderErrorPayload(code: 1, message: "temporary failure", kind: .provider))
 
-        let snapshot = DashboardSnapshotBuilder.makeSnapshot(
+        let snapshot = Self.snapshot(
             usagePayloads: [payload],
-            costPayloads: [],
             config: CodexBarConfig(providers: [ProviderConfig(id: .codex, enabled: true)]),
-            identityMode: .redacted,
-            generatedAt: Date(timeIntervalSince1970: 0),
-            refreshInterval: 60,
-            codexBarVersion: nil)
+            generatedAt: Date(timeIntervalSince1970: 0))
         let object = try self.jsonObject(snapshot)
         let provider = try #require((object["providers"] as? [[String: Any]])?.first)
         let error = try #require(provider["error"] as? [String: Any])
@@ -546,14 +528,10 @@ struct DashboardSnapshotBuilderTests {
             totals: nil,
             error: ProviderErrorPayload(code: 1, message: "cost unavailable", kind: .provider))
 
-        let snapshot = DashboardSnapshotBuilder.makeSnapshot(
+        let snapshot = Self.snapshot(
             usagePayloads: [usage],
             costPayloads: [cost],
-            config: CodexBarConfig(providers: [ProviderConfig(id: .claude, enabled: true)]),
-            identityMode: .redacted,
-            generatedAt: Date(timeIntervalSince1970: 20),
-            refreshInterval: 60,
-            codexBarVersion: nil)
+            generatedAt: Date(timeIntervalSince1970: 20))
         let object = try self.jsonObject(snapshot)
         let provider = try #require((object["providers"] as? [[String: Any]])?.first)
         let error = try #require(provider["error"] as? [String: Any])
@@ -564,30 +542,18 @@ struct DashboardSnapshotBuilderTests {
 
     @Test
     func `dashboard provider freshness includes status updates`() throws {
-        let payload = ProviderPayload(
+        let payload = Self.usagePayload(
             provider: .claude,
-            account: nil,
-            version: nil,
             source: "status",
             status: ProviderStatusPayload(
                 indicator: .none,
                 description: "Operational",
                 updatedAt: Date(timeIntervalSince1970: 30),
-                url: "https://status.anthropic.com"),
-            usage: nil,
-            credits: nil,
-            antigravityPlanInfo: nil,
-            openaiDashboard: nil,
-            error: nil)
+                url: "https://status.anthropic.com"))
 
-        let snapshot = DashboardSnapshotBuilder.makeSnapshot(
+        let snapshot = Self.snapshot(
             usagePayloads: [payload],
-            costPayloads: [],
-            config: CodexBarConfig(providers: [ProviderConfig(id: .claude, enabled: true)]),
-            identityMode: .redacted,
-            generatedAt: Date(timeIntervalSince1970: 40),
-            refreshInterval: 60,
-            codexBarVersion: nil)
+            generatedAt: Date(timeIntervalSince1970: 40))
         let object = try self.jsonObject(snapshot)
         let provider = try #require((object["providers"] as? [[String: Any]])?.first)
 
@@ -596,14 +562,11 @@ struct DashboardSnapshotBuilderTests {
 
     @Test
     func `dashboard safely clamps extreme refresh intervals`() {
-        let snapshot = DashboardSnapshotBuilder.makeSnapshot(
+        let snapshot = Self.snapshot(
             usagePayloads: [],
-            costPayloads: [],
             config: CodexBarConfig(providers: []),
-            identityMode: .redacted,
             generatedAt: Date(timeIntervalSince1970: 0),
-            refreshInterval: .greatestFiniteMagnitude,
-            codexBarVersion: nil)
+            refreshInterval: .greatestFiniteMagnitude)
 
         #expect(snapshot.host.refreshIntervalSeconds == Int.max / 3)
         #expect(snapshot.staleAfterSeconds == (Int.max / 3) * 3)
@@ -661,14 +624,10 @@ struct DashboardSnapshotBuilderTests {
             totals: nil,
             error: nil)
 
-        let snapshot = DashboardSnapshotBuilder.makeSnapshot(
+        let snapshot = Self.snapshot(
             usagePayloads: [usage],
             costPayloads: [cost],
-            config: CodexBarConfig(providers: [ProviderConfig(id: .claude, enabled: true)]),
-            identityMode: .redacted,
-            generatedAt: generatedAt,
-            refreshInterval: 60,
-            codexBarVersion: nil)
+            generatedAt: generatedAt)
         let object = try self.jsonObject(snapshot)
         let provider = try #require((object["providers"] as? [[String: Any]])?.first)
         let costObject = try #require(provider["cost"] as? [String: Any])
@@ -693,14 +652,10 @@ struct DashboardSnapshotBuilderTests {
             snapshot: ClaudeIncompleteUsagePropagationTests.snapshot(entries: entries),
             error: nil)
         for (generatedAt, expectedTodayCount) in [(priorDay, 2), (localDay, 0)] {
-            let snapshot = DashboardSnapshotBuilder.makeSnapshot(
+            let snapshot = Self.snapshot(
                 usagePayloads: [self.identityPayload(email: "fixture@example.test")],
                 costPayloads: [cost],
-                config: CodexBarConfig(providers: [ProviderConfig(id: .claude, enabled: true)]),
-                identityMode: .redacted,
-                generatedAt: generatedAt,
-                refreshInterval: 60,
-                codexBarVersion: nil)
+                generatedAt: generatedAt)
             let object = try self.jsonObject(snapshot)
             let provider = try #require((object["providers"] as? [[String: Any]])?.first)
             let payload = try #require(provider["cost"] as? [String: Any])
@@ -740,16 +695,13 @@ struct DashboardSnapshotBuilderTests {
                 ],
                 updatedAt: now),
             error: nil)
-        #expect(cost.last30DaysCostUSD == 12)
+        #expect(cost.last30DaysCostUSD == 5)
+        #expect(cost.totals?.totalCostUSD == 12)
         #expect(cost.incompleteRequestCount == 1)
-        let snapshot = DashboardSnapshotBuilder.makeSnapshot(
+        let snapshot = Self.snapshot(
             usagePayloads: [self.identityPayload(email: "fixture@example.test")],
             costPayloads: [cost],
-            config: CodexBarConfig(providers: [ProviderConfig(id: .claude, enabled: true)]),
-            identityMode: .redacted,
-            generatedAt: now,
-            refreshInterval: 60,
-            codexBarVersion: nil)
+            generatedAt: now)
         let projected = try #require(snapshot.providers.first?.cost)
         #expect(projected.todayUSD == 5)
         #expect(projected.last30DaysUSD == 5)
@@ -757,15 +709,12 @@ struct DashboardSnapshotBuilderTests {
         #expect(projected.last30DaysIncompleteRequestCount == nil)
     }
 
-    private func identityPayload(email: String) -> ProviderPayload {
-        ProviderPayload(
+    private func identityPayload(email: String, primary: RateWindow? = nil) -> ProviderPayload {
+        Self.usagePayload(
             provider: .claude,
-            account: nil,
-            version: nil,
             source: "web",
-            status: nil,
             usage: UsageSnapshot(
-                primary: nil,
+                primary: primary,
                 secondary: nil,
                 tertiary: nil,
                 updatedAt: Date(timeIntervalSince1970: 0),
@@ -773,11 +722,7 @@ struct DashboardSnapshotBuilderTests {
                     providerID: .claude,
                     accountEmail: email,
                     accountOrganization: nil,
-                    loginMethod: "pro")),
-            credits: nil,
-            antigravityPlanInfo: nil,
-            openaiDashboard: nil,
-            error: nil)
+                    loginMethod: "pro")))
     }
 
     private func claudeSwapSnapshot(
@@ -804,7 +749,10 @@ struct DashboardSnapshotBuilderTests {
             generatedAt: Date(timeIntervalSince1970: 0),
             refreshInterval: 60,
             codexBarVersion: nil,
-            claudeSwap: DashboardClaudeSwapInput(accounts: account, adapterError: nil, weeklyWorkDays: nil))
+            accountCollections: [.claude: DashboardAccountsInput(
+                accounts: account,
+                adapterError: nil,
+                weeklyWorkDays: nil)])
     }
 
     private func firstClaudeSwapAccount(_ snapshot: DashboardSnapshotPayload) throws -> [String: Any] {
@@ -834,6 +782,71 @@ struct DashboardSnapshotBuilderTests {
         let json = try #require(CodexBarCLI.encodeJSON(payload, pretty: false))
         let data = try #require(json.data(using: .utf8))
         return try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+    }
+}
+
+extension DashboardSnapshotBuilderTests {
+    @Test(arguments: [DashboardIdentityMode.full, .redacted, .none])
+    func `partial model warning never exports provider notice text`(identityMode: DashboardIdentityMode) throws {
+        let privateNotice = "rate limited for private@example.test in /Users/private/workspace"
+        let usage = try UsageSnapshot(
+            primary: RateWindow(usedPercent: 25, windowMinutes: 300, resetsAt: nil, resetDescription: nil),
+            secondary: RateWindow(usedPercent: 40, windowMinutes: 10080, resetsAt: nil, resetDescription: nil),
+            tertiary: nil,
+            details: [ProviderDetailSection(rows: [
+                ProviderDetailSection.Row(
+                    id: ClaudeStatusProbe.modelBreakdownDetailRowID, label: "Status", value: privateNotice),
+            ])],
+            updatedAt: Date(timeIntervalSince1970: 0))
+        let payload = Self.usagePayload(
+            provider: .claude,
+            source: "cli",
+            usage: usage)
+        let snapshot = Self.snapshot(
+            usagePayloads: [payload],
+            config: CodexBarConfig(providers: []),
+            identityMode: identityMode,
+            generatedAt: Date(timeIntervalSince1970: 0))
+        let row = try #require(snapshot.providers.first)
+        #expect(row.warnings == [.modelBreakdownUnavailable])
+        #expect(row.windows.map(\.usedPercent) == [25, 40])
+        #expect(row.error == nil)
+        let json = try #require(String(data: JSONEncoder().encode(snapshot), encoding: .utf8))
+        #expect(json.contains("model-breakdown-unavailable"))
+        #expect(!json.contains(privateNotice))
+        #expect(!json.contains("private@example.test"))
+        #expect(!json.contains("/Users/private"))
+    }
+}
+
+extension DashboardSnapshotBuilderTests {
+    @Test
+    func `quota only dashboard never invokes cost collection`() async throws {
+        let recorder = DashboardCostConfigRecorder()
+        let usage = self.identityPayload(
+            email: "synthetic@example.com",
+            primary: RateWindow(usedPercent: 25, windowMinutes: 300, resetsAt: nil, resetDescription: nil))
+        let producer = DashboardSnapshotProducer(
+            collectUsage: { _ in
+                var output = UsageCommandOutput()
+                output.payload = [usage]
+                return output
+            },
+            collectCost: { providers, config in
+                await recorder.record(providers: providers, config: config)
+                return []
+            },
+            now: { Date(timeIntervalSince1970: 1_800_000_000) })
+
+        let result = try await producer.collect(
+            config: CodexBarConfig(providers: [ProviderConfig(id: .claude, enabled: true)]),
+            refreshInterval: 0,
+            codexBarVersion: "0.0.0-test",
+            includeCost: false)
+
+        #expect(await recorder.call() == nil)
+        #expect(result.payload.providers.first?.windows.isEmpty == false)
+        #expect(result.payload.providers.first?.cost == nil)
     }
 }
 

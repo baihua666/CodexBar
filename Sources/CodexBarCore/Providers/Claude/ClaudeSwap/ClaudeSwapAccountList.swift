@@ -4,24 +4,32 @@ import Foundation
 /// Strictly parsed result of `cswap --list --json` (schema v1).
 ///
 /// Only the fields allow-listed in `docs/claude-multi-account-and-status-items.md`
-/// are decoded: slot number, display email, display-only `organizationName`,
+/// are decoded: slot number, email and organization UUID for history, display-only `organizationName`,
 /// optional display-only `alias`, active/disabled state, usage status, quota
 /// windows, spend, and measurement times. `lastGoodUsage` is display-only.
 /// Extra fields are ignored; unknown schema versions and partial top-level shapes are rejected.
 public struct ClaudeSwapAccountList: Equatable, Sendable {
     public let activeAccountNumber: Int?
     public let accounts: [ClaudeSwapAccountRow]
+    /// Additive adapter capability. Defaults to true for claude-swap schema-v1 compatibility.
+    public let supportsAccountSwitching: Bool
 
-    public init(activeAccountNumber: Int?, accounts: [ClaudeSwapAccountRow]) {
+    public init(
+        activeAccountNumber: Int?,
+        accounts: [ClaudeSwapAccountRow],
+        supportsAccountSwitching: Bool = true)
+    {
         self.activeAccountNumber = activeAccountNumber
         self.accounts = accounts
+        self.supportsAccountSwitching = supportsAccountSwitching
     }
 }
 
 public struct ClaudeSwapAccountRow: Equatable, Sendable {
     public let number: Int
-    /// Display-only sensitive value; never logged or persisted.
+    /// Sensitive value; only its history digest may be persisted, never the raw email.
     public let email: String
+    public let organizationUuid: String
     /// Display-only workspace name from cswap schema v1; always present, may be empty.
     /// Never identity, never logged, never persisted.
     public let organizationName: String
@@ -43,6 +51,7 @@ public struct ClaudeSwapAccountRow: Equatable, Sendable {
     public init(
         number: Int,
         email: String,
+        organizationUuid: String = "",
         organizationName: String = "",
         alias: String? = nil,
         isActive: Bool,
@@ -57,6 +66,7 @@ public struct ClaudeSwapAccountRow: Equatable, Sendable {
     {
         self.number = number
         self.email = email
+        self.organizationUuid = organizationUuid
         self.organizationName = organizationName
         self.alias = alias
         self.isActive = isActive
@@ -183,6 +193,12 @@ public enum ClaudeSwapListParser {
         guard let rawActiveAccountNumber = object["activeAccountNumber"] else {
             throw ClaudeSwapListParserError.malformedShape("missing activeAccountNumber")
         }
+        let rawSupportsAccountSwitching = object["supportsAccountSwitching"] ?? true
+        guard let supportsAccountSwitching = rawSupportsAccountSwitching as? NSNumber,
+              CFGetTypeID(supportsAccountSwitching) == CFBooleanGetTypeID()
+        else {
+            throw ClaudeSwapListParserError.malformedShape("supportsAccountSwitching is not a boolean")
+        }
         let activeAccountNumber: Int? = switch rawActiveAccountNumber {
         case is NSNull: nil
         case let number as Int where number > 0: number
@@ -204,7 +220,10 @@ public enum ClaudeSwapListParser {
         guard activeSlots == (activeAccountNumber.map { [$0] } ?? []) else {
             throw ClaudeSwapListParserError.malformedShape("active account fields disagree")
         }
-        return ClaudeSwapAccountList(activeAccountNumber: activeAccountNumber, accounts: accounts)
+        return ClaudeSwapAccountList(
+            activeAccountNumber: activeAccountNumber,
+            accounts: accounts,
+            supportsAccountSwitching: supportsAccountSwitching.boolValue)
     }
 
     private static func parseRow(_ row: [String: Any]) throws -> ClaudeSwapAccountRow {
@@ -228,6 +247,7 @@ public enum ClaudeSwapListParser {
         return try ClaudeSwapAccountRow(
             number: number,
             email: email,
+            organizationUuid: row["organizationUuid"] as? String ?? "",
             organizationName: organizationName,
             alias: alias,
             isActive: isActive,
@@ -298,17 +318,11 @@ public enum ClaudeSwapListParser {
             guard let rawName = row["name"] as? String else { return nil }
             let name = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !name.isEmpty else { return nil }
-            guard let pct = self.finiteDouble(row["pct"]) else { return nil }
-
-            var resetsAt: Date?
-            if let rawResetsAt = row["resetsAt"] {
-                guard let text = rawResetsAt as? String, let date = ISO8601DateParser.parse(text) else { return nil }
-                resetsAt = date
-            }
+            guard let window = try? self.parseWindow(row, slot: 0, name: "scoped") else { return nil }
             return ClaudeSwapScopedUsageWindow(
                 name: name,
-                usedPercent: min(max(pct, 0), 100),
-                resetsAt: resetsAt)
+                usedPercent: window.usedPercent,
+                resetsAt: window.resetsAt)
         }
     }
 

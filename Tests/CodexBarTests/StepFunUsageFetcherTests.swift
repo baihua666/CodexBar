@@ -94,7 +94,7 @@ struct StepFunUsageFetcherParsingTests {
         }
         """
         let data = Data(json.utf8)
-        let snapshot = try StepFunUsageFetcher._parseSnapshotForTesting(data)
+        let snapshot = try StepFunUsageFetcher.parseSnapshot(data)
 
         #expect(snapshot.fiveHourUsageLeftRate == 1.0)
         #expect(snapshot.weeklyUsageLeftRate > 0.997 && snapshot.weeklyUsageLeftRate < 0.998)
@@ -112,7 +112,7 @@ struct StepFunUsageFetcherParsingTests {
         }
         """
         let data = Data(json.utf8)
-        let snapshot = try StepFunUsageFetcher._parseSnapshotForTesting(data)
+        let snapshot = try StepFunUsageFetcher.parseSnapshot(data)
 
         #expect(snapshot.fiveHourUsageLeftRate == 0.75)
         #expect(snapshot.weeklyUsageLeftRate == 0.5)
@@ -132,7 +132,7 @@ struct StepFunUsageFetcherParsingTests {
         """
         let data = Data(json.utf8)
         #expect(throws: StepFunUsageError.self) {
-            try StepFunUsageFetcher._parseSnapshotForTesting(data)
+            try StepFunUsageFetcher.parseSnapshot(data)
         }
     }
 
@@ -145,7 +145,7 @@ struct StepFunUsageFetcherParsingTests {
         """
         let data = Data(json.utf8)
         #expect(throws: StepFunUsageError.self) {
-            try StepFunUsageFetcher._parseSnapshotForTesting(data)
+            try StepFunUsageFetcher.parseSnapshot(data)
         }
     }
 
@@ -153,7 +153,7 @@ struct StepFunUsageFetcherParsingTests {
     func `throws on invalid JSON`() {
         let data = Data("not json".utf8)
         #expect(throws: StepFunUsageError.self) {
-            try StepFunUsageFetcher._parseSnapshotForTesting(data)
+            try StepFunUsageFetcher.parseSnapshot(data)
         }
     }
 
@@ -169,7 +169,8 @@ struct StepFunUsageFetcherParsingTests {
         }
         """
         let data = Data(json.utf8)
-        let snapshot = try StepFunUsageFetcher._parseSnapshotForTesting(data)
+        let snapshot = try StepFunUsageFetcher.parseSnapshot(data)
+        #expect(snapshot.isCreditPlan == false)
         let usage = snapshot.toUsageSnapshot()
 
         // Five-hour window: 20% used (1.0 - 0.8)
@@ -198,7 +199,7 @@ struct StepFunUsageFetcherParsingTests {
         }
         """
         let data = Data(json.utf8)
-        let snapshot = try StepFunUsageFetcher._parseSnapshotForTesting(data)
+        let snapshot = try StepFunUsageFetcher.parseSnapshot(data)
         let usage = snapshot.toUsageSnapshot()
 
         // 0% remaining → 100% used
@@ -238,7 +239,7 @@ struct StepFunUsageFetcherParsingTests {
         }
         """
         let data = Data(json.utf8)
-        let snapshot = try StepFunUsageFetcher._parseSnapshotForTesting(data)
+        let snapshot = try StepFunUsageFetcher.parseSnapshot(data)
 
         #expect(snapshot.isCreditPlan == true)
         #expect(snapshot.creditLeftRate ?? 0 > 0.96)
@@ -268,32 +269,14 @@ struct StepFunUsageFetcherParsingTests {
             }
         }
         """
-        let snapshot = try StepFunUsageFetcher._parseSnapshotForTesting(Data(json.utf8))
+        let snapshot = try StepFunUsageFetcher.parseSnapshot(Data(json.utf8))
         let usage = snapshot.toUsageSnapshot()
 
         #expect(snapshot.creditResetTime == nil)
         #expect(usage.primary?.windowMinutes == nil)
-    }
-
-    @Test
-    func `does not treat rate-window plan as credit plan`() throws {
-        // plan_family absent → classic rate-window plan, unchanged behavior.
-        let json = """
-        {
-            "status": 1,
-            "five_hour_usage_left_rate": 0.8,
-            "weekly_usage_left_rate": 0.6,
-            "five_hour_usage_reset_time": "1746000000",
-            "weekly_usage_reset_time": "1746500000"
-        }
-        """
-        let data = Data(json.utf8)
-        let snapshot = try StepFunUsageFetcher._parseSnapshotForTesting(data)
-
-        #expect(snapshot.isCreditPlan == false)
-        let usage = snapshot.toUsageSnapshot()
-        #expect(usage.primary?.usedPercent ?? 0 > 19.9 && usage.primary?.usedPercent ?? 0 < 20.1)
-        #expect(usage.secondary?.usedPercent ?? 0 > 39.9 && usage.secondary?.usedPercent ?? 0 < 40.1)
+        #expect(usage.primary?.resetsAt == nil)
+        #expect(usage.primary?.resetDescription == nil)
+        #expect(Self.primaryLabel(for: usage) == "Credit")
     }
 
     @Test
@@ -321,7 +304,7 @@ struct StepFunUsageFetcherParsingTests {
         }
         """
         let data = Data(json.utf8)
-        let snapshot = try StepFunUsageFetcher._parseSnapshotForTesting(data)
+        let snapshot = try StepFunUsageFetcher.parseSnapshot(data)
 
         #expect(snapshot.isCreditPlan == true)
         // 750/1000 = 0.75 remaining
@@ -350,7 +333,7 @@ struct StepFunUsageFetcherParsingTests {
             "plan_credit_rate_limit": { "subscription_credit_left_rate": 1, "credit_buckets": [] }
         }
         """
-        let snapshot = try StepFunUsageFetcher._parseSnapshotForTesting(Data(json.utf8))
+        let snapshot = try StepFunUsageFetcher.parseSnapshot(Data(json.utf8))
 
         #expect(snapshot.isCreditPlan == false)
         let usage = snapshot.toUsageSnapshot()
@@ -370,14 +353,15 @@ struct StepFunUsageFetcherParsingTests {
         {"status":1,"five_hour_usage_left_rate":0,"five_hour_usage_reset_time":"0",\
         "weekly_usage_left_rate":0,"weekly_usage_reset_time":"0","plan_family":1}
         """
-        let creditSnapshot = try StepFunUsageFetcher._parseSnapshotForTesting(Data(creditFamily.utf8))
+        let creditSnapshot = try StepFunUsageFetcher.parseSnapshot(Data(creditFamily.utf8))
         #expect(creditSnapshot.isCreditPlan == true)
         let usage = creditSnapshot.toUsageSnapshot()
         #expect(usage.primary == nil)
         #expect(usage.secondary == nil)
         #expect(usage.identity?.providerID == .stepfun)
         #expect(usage.updatedAt == creditSnapshot.updatedAt)
-        #expect(try StepFunUsageFetcher._parseSnapshotForTesting(Data(windowFamily.utf8)).isCreditPlan == false)
+        #expect(Self.primaryLabel(for: usage) == "5h Window")
+        #expect(try StepFunUsageFetcher.parseSnapshot(Data(windowFamily.utf8)).isCreditPlan == false)
     }
 
     @Test
@@ -395,13 +379,14 @@ struct StepFunUsageFetcherParsingTests {
             }
         }
         """
-        let snapshot = try StepFunUsageFetcher._parseSnapshotForTesting(Data(json.utf8))
+        let snapshot = try StepFunUsageFetcher.parseSnapshot(Data(json.utf8))
 
         #expect(snapshot.isCreditPlan == true)
         #expect(snapshot.creditLeftRate == 0)
         let usage = snapshot.toUsageSnapshot()
         #expect(usage.primary?.usedPercent == 100)
         #expect(usage.secondary == nil)
+        #expect(Self.primaryLabel(for: usage) == "Credit")
     }
 
     @Test
@@ -418,13 +403,17 @@ struct StepFunUsageFetcherParsingTests {
             }
         }
         """
-        let snapshot = try StepFunUsageFetcher._parseSnapshotForTesting(Data(json.utf8))
+        let snapshot = try StepFunUsageFetcher.parseSnapshot(Data(json.utf8))
 
         #expect(snapshot.isCreditPlan == true)
         #expect(snapshot.creditLeftRate == 0)
         let usage = snapshot.toUsageSnapshot()
         #expect(usage.primary?.usedPercent == 100)
         #expect(usage.secondary == nil)
+        #expect(usage.primary?.windowMinutes == nil)
+        #expect(usage.primary?.resetsAt == nil)
+        #expect(usage.primary?.resetDescription == nil)
+        #expect(Self.primaryLabel(for: usage) == "Credit")
     }
 
     @Test
@@ -443,12 +432,14 @@ struct StepFunUsageFetcherParsingTests {
             }
         }
         """
-        let snapshot = try StepFunUsageFetcher._parseSnapshotForTesting(Data(json.utf8))
+        let snapshot = try StepFunUsageFetcher.parseSnapshot(Data(json.utf8))
 
         // The independent rates sum to 1.3, but the weighted balance is
         // (80 + 150) / (100 + 300) = 0.575 remaining, or 42.5% used.
         #expect(snapshot.creditLeftRate == 0.575)
         #expect(abs((snapshot.toUsageSnapshot().primary?.usedPercent ?? 0) - 42.5) < 0.0001)
+        #expect(snapshot.toUsageSnapshot().primary?.windowMinutes == nil)
+        #expect(Self.primaryLabel(for: snapshot.toUsageSnapshot()) == "Credit")
     }
 
     @Test
@@ -466,7 +457,7 @@ struct StepFunUsageFetcherParsingTests {
             }
         }
         """
-        let snapshot = try StepFunUsageFetcher._parseSnapshotForTesting(Data(json.utf8))
+        let snapshot = try StepFunUsageFetcher.parseSnapshot(Data(json.utf8))
 
         #expect(snapshot.creditLeftRate == 0.6)
         #expect(snapshot.toUsageSnapshot().primary?.usedPercent == 40)
@@ -486,12 +477,133 @@ struct StepFunUsageFetcherParsingTests {
         }
         """
         let data = Data(json.utf8)
-        let snapshot = try StepFunUsageFetcher._parseSnapshotForTesting(data)
+        let snapshot = try StepFunUsageFetcher.parseSnapshot(data)
 
         #expect(snapshot.isCreditPlan == true)
         let usage = snapshot.toUsageSnapshot()
         #expect(usage.primary?.usedPercent == 50.0)
         #expect(usage.secondary == nil)
+    }
+
+    @Test
+    func `credit plan labels the primary lane as Credit`() throws {
+        // Matches a live Token Plan (Plus) account: rate windows are zeroed with
+        // "0" reset times, the real quota is the monthly credit pool.
+        let json = """
+        {
+            "status": 1,
+            "desc": "",
+            "five_hour_usage_left_rate": 0,
+            "five_hour_usage_reset_time": "0",
+            "weekly_usage_left_rate": 0,
+            "weekly_usage_reset_time": "0",
+            "plan_family": 2,
+            "plan_credit_rate_limit": {
+                "subscription_credit_left_rate": 0.9954225,
+                "subscription_credit_reset_time": "1792472633",
+                "topup_credit_left_rate": 0,
+                "credit_buckets": [
+                    {
+                        "type": 1,
+                        "credit_total": "1600000000",
+                        "credit_residual": "1592675954"
+                    }
+                ]
+            }
+        }
+        """
+        let data = Data(json.utf8)
+        let snapshot = try StepFunUsageFetcher.parseSnapshot(data)
+        #expect(snapshot.isCreditPlan == true)
+
+        let usage = snapshot.toUsageSnapshot()
+        #expect(Self.primaryLabel(for: usage) == "Credit")
+    }
+
+    @Test
+    func `coding plan keeps the 5h Window label`() throws {
+        // Grandfathered Coding Plan: live rolling 5h/weekly windows, no credit pool.
+        let json = """
+        {
+            "status": 1,
+            "desc": "",
+            "five_hour_usage_left_rate": 1,
+            "five_hour_usage_reset_time": "1777528800",
+            "weekly_usage_left_rate": 0.99781543,
+            "weekly_usage_reset_time": "1777899600"
+        }
+        """
+        let data = Data(json.utf8)
+        let snapshot = try StepFunUsageFetcher.parseSnapshot(data)
+        #expect(snapshot.isCreditPlan == false)
+
+        let usage = snapshot.toUsageSnapshot()
+        #expect(Self.primaryLabel(for: usage) == "5h Window")
+    }
+
+    @Test
+    func `labels top-up-only credit lane as Credit without a reset timestamp`() throws {
+        // Top-up-only balance: no subscription rate and no reset timestamp. The credit
+        // lane therefore has no monthly pace sentinel on windowMinutes, but must still
+        // not be labeled as the Coding Plan's 5h window.
+        let json = """
+        {
+            "status": 1,
+            "desc": "",
+            "five_hour_usage_left_rate": 0,
+            "five_hour_usage_reset_time": "0",
+            "weekly_usage_left_rate": 0,
+            "weekly_usage_reset_time": "0",
+            "plan_family": 2,
+            "plan_credit_rate_limit": {
+                "topup_credit_left_rate": 0.4
+            }
+        }
+        """
+        let data = Data(json.utf8)
+        let snapshot = try StepFunUsageFetcher.parseSnapshot(data)
+        #expect(snapshot.isCreditPlan == true)
+
+        let usage = snapshot.toUsageSnapshot()
+        #expect(usage.primary != nil)
+        #expect(usage.secondary == nil)
+        #expect(usage.primary?.windowMinutes == nil)
+        #expect(usage.primary?.resetsAt == nil)
+        #expect(Self.primaryLabel(for: usage) == "Credit")
+    }
+
+    @Test
+    func `labels credit lane as Credit when reset timestamp is zero`() throws {
+        // A zero reset timestamp means "no reset configured", not epoch 0: the credit
+        // lane still shows as Credit and must not acquire a monthly pace.
+        let json = """
+        {
+            "status": 1,
+            "desc": "",
+            "five_hour_usage_left_rate": 0,
+            "five_hour_usage_reset_time": "0",
+            "weekly_usage_left_rate": 0,
+            "weekly_usage_reset_time": "0",
+            "plan_family": 2,
+            "plan_credit_rate_limit": {
+                "subscription_credit_left_rate": 0.2,
+                "subscription_credit_reset_time": "0"
+            }
+        }
+        """
+        let data = Data(json.utf8)
+        let snapshot = try StepFunUsageFetcher.parseSnapshot(data)
+        #expect(snapshot.isCreditPlan == true)
+
+        let usage = snapshot.toUsageSnapshot()
+        #expect(usage.primary?.windowMinutes == nil)
+        #expect(usage.primary?.resetsAt == nil)
+        #expect(Self.primaryLabel(for: usage) == "Credit")
+    }
+
+    private static func primaryLabel(for snapshot: UsageSnapshot) -> String {
+        let descriptor = ProviderDescriptorRegistry.descriptor(for: .stepfun)
+        return descriptor.presentation.rateWindowLabels(metadata: descriptor.metadata, snapshot: snapshot).primary
     }
 }
 
@@ -521,20 +633,6 @@ struct StepFunTokenNormalizerTests {
 
 @Suite(.serialized)
 struct StepFunTokenRefreshTests {
-    private struct StubClaudeFetcher: ClaudeUsageFetching {
-        func loadLatestUsage(model _: String) async throws -> ClaudeUsageSnapshot {
-            throw ClaudeUsageError.parseFailed("stub")
-        }
-
-        func debugRawProbe(model _: String) async -> String {
-            "stub"
-        }
-
-        func detectVersion() -> String? {
-            nil
-        }
-    }
-
     @Test
     func `refresh token returns combined token pair`() async throws {
         try await self.withStubProtocol { recorder in
@@ -834,6 +932,9 @@ struct StepFunTokenRefreshTests {
                 }
 
                 if path.contains("RegisterDevice") {
+                    #expect(request.httpMethod == "POST")
+                    #expect(request.value(forHTTPHeaderField: "Cookie") == "INGRESSCOOKIE=ingress-cookie")
+                    #expect(request.value(forHTTPHeaderField: "Oasis-Token") == nil)
                     return Self.jsonResponse(
                         for: request,
                         body: """
@@ -845,6 +946,7 @@ struct StepFunTokenRefreshTests {
                 }
 
                 if path.contains("SignInByPassword") {
+                    #expect(request.value(forHTTPHeaderField: "Oasis-Token") == nil)
                     #expect(request.value(forHTTPHeaderField: "oasis-webid") == registeredDeviceID)
                     #expect(request.value(forHTTPHeaderField: "Cookie") ==
                         "Oasis-Token=\(anonymousPair); " +
@@ -1005,18 +1107,12 @@ struct StepFunTokenRefreshTests {
         tokenUpdater: ProviderFetchContext.TokenAccountTokenUpdater? = nil,
         manualTokenUpdater: ProviderFetchContext.ProviderManualTokenUpdater? = nil) -> ProviderFetchContext
     {
-        ProviderFetchContext(
+        ProviderFetchTestFixture.make(
             runtime: .app,
             sourceMode: .auto,
-            includeCredits: false,
-            webTimeout: 1,
-            webDebugDumpHTML: false,
-            verbose: false,
             env: env,
             settings: settings,
             fetcher: UsageFetcher(environment: [:]),
-            claudeFetcher: StubClaudeFetcher(),
-            browserDetection: BrowserDetection(cacheTTL: 0),
             selectedTokenAccountID: selectedTokenAccountID,
             tokenAccountTokenUpdater: tokenUpdater,
             providerManualTokenUpdater: manualTokenUpdater)

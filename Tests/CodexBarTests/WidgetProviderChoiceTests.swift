@@ -13,7 +13,7 @@ struct WidgetProviderChoiceTests {
         "alibabatokenplan": "Alibaba Token Plan",
         "qwencloud": "Qwen Cloud",
         "antigravity": "Antigravity",
-        "cursor": "Cursor",
+        "cursor": "Grok Build",
         "zai": "z.ai / GLM",
         "copilot": "Copilot",
         "devin": "Devin",
@@ -25,6 +25,8 @@ struct WidgetProviderChoiceTests {
         "kimi": "Kimi Code",
         "deepseek": "DeepSeek",
         "openrouter": "OpenRouter",
+        "pi": "Pi",
+        "claudeplatform": "Claude Platform",
     ]
 
     @Test

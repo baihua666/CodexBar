@@ -8,7 +8,7 @@ import Security
 #endif
 
 @MainActor
-@Suite(.serialized)
+@Suite(.serialized, ClaudeOAuthDefaultsFixtures())
 // swiftlint:disable:next type_body_length
 struct ClaudeOAuthUpgradeCompatibilityTests {
     private struct WrongCacheEntry: Codable {
@@ -99,7 +99,7 @@ struct ClaudeOAuthUpgradeCompatibilityTests {
         let cli = try Self.makeFakeClaudeCLI(in: root)
         let expectedToken = "profile-file-oauth-token"
         let credentialsURL = root.appendingPathComponent(".credentials.json")
-        try Self.makeCredentialsData(accessToken: expectedToken).write(to: credentialsURL)
+        try ClaudeCredentialTestFixture.data(accessToken: expectedToken).write(to: credentialsURL)
         let environment = [
             ClaudeConfigPaths.configDirectoryEnvironmentKey: root.path,
             "CLAUDE_CLI_PATH": cli.executable.path,
@@ -142,7 +142,7 @@ struct ClaudeOAuthUpgradeCompatibilityTests {
         let cli = try Self.makeFakeClaudeCLI(in: root)
         let expectedToken = "auto-profile-file-oauth-token"
         let credentialsURL = root.appendingPathComponent(".credentials.json")
-        try Self.makeCredentialsData(accessToken: expectedToken).write(to: credentialsURL)
+        try ClaudeCredentialTestFixture.data(accessToken: expectedToken).write(to: credentialsURL)
         let environment = [
             ClaudeConfigPaths.configDirectoryEnvironmentKey: root.path,
             "CLAUDE_CLI_PATH": cli.executable.path,
@@ -186,7 +186,7 @@ struct ClaudeOAuthUpgradeCompatibilityTests {
                 KeychainCacheStore.store(
                     key: cacheKey,
                     entry: ClaudeOAuthCredentialsStore.CacheEntry(
-                        data: Self.makeCredentialsData(accessToken: expectedToken),
+                        data: ClaudeCredentialTestFixture.data(accessToken: expectedToken),
                         storedAt: Date(),
                         owner: .codexbar,
                         profileIdentifier: profileIdentifier))
@@ -246,7 +246,7 @@ struct ClaudeOAuthUpgradeCompatibilityTests {
             KeychainCacheStore.store(
                 key: cacheKey,
                 entry: ClaudeOAuthCredentialsStore.CacheEntry(
-                    data: Self.makeCredentialsData(accessToken: expectedToken),
+                    data: ClaudeCredentialTestFixture.data(accessToken: expectedToken),
                     storedAt: Date(),
                     owner: .codexbar,
                     profileIdentifier: profileIdentifier))
@@ -274,6 +274,98 @@ struct ClaudeOAuthUpgradeCompatibilityTests {
         #expect(calls.recordedWebCalls.isEmpty)
         #expect(calls.recordedForeignKeychainReads == 0)
         #expect(Self.cliInvocations(at: cli.invocationLog).isEmpty)
+    }
+
+    @Test(arguments: [ProviderSourceMode.oauth, .auto])
+    func `manual refresh recovers from MCP-only Keychain through owner CLI`(
+        sourceMode: ProviderSourceMode) async throws
+    {
+        let root = try Self.makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let cli = try Self.makeFakeClaudeCLI(in: root)
+        let environment = ["CLAUDE_CLI_PATH": cli.executable.path, "CLAUDE_CONFIG_DIR": root.path]
+        let context = try self.makePersistedOAuthContext(
+            suite: "ClaudeOAuthUpgradeCompatibilityTests-mcp-only",
+            environment: environment,
+            sourceMode: sourceMode)
+        let payload = Data(#"{"mcpOAuth":{"plugin:test":{"accessToken":"synthetic-mcp-token"}}}"#.utf8)
+        let calls = CallLog()
+        let cliUsage: @Sendable (String, TimeInterval, Bool) async throws -> ClaudeStatusSnapshot = { _, _, _ in
+            Self.makeCLIUsageSnapshot()
+        }
+        let outcome = try await Self.withIsolatedCredentialState(
+            credentialsURLOverride: root.appendingPathComponent("missing-credentials.json"))
+        {
+            await ClaudeOAuthDirectKeychainReadConsent.withTaskOverrideForTesting(true) {
+                await KeychainAccessGate.withTaskOverrideForTesting(false) {
+                    await ClaudeOAuthKeychainPromptPreference.withTaskOverrideForTesting(.onlyOnUserAction) {
+                        await ClaudeOAuthKeychainReadStrategyPreference.withTaskOverrideForTesting(
+                            .securityFramework)
+                        {
+                            await ClaudeOAuthCredentialsStore.withClaudeKeychainOverridesForTesting(
+                                data: payload, fingerprint: nil)
+                            {
+                                await ClaudeOAuthCredentialsStore
+                                    .withInteractiveClaudeKeychainReadOverridesForTesting(
+                                        read: {
+                                            calls.recordForeignKeychainRead()
+                                            return payload
+                                        },
+                                        operation: {
+                                            await ProviderInteractionContext.$current.withValue(.userInitiated) {
+                                                await ProviderRefreshRequestContext.withNewRequest {
+                                                    await ClaudeStatusProbe.$fetchOverride.withValue(cliUsage) {
+                                                        await Self.withWebTripwires(calls: calls) {
+                                                            let outcome = await ClaudeProviderDescriptor
+                                                                .makeDescriptor()
+                                                                .fetchOutcome(context: context)
+                                                            #expect(ClaudeOAuthFetchStrategy()
+                                                                .directCredentialIsMissing(
+                                                                    environment: environment))
+                                                            return outcome
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        #expect(outcome.attempts.map(\.strategyID) == ["claude.oauth", "claude.cli"])
+        let result = try outcome.result.get()
+        #expect(result.strategyID == "claude.cli")
+        #expect(result.usage.primary?.usedPercent == 12)
+        #expect(calls.recordedForeignKeychainReads == 1)
+        #expect(calls.recordedWebCalls.isEmpty)
+        #expect(Self.cliInvocations(at: cli.invocationLog).isEmpty)
+
+        let settings = testSettingsStore(
+            suiteName: "ClaudeOAuthUpgradeCompatibilityTests-mcp-recovery",
+            userDefaults: InMemoryUserDefaults())
+        settings.claudeUsageDataSource = sourceMode == .oauth ? .oauth : .auto
+        settings.statusChecksEnabled = false
+        let store = UsageStore(
+            fetcher: UsageFetcher(environment: environment),
+            browserDetection: BrowserDetection(cacheTTL: 0),
+            settings: settings,
+            startupBehavior: .testing,
+            environmentBase: environment)
+        store.snapshots[.claude] = UsageSnapshot(
+            primary: result.usage.primary,
+            secondary: result.usage.secondary,
+            updatedAt: Date(timeIntervalSinceNow: -6 * 86400))
+        store.errors[.claude] = ClaudeOAuthCredentialsError.mcpOAuthOnlyKeychain.localizedDescription
+        #expect(store.menuCardModel(for: .claude).lastKnownUsageText != nil)
+        store._test_providerFetchOutcomeOverride = { _ in outcome }
+        await ProviderInteractionContext.$current.withValue(.userInitiated) {
+            await store.refreshProvider(.claude, allowDisabled: true)
+        }
+        #expect(store.snapshot(for: .claude)?.updatedAt == result.usage.updatedAt)
+        #expect(store.userFacingError(for: .claude) == nil)
+        #expect(store.menuCardModel(for: .claude).lastKnownUsageText == nil)
     }
 
     @Test
@@ -362,7 +454,7 @@ struct ClaudeOAuthUpgradeCompatibilityTests {
                         KeychainCacheStore.store(
                             key: cacheKey,
                             entry: ClaudeOAuthCredentialsStore.CacheEntry(
-                                data: Self.makeCredentialsData(
+                                data: ClaudeCredentialTestFixture.data(
                                     accessToken: "expired-owner-token",
                                     expiresAt: Date(timeIntervalSinceNow: -3600)),
                                 storedAt: Date(),
@@ -704,6 +796,7 @@ struct ClaudeOAuthUpgradeCompatibilityTests {
         switch outcome.result {
         case let .failure(error):
             #expect(error.localizedDescription.contains("temporarily unavailable"))
+            #expect(error.localizedDescription.contains("Keychain Access"))
         case let .success(result):
             Issue.record("Unavailable direct OAuth cache unexpectedly produced \(result.strategyID)")
         }
@@ -776,7 +869,7 @@ struct ClaudeOAuthUpgradeCompatibilityTests {
             KeychainCacheStore.store(
                 key: cacheKey,
                 entry: ClaudeOAuthCredentialsStore.CacheEntry(
-                    data: Self.makeCredentialsData(accessToken: expectedToken),
+                    data: ClaudeCredentialTestFixture.data(accessToken: expectedToken),
                     storedAt: Date(),
                     owner: .codexbar,
                     profileIdentifier: profileIdentifier))
@@ -1117,7 +1210,7 @@ struct ClaudeOAuthUpgradeCompatibilityTests {
         calls: CallLog,
         operation: @escaping @Sendable () async throws -> T) async throws -> T
     {
-        let foreignCredentials = Self.makeCredentialsData(accessToken: "foreign-keychain-token")
+        let foreignCredentials = ClaudeCredentialTestFixture.data(accessToken: "foreign-keychain-token")
         return try await ClaudeOAuthCredentialsStore.withKeychainAccessOverrideForTesting(true) {
             try await ClaudeOAuthCredentialsStore.withClaudeKeychainOverridesForTesting(
                 data: foreignCredentials,
@@ -1161,22 +1254,6 @@ struct ClaudeOAuthUpgradeCompatibilityTests {
                 try await operation()
             }
         }
-    }
-
-    private nonisolated static func makeCredentialsData(
-        accessToken: String,
-        expiresAt: Date = Date(timeIntervalSinceNow: 3600)) -> Data
-    {
-        let expiresAt = Int(expiresAt.timeIntervalSince1970 * 1000)
-        return Data("""
-        {
-          "claudeAiOauth": {
-            "accessToken": "\(accessToken)",
-            "expiresAt": \(expiresAt),
-            "scopes": ["user:profile"]
-          }
-        }
-        """.utf8)
     }
 
     private static func makeOAuthUsageResponse() throws -> OAuthUsageResponse {

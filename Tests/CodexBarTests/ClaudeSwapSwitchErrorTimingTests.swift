@@ -5,8 +5,8 @@ import Testing
 
 @MainActor
 struct ClaudeSwapSwitchErrorTimingTests {
-    @Test
-    func `active foreign credential repair uses the existing exact slot command`() async throws {
+    @Test(arguments: [true, false])
+    func `active foreign credential repair respects adapter capability`(supportsAccountSwitching: Bool) async throws {
         let fixture = try CodexWorkspacesNavigationFixture(userDefaults: InMemoryUserDefaults())
         defer { fixture.cleanup() }
         let executable = fixture.files.root.appendingPathComponent("cswap-repair")
@@ -39,15 +39,22 @@ struct ClaudeSwapSwitchErrorTimingTests {
                 isActive: true,
                 usageStatus: .foreignCredential,
                 fiveHour: nil,
-                sevenDay: nil)])).first)
+                sevenDay: nil)],
+            supportsAccountSwitching: supportsAccountSwitching)).first)
         fixture.store.claudeSwapAccountSnapshots = [account]
-        #expect(account.canActivate)
+        #expect(account.canActivate == supportsAccountSwitching)
         #expect(ClaudeSwapAccountMenuDisplay.actionLabel(
             for: account,
             switchingAccountID: nil,
             switchInFlight: false,
-            switchPhase: nil) == L("Re-authenticate"))
+            switchPhase: nil) == (supportsAccountSwitching ? L("Re-authenticate") : L("Active")))
         fixture.store.switchClaudeSwapAccount(account.id)
+        if !supportsAccountSwitching {
+            #expect(fixture.store.claudeSwapTransientState.task == nil)
+            #expect(!gate.entered)
+            #expect(!FileManager.default.fileExists(atPath: executable.path + ".calls"))
+            return
+        }
         let task = try #require(fixture.store.claudeSwapTransientState.task)
         await task.value
         #expect(gate.entered)
@@ -102,10 +109,7 @@ struct ClaudeSwapSwitchErrorTimingTests {
         #expect(fixture.store.claudeSwapTransientState.switchPhase == .activating)
         #expect(progress.phases == [.activating])
         let startedRevision = fixture.store.claudeSwapRevision
-        let deadline = Date().addingTimeInterval(8)
-        while !gate.entered, Date() < deadline {
-            try await Task.sleep(for: .milliseconds(10))
-        }
+        await gate.waitUntilEntered(unlessFinished: task)
         #expect(gate.entered)
         #expect(fixture.store.claudeSwapRevision > startedRevision)
         #expect(fixture.store.claudeSwapTransientState.lastError?.contains("credentials missing") == true)
@@ -221,10 +225,7 @@ struct ClaudeSwapSwitchErrorTimingTests {
                 "--switch-to\n2\n--json\n")
             return
         }
-        let deadline = Date().addingTimeInterval(8)
-        while !gate.entered, Date() < deadline {
-            try await Task.sleep(for: .milliseconds(10))
-        }
+        await gate.waitUntilEntered(unlessFinished: task)
         #expect(gate.entered)
         #expect(progress.phases == [.activating, .reconciling])
         #expect(fixture.store.claudeSwapTransientState.task != nil)
@@ -253,10 +254,10 @@ struct ClaudeSwapSwitchErrorTimingTests {
         fixture.settings.claudeSwapEnabled = true
         let path = "/synthetic/read-only-cswap"
         fixture.settings.claudeSwapExecutablePath = path
-        #expect(fixture.store.isCurrentClaudeSwapRefresh(executablePath: path, generation: nil))
+        #expect(fixture.store.isCurrentClaudeSwapRefresh(executablePath: path, source: .claudeSwap, generation: nil))
         let cancelled = Task { @MainActor in
             withUnsafeCurrentTask { $0?.cancel() }
-            return fixture.store.isCurrentClaudeSwapRefresh(executablePath: path, generation: nil)
+            return fixture.store.isCurrentClaudeSwapRefresh(executablePath: path, source: .claudeSwap, generation: nil)
         }
         #expect(await cancelled.value == false)
     }
@@ -277,9 +278,25 @@ struct ClaudeSwapSwitchErrorTimingTests {
         var entered = false
         private var released = false
         private var continuation: CheckedContinuation<Void, Never>?
+        private var entryWaiter: CheckedContinuation<Void, Never>?
+
+        func waitUntilEntered(unlessFinished task: Task<Void, Never>) async {
+            guard !self.entered else { return }
+            Task {
+                await task.value
+                self.resumeEntryWaiter()
+            }
+            await withCheckedContinuation { self.entryWaiter = $0 }
+        }
+
+        private func resumeEntryWaiter() {
+            self.entryWaiter?.resume()
+            self.entryWaiter = nil
+        }
 
         func wait() async {
             self.entered = true
+            self.resumeEntryWaiter()
             guard !self.released else { return }
             await withCheckedContinuation { self.continuation = $0 }
         }

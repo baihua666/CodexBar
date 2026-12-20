@@ -5,16 +5,23 @@ struct ProviderPayload: Encodable {
     let provider: String
     let account: String?
     let cacheAccountKey: String?
+    /// Transport-private metadata; never encoded in the usage contract.
+    var dashboardAccount: DashboardUsageAccount?
+    var dashboardAccountsIncomplete = false
     let version: String?
     let source: String
     let status: ProviderStatusPayload?
     let usage: UsageSnapshot?
+    let rateWindowLabels: ProviderWindowLabelsPayload?
     let credits: CreditsSnapshot?
+    let resetCredits: ProviderResetCreditsPayload?
     let antigravityPlanInfo: AntigravityPlanInfoSummary?
     let openaiDashboard: OpenAIDashboardSnapshot?
     let diagnostic: String?
     let error: ProviderErrorPayload?
     let pace: ProviderPacePayload?
+    /// Seconds since the menu bar app fetched this usage; set only when `source` is `codexbar-app`.
+    var ageSeconds: Int?
 
     private enum CodingKeys: String, CodingKey {
         case provider
@@ -23,12 +30,15 @@ struct ProviderPayload: Encodable {
         case source
         case status
         case usage
+        case rateWindowLabels
         case credits
+        case resetCredits
         case antigravityPlanInfo
         case openaiDashboard
         case diagnostic
         case error
         case pace
+        case ageSeconds
     }
 
     init(
@@ -84,13 +94,46 @@ struct ProviderPayload: Encodable {
         self.source = source
         self.status = status
         self.usage = usage
+        self.rateWindowLabels = Self.makeRateWindowLabels(providerID: providerID, usage: usage)
         self.credits = credits
+        self.resetCredits = usage?.codexResetCredits.map { ProviderResetCreditsPayload($0) }
         self.antigravityPlanInfo = antigravityPlanInfo
         self.openaiDashboard = openaiDashboard
         self.diagnostic = diagnostic
         self.error = error
         self.pace = pace
     }
+
+    private static func makeRateWindowLabels(
+        providerID: String,
+        usage: UsageSnapshot?) -> ProviderWindowLabelsPayload?
+    {
+        guard let usage, let provider = UsageProvider(rawValue: providerID),
+              usage.primary != nil || usage.secondary != nil || usage.tertiary != nil else { return nil }
+        let descriptor = ProviderDescriptorRegistry.descriptor(for: provider)
+        let labels = descriptor.presentation.rateWindowLabels(metadata: descriptor.metadata, snapshot: usage)
+        return ProviderWindowLabelsPayload(
+            primary: usage.primary == nil ? nil : labels.primary,
+            secondary: usage.secondary == nil ? nil : labels.secondary,
+            tertiary: usage.tertiary == nil ? nil : labels.tertiary)
+    }
+}
+
+struct ProviderResetCreditsPayload: Encodable {
+    let available: Int
+    let nextExpiresAt: Date?
+
+    init(_ snapshot: CodexRateLimitResetCreditsSnapshot, now: Date = Date()) {
+        let inventory = snapshot.availableInventory(at: now)
+        self.available = inventory.count
+        self.nextExpiresAt = inventory.nextExpiringCredit?.expiresAt
+    }
+}
+
+struct ProviderWindowLabelsPayload: Encodable, Equatable {
+    let primary: String?
+    let secondary: String?
+    let tertiary: String?
 }
 
 struct ProviderPacePayload: Encodable {

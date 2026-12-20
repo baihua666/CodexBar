@@ -24,7 +24,7 @@ struct ReplicateProviderImplementation: ProviderImplementation {
             allowsOff: false,
             subtitles: {
                 .init(
-                    auto: "Automatic imports Chrome cookies from replicate.com.",
+                    auto: "Automatic imports browser cookies from replicate.com.",
                     manual: "Paste a Cookie header captured from the billing page.",
                     off: "Replicate cookies are disabled.")
             })]
@@ -32,13 +32,14 @@ struct ReplicateProviderImplementation: ProviderImplementation {
 
     @MainActor
     func settingsFields(context: ProviderSettingsContext) -> [ProviderSettingsFieldDescriptor] {
-        [ProviderSettingsFieldDescriptor(
-            id: "replicate-cookie-header",
-            title: "Cookie header",
-            subtitle: "Paste the Cookie header from a billing-page request. It must contain sessionid.",
+        let field = ReplicateProviderDescriptor.cookieField
+        return [ProviderSettingsFieldDescriptor(
+            id: field.id,
+            title: field.title,
+            subtitle: field.subtitle,
             kind: .secure,
-            placeholder: "sessionid=…; csrftoken=…",
-            binding: context.binding(\.replicateCookieHeader),
+            placeholder: field.placeholder,
+            binding: context.settings.providerConfigBinding(provider: .replicate, field: .cookieHeader),
             actions: [.openURL(
                 id: "replicate-open-billing",
                 title: "Open Replicate Billing",

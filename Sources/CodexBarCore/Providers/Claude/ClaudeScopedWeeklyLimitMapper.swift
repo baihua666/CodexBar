@@ -24,7 +24,7 @@ enum ClaudeScopedWeeklyLimitMapper {
             guard let modelName = self.nonEmpty(limit.modelName) else { return nil }
             guard !self.isAllModelsScope(modelID: limit.modelID, modelName: modelName) else { return nil }
             let identity = self.nonEmpty(limit.modelID) ?? modelName
-            let slug = self.slug(identity)
+            let slug = TextParsing.slug(identity)
             guard !slug.isEmpty else { return nil }
 
             let id = "claude-weekly-scoped-\(slug)"
@@ -46,27 +46,29 @@ enum ClaudeScopedWeeklyLimitMapper {
         return if let trimmed, !trimmed.isEmpty { trimmed } else { nil }
     }
 
-    private static func slug(_ value: String) -> String {
-        var result = ""
-        var lastWasDash = false
-        for scalar in value.lowercased().unicodeScalars {
-            if CharacterSet.alphanumerics.contains(scalar) {
-                result.unicodeScalars.append(scalar)
-                lastWasDash = false
-            } else if !lastWasDash {
-                result.append("-")
-                lastWasDash = true
-            }
-        }
-        return result.trimmingCharacters(in: CharacterSet(charactersIn: "-"))
-    }
-
     private static func isAllModelsScope(modelID: String?, modelName: String) -> Bool {
-        if self.slug(modelName) == "all-models" {
+        if TextParsing.slug(modelName) == "all-models" {
             return true
         }
         guard let modelID = self.nonEmpty(modelID) else { return false }
-        let idSlug = self.slug(modelID)
+        let idSlug = TextParsing.slug(modelID)
         return idSlug == "all-models" || idSlug.hasSuffix("-all-models")
+    }
+}
+
+extension UsageSnapshot {
+    /// The active model-scoped weekly carve-out (e.g. Claude's `claude-weekly-scoped-fable`
+    /// "Fable only" window), if the snapshot exposes one. Kept generic across models: keys off
+    /// the `claude-weekly-scoped-` id prefix rather than a specific model name, so it keeps
+    /// working when the promotional window rotates to a different model.
+    ///
+    /// When more than one scoped weekly window is active, the most constrained one (highest
+    /// used percentage) wins: that is the limit the user is closest to hitting and the one
+    /// worth showing in the always-visible menu bar. The full `NamedRateWindow` is returned so
+    /// callers can label the token with the active model instead of assuming Fable.
+    public var claudeScopedWeeklyWindow: NamedRateWindow? {
+        (self.extraRateWindows ?? [])
+            .filter { $0.id.hasPrefix("claude-weekly-scoped-") && $0.usageKnown && !$0.window.isSyntheticPlaceholder }
+            .max { $0.window.usedPercent < $1.window.usedPercent }
     }
 }

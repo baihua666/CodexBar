@@ -1,33 +1,41 @@
 import Foundation
 
 enum DarwinProcessEnumerator {
-    /// Keep this predicate a superset of every executable path that
-    /// `AntigravityStatusProbe.antigravityProcessKind` can classify. The Darwin
-    /// process scan uses it before requesting the more privacy-sensitive argv.
-    static func isAntigravityCandidatePath(_ executablePath: String) -> Bool {
-        let lowercasedPath = executablePath.lowercased()
-        if lowercasedPath.contains("antigravity") {
-            return true
-        }
-
-        var basename = URL(fileURLWithPath: lowercasedPath).lastPathComponent
-        if basename.hasSuffix(".exe") {
-            basename.removeLast(4)
-        }
-        return basename.hasPrefix("language_server") ||
-            basename.hasPrefix("language-server") ||
-            ["agy", "antigravity-cli", "antigravity_cli", "node", "bun"].contains(basename)
+    /// Returns the original argv from a `KERN_PROCARGS2` payload. Keeping the
+    /// boundaries matters for flags whose values contain whitespace.
+    static func parseProcArgs2Arguments(_ data: Data) -> [String]? {
+        self.parseProcArgs2Layout(data)?.arguments
     }
 
-    /// Parses the `KERN_PROCARGS2` payload without consuming the environment
-    /// strings that follow argv.
-    static func parseProcArgs2(_ data: Data) -> String? {
+    static func parseProcArgs2Environment(
+        _ data: Data,
+        names: Set<String> = PiProcessEnvironment.selectorNames) -> [String: String]?
+    {
+        guard let layout = self.parseProcArgs2Layout(data) else { return nil }
+        let suffix = Data(data[layout.environmentOffset...])
+        // Darwin can omit environment records from a successful procargs response.
+        // An argv-only response or padding is not evidence of an empty environment.
+        guard let first = suffix.first, first != 0 else { return nil }
+        let start = suffix.startIndex
+        var offset = start
+        while offset < suffix.endIndex {
+            guard let terminator = suffix[offset...].firstIndex(of: 0) else { return nil }
+            if terminator == offset {
+                // The empty environment terminator may be followed by unrelated Apple vectors.
+                return PiProcessEnvironment.parseNULSeparated(Data(suffix[start..<offset]), names: names)
+            }
+            offset = terminator + 1
+        }
+        return PiProcessEnvironment.parseNULSeparated(Data(suffix[start...]), names: names)
+    }
+
+    private static func parseProcArgs2Layout(_ data: Data) -> (arguments: [String], environmentOffset: Int)? {
         let argumentCountSize = MemoryLayout<Int32>.size
         guard data.count >= argumentCountSize else { return nil }
         let argumentCount = data.withUnsafeBytes { rawBuffer in
             Int(Int32(littleEndian: rawBuffer.loadUnaligned(as: Int32.self)))
         }
-        guard argumentCount >= 0 else { return nil }
+        guard argumentCount >= 0, argumentCount <= data.count else { return nil }
 
         let bytes = [UInt8](data)
         var offset = argumentCountSize
@@ -47,7 +55,7 @@ enum DarwinProcessEnumerator {
             arguments.append(argument)
             offset = terminator + 1
         }
-        return arguments.joined(separator: " ")
+        return (arguments, offset)
     }
 }
 
@@ -55,15 +63,16 @@ enum DarwinProcessEnumerator {
 import Darwin
 
 extension DarwinProcessEnumerator {
-    static func allPIDs() -> [Int32] {
-        let requiredCount = proc_listallpids(nil, 0)
-        guard requiredCount > 0 else { return [] }
-        var pids = [Int32](repeating: 0, count: Int(requiredCount) + 32)
-        let actualCount = pids.withUnsafeMutableBytes { buffer in
-            proc_listallpids(buffer.baseAddress, Int32(buffer.count))
+    static func allPIDs(type: UInt32 = UInt32(PROC_ALL_PIDS), typeInfo: UInt32 = 0) -> [Int32] {
+        let requiredBytes = proc_listpids(type, typeInfo, nil, 0)
+        guard requiredBytes > 0 else { return [] }
+        let stride = MemoryLayout<Int32>.stride
+        var pids = [Int32](repeating: 0, count: Int(requiredBytes) / stride + 32)
+        let actualBytes = pids.withUnsafeMutableBytes { buffer in
+            proc_listpids(type, typeInfo, buffer.baseAddress, Int32(buffer.count))
         }
-        guard actualCount > 0 else { return [] }
-        return Array(pids.prefix(Int(actualCount))).filter { $0 > 0 }
+        guard actualBytes > 0 else { return [] }
+        return Array(pids.prefix(Int(actualBytes) / stride)).filter { $0 > 0 }
     }
 
     static func executablePath(pid: Int32) -> String? {
@@ -81,7 +90,7 @@ extension DarwinProcessEnumerator {
         }
     }
 
-    static func bsdInfo(pid: Int32) -> (ppid: Int32, startTime: Date)? {
+    static func processInfo(pid: Int32) -> proc_bsdinfo? {
         var info = proc_bsdinfo()
         let byteCount = proc_pidinfo(
             pid,
@@ -90,16 +99,42 @@ extension DarwinProcessEnumerator {
             &info,
             Int32(MemoryLayout<proc_bsdinfo>.size))
         guard byteCount == MemoryLayout<proc_bsdinfo>.size else { return nil }
+        return info
+    }
+
+    static func bsdInfo(pid: Int32) -> (ppid: Int32, startTime: Date)? {
+        guard let info = self.processInfo(pid: pid) else { return nil }
         let startInterval = TimeInterval(info.pbi_start_tvsec) +
             TimeInterval(info.pbi_start_tvusec) / 1_000_000
         return (Int32(bitPattern: info.pbi_ppid), Date(timeIntervalSince1970: startInterval))
     }
 
-    static func commandLine(pid: Int32) -> String? {
+    static func arguments(pid: Int32) -> [String]? {
+        self.procArgs2Data(pid: pid).flatMap(self.parseProcArgs2Arguments)
+    }
+
+    static func argumentsWithPiSelectorEnvironment(pid: Int32) -> (
+        arguments: [String], piSelectorEnvironment: [String: String]?)?
+    {
+        guard let data = self.procArgs2Data(pid: pid),
+              let layout = self.parseProcArgs2Layout(data)
+        else { return nil }
+        let environment = AgentPSOutputParser.piDialect(arguments: layout.arguments) == nil
+            ? nil
+            : self.parseProcArgs2Environment(data)
+        return (layout.arguments, environment)
+    }
+
+    static func environment(pid: Int32, names: Set<String>) -> [String: String]? {
+        self.procArgs2Data(pid: pid).flatMap { self.parseProcArgs2Environment($0, names: names) }
+    }
+
+    private static func procArgs2Data(pid: Int32) -> Data? {
         var mib = [CTL_KERN, KERN_PROCARGS2, pid]
         var byteCount = 0
         guard sysctl(&mib, u_int(mib.count), nil, &byteCount, nil, 0) == 0,
-              byteCount >= MemoryLayout<Int32>.size
+              byteCount >= MemoryLayout<Int32>.size,
+              byteCount <= PiProcessEnvironment.maxEnvironmentBytes
         else { return nil }
 
         var data = Data(count: byteCount)
@@ -110,7 +145,11 @@ extension DarwinProcessEnumerator {
         if byteCount < data.count {
             data.removeSubrange(byteCount..<data.count)
         }
-        return self.parseProcArgs2(data)
+        return data
+    }
+
+    static func commandLine(pid: Int32) -> String? {
+        self.arguments(pid: pid)?.joined(separator: " ")
     }
 
     static func currentWorkingDirectory(pid: Int32) -> String? {
@@ -129,7 +168,7 @@ extension DarwinProcessEnumerator {
         }
     }
 
-    static func listeningTCPPorts(pid: Int32) -> [Int] {
+    static func fileDescriptors(pid: Int32) -> [proc_fdinfo] {
         let requiredBytes = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, nil, 0)
         guard requiredBytes > 0 else { return [] }
         let descriptorStride = MemoryLayout<proc_fdinfo>.stride
@@ -146,8 +185,12 @@ extension DarwinProcessEnumerator {
         }
         guard actualBytes > 0 else { return [] }
 
+        return Array(descriptors.prefix(Int(actualBytes) / descriptorStride))
+    }
+
+    static func listeningTCPPorts(pid: Int32) -> [Int] {
         var ports: Set<Int> = []
-        for descriptor in descriptors.prefix(Int(actualBytes) / descriptorStride)
+        for descriptor in self.fileDescriptors(pid: pid)
             where descriptor.proc_fdtype == PROX_FDTYPE_SOCKET
         {
             var info = socket_fdinfo()

@@ -1,3 +1,10 @@
+---
+summary: "Codex Workspaces local index, cache persistence, and debug inspector."
+read_when:
+  - Changing Codex project or session indexing
+  - Debugging Workspaces cache completeness
+---
+
 # Codex Workspaces local index
 
 Codex Workspaces attributes the existing local Codex cost scan to projects,
@@ -43,8 +50,8 @@ catalog:
 3. Canonicalize workspace attribution and scope it to the selected Codex home.
 4. Publish the complete source state and derived snapshot in one SQLite
    transaction.
-5. Expose project, session, model, daily, source-status, progress, and CSV
-   library models to presentation consumers.
+5. Expose project, session, model, daily, source-status, and progress
+   models to presentation consumers.
 
 Project indexing reads exact usage rows and daily aggregates without loading
 raw token snapshots. The read stays within one SQLite transaction, so a
@@ -80,9 +87,11 @@ The sidecar currently uses SQLite schema version 5 and snapshot payload format
 
 ### Legacy JSON cache cutover
 
-The SQLite store rebuilds derived usage from session files instead of importing
+The SQLite store rebuilds missing derived usage from session files instead of importing
 the old monolithic `codex-v11.json` cache. When that legacy artifact is found,
-the store removes it and its temporary copies and rebuilds the SQLite cache.
+the store removes it and its temporary copies while retaining established SQLite history.
+Each Codex home's scan state and aggregates share the same database; scanning or pruning
+one home does not invalidate another home's rows or coverage.
 Source session files remain unchanged; subsequent scans reuse SQLite cursors.
 
 ### Sidecar rollback
@@ -113,8 +122,7 @@ invalidate only the affected cached state.
 
 Known model cost and unknown-cost coverage are represented separately. Unknown
 pricing never becomes a synthetic zero-cost claim. Models analytics, parity
-checks, performance telemetry, and CSV serialization operate on the same
-persisted snapshot.
+checks and performance telemetry operate on the same persisted snapshot.
 
 Display-only projections are transient:
 
@@ -127,9 +135,9 @@ Display-only projections are transient:
 
 ## Privacy boundary
 
-The scanner, catalog reader, cache, sidecar, analytics, and CSV serializer run
-locally. They do not upload rollout contents or catalog records. The stored
-index can contain local workspace paths, session metadata, token totals, and
+The scanner, catalog reader, cache, sidecar, and analytics run locally. They do
+not upload rollout contents or catalog records. The stored index can contain
+local workspace paths, session metadata, token totals, and
 derived cost estimates, so runtime evidence must be sanitized before
 publication. Remove paths, titles, session IDs, identities, tokens, keys,
 network addresses, and database row contents from shared logs and screenshots.

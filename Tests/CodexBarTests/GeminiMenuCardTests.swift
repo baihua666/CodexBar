@@ -19,24 +19,12 @@ struct GeminiMenuCardTests {
             identity: identity)
         let metadata = try #require(ProviderDefaults.metadata[.gemini])
 
-        let model = UsageMenuCardView.Model.make(.init(
+        let model = ProviderMenuCardTestFixture.make(
             provider: .gemini,
             metadata: metadata,
             snapshot: snapshot,
-            credits: nil,
-            creditsError: nil,
-            dashboardError: nil,
-            tokenSnapshot: nil,
-            tokenError: nil,
-            account: AccountInfo(email: nil, plan: nil),
-            isRefreshing: false,
-            lastError: nil,
-            usageBarsShowUsed: false,
-            resetTimeDisplayStyle: .countdown,
-            tokenCostUsageEnabled: false,
-            showOptionalCreditsAndExtraUsage: true,
             hidePersonalInfo: false,
-            now: Date(timeIntervalSince1970: 0)))
+            now: Date(timeIntervalSince1970: 0))
 
         #expect(model.planText == "Gemini Code Assist in Google One AI Pro")
     }
@@ -69,25 +57,50 @@ struct GeminiMenuCardTests {
             identity: identity)
         let metadata = try #require(ProviderDefaults.metadata[.gemini])
 
-        let model = UsageMenuCardView.Model.make(.init(
+        let model = ProviderMenuCardTestFixture.make(
             provider: .gemini,
             metadata: metadata,
             snapshot: snapshot,
-            credits: nil,
-            creditsError: nil,
-            dashboardError: nil,
-            tokenSnapshot: nil,
-            tokenError: nil,
             account: AccountInfo(email: "gemini@example.com", plan: "Paid"),
-            isRefreshing: false,
-            lastError: nil,
-            usageBarsShowUsed: false,
-            resetTimeDisplayStyle: .countdown,
-            tokenCostUsageEnabled: false,
-            showOptionalCreditsAndExtraUsage: true,
             hidePersonalInfo: false,
-            now: now))
+            now: now)
 
         #expect(model.metrics.map(\.title) == ["Pro", "Flash", "Flash Lite"])
+    }
+
+    @Test
+    func `gemini web snapshot uses five hour and weekly titles`() throws {
+        let now = Date()
+        let snapshot = UsageSnapshot(
+            primary: RateWindow(
+                usedPercent: 71,
+                windowMinutes: 300,
+                resetsAt: now.addingTimeInterval(3600),
+                resetDescription: nil),
+            secondary: RateWindow(
+                usedPercent: 4,
+                windowMinutes: 10080,
+                resetsAt: now.addingTimeInterval(86400),
+                resetDescription: nil),
+            tertiary: nil,
+            updatedAt: now,
+            identity: ProviderIdentitySnapshot(
+                providerID: .gemini,
+                accountEmail: nil,
+                accountOrganization: nil,
+                loginMethod: "Pro"))
+        let metadata = try #require(ProviderDefaults.metadata[.gemini])
+
+        let model = ProviderMenuCardTestFixture.make(
+            provider: .gemini,
+            metadata: metadata,
+            snapshot: snapshot,
+            hidePersonalInfo: false,
+            now: now)
+
+        let titles = model.metrics.map(\.title)
+        #expect(titles.count == 2)
+        #expect(!titles.contains("Flash"))
+        #expect(titles.last == "Weekly")
     }
 }

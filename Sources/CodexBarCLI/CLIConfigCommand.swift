@@ -3,8 +3,14 @@ import Commander
 import Foundation
 
 extension CodexBarCLI {
-    static func runConfig(path: [String], values: ParsedValues) {
+    static func runConfig(path: [String], values: ParsedValues) async {
         switch path {
+        case ["config", "login"]:
+            await self.runConfigLogin(values)
+        case ["config", "preferences", "export"]:
+            self.runConfigPreferences(values, importing: false)
+        case ["config", "preferences", "import"]:
+            self.runConfigPreferences(values, importing: true)
         case ["config", "validate"]:
             self.runConfigValidate(values)
         case ["config", "dump"]:
@@ -15,8 +21,14 @@ extension CodexBarCLI {
             self.runConfigSetProviderEnabled(values, enabled: true)
         case ["config", "disable"]:
             self.runConfigSetProviderEnabled(values, enabled: false)
+        case ["config", "set-source"]:
+            self.runConfigSetSource(values)
         case ["config", "set-api-key"]:
             self.runConfigSetAPIKey(values)
+        case ["config", "set-cookie"]:
+            self.runConfigSetCookie(values)
+        case ["config", "clear-credential"]:
+            self.runConfigClearCredential(values)
         default:
             self.exit(
                 code: .failure,
@@ -56,7 +68,13 @@ extension CodexBarCLI {
         let output = CLIOutputPreferences.from(values: values)
         let showSecrets = values.flags.contains("showSecrets")
         let config = Self.loadConfig(output: output).sanitizedForDump(showSecrets: showSecrets)
-        Self.printJSON(config, pretty: output.pretty)
+        do {
+            let data = try config.encodedData(pretty: output.pretty)
+            FileHandle.standardOutput.write(data)
+            FileHandle.standardOutput.write(Data("\n".utf8))
+        } catch {
+            Self.exit(code: .failure, message: error.localizedDescription, output: output, kind: .config)
+        }
         Self.exit(code: .success, output: output, kind: .config)
     }
 
@@ -320,16 +338,25 @@ extension CodexBarCLI {
 
     static func configProviderStatuses(_ config: CodexBarConfig) -> [ConfigProviderStatusResult] {
         let metadata = ProviderDescriptorRegistry.metadata
-        return config.normalized().providers.map { providerConfig in
+        var results = config.normalized().providers.map { providerConfig in
             let provider = providerConfig.id.firstPartyProvider
             let meta = provider.flatMap { metadata[$0] }
-            let defaultEnabled = meta?.defaultEnabled ?? false
             return ConfigProviderStatusResult(
-                provider: providerConfig.id.rawValue,
-                displayName: meta?.displayName ?? providerConfig.id.rawValue,
-                enabled: providerConfig.enabled ?? defaultEnabled,
-                defaultEnabled: defaultEnabled)
+                config: providerConfig,
+                descriptor: provider.map { ProviderDescriptorRegistry.descriptor(for: $0) },
+                displayName: meta?.displayName ?? UserProviderPluginRegistry.plugin(for: providerConfig.id)?
+                    .manifest.name ?? providerConfig.id.rawValue)
         }
+        for entry in config.unavailableProviders {
+            results.insert(ConfigProviderStatusResult(
+                provider: entry.id,
+                displayName: "plugin (not loaded)",
+                enabled: entry.enabled,
+                defaultEnabled: false,
+                authentication: nil,
+                setup: .unknown), at: min(entry.index, results.count))
+        }
+        return results
     }
 
     private static func cleanSingleLineConfigValue(_ raw: String?, fieldName: String) throws -> String? {
@@ -348,78 +375,19 @@ struct ConfigAPIKeyAccountOptions: Equatable {
     let workspaceID: String
 }
 
-struct ConfigOptions: CommanderParsable {
-    @Flag(names: [.short("v"), .long("verbose")], help: "Enable verbose logging")
-    var verbose: Bool = false
-
-    @Flag(name: .long("json-output"), help: "Emit machine-readable logs")
-    var jsonOutput: Bool = false
-
-    @Option(name: .long("log-level"), help: "Set log level (trace|verbose|debug|info|warning|error|critical)")
-    var logLevel: String?
-
-    @Option(name: .long("format"), help: "Output format: text | json")
-    var format: OutputFormat?
-
-    @Flag(name: .long("json"), help: "")
-    var jsonShortcut: Bool = false
-
-    @Flag(name: .long("json-only"), help: "Emit JSON only (suppress non-JSON output)")
-    var jsonOnly: Bool = false
-
-    @Flag(name: .long("pretty"), help: "Pretty-print JSON output")
-    var pretty: Bool = false
-}
-
 struct ConfigDumpOptions: CommanderParsable {
-    @Flag(names: [.short("v"), .long("verbose")], help: "Enable verbose logging")
-    var verbose: Bool = false
-
-    @Flag(name: .long("json-output"), help: "Emit machine-readable logs")
-    var jsonOutput: Bool = false
-
-    @Option(name: .long("log-level"), help: "Set log level (trace|verbose|debug|info|warning|error|critical)")
-    var logLevel: String?
-
-    @Option(name: .long("format"), help: "Output format: text | json")
-    var format: OutputFormat?
-
-    @Flag(name: .long("json"), help: "")
-    var jsonShortcut: Bool = false
-
-    @Flag(name: .long("json-only"), help: "Emit JSON only (suppress non-JSON output)")
-    var jsonOnly: Bool = false
-
-    @Flag(name: .long("pretty"), help: "Pretty-print JSON output")
-    var pretty: Bool = false
+    @OptionGroup
+    var common: CLICommonOptions
 
     @Flag(name: .long("show-secrets"), help: "Include raw un-redacted API keys and tokens in output")
     var showSecrets: Bool = false
 }
 
 struct ConfigSetAPIKeyOptions: CommanderParsable {
-    @Flag(names: [.short("v"), .long("verbose")], help: "Enable verbose logging")
-    var verbose: Bool = false
+    @OptionGroup
+    var common: CLICommonOptions
 
-    @Flag(name: .long("json-output"), help: "Emit machine-readable logs")
-    var jsonOutput: Bool = false
-
-    @Option(name: .long("log-level"), help: "Set log level (trace|verbose|debug|info|warning|error|critical)")
-    var logLevel: String?
-
-    @Option(name: .long("format"), help: "Output format: text | json")
-    var format: OutputFormat?
-
-    @Flag(name: .long("json"), help: "")
-    var jsonShortcut: Bool = false
-
-    @Flag(name: .long("json-only"), help: "Emit JSON only (suppress non-JSON output)")
-    var jsonOnly: Bool = false
-
-    @Flag(name: .long("pretty"), help: "Pretty-print JSON output")
-    var pretty: Bool = false
-
-    @Option(name: .long("provider"), help: ProviderHelp.optionHelp)
+    @Option(name: .long("provider"), help: ProviderHelp.concreteOptionHelp)
     var provider: String?
 
     @Option(name: .long("api-key"), help: "API key to store")
@@ -445,28 +413,10 @@ struct ConfigSetAPIKeyOptions: CommanderParsable {
 }
 
 struct ConfigProviderToggleOptions: CommanderParsable {
-    @Flag(names: [.short("v"), .long("verbose")], help: "Enable verbose logging")
-    var verbose: Bool = false
+    @OptionGroup
+    var common: CLICommonOptions
 
-    @Flag(name: .long("json-output"), help: "Emit machine-readable logs")
-    var jsonOutput: Bool = false
-
-    @Option(name: .long("log-level"), help: "Set log level (trace|verbose|debug|info|warning|error|critical)")
-    var logLevel: String?
-
-    @Option(name: .long("format"), help: "Output format: text | json")
-    var format: OutputFormat?
-
-    @Flag(name: .long("json"), help: "")
-    var jsonShortcut: Bool = false
-
-    @Flag(name: .long("json-only"), help: "Emit JSON only (suppress non-JSON output)")
-    var jsonOnly: Bool = false
-
-    @Flag(name: .long("pretty"), help: "Pretty-print JSON output")
-    var pretty: Bool = false
-
-    @Option(name: .long("provider"), help: ProviderHelp.optionHelp)
+    @Option(name: .long("provider"), help: ProviderHelp.concreteOptionHelp)
     var provider: String?
 }
 
@@ -481,6 +431,46 @@ struct ConfigProviderStatusResult: Encodable, Equatable {
     let displayName: String
     let enabled: Bool
     let defaultEnabled: Bool
+    let authentication: ConfigProviderAuthenticationResult?
+    let setup: ProviderSetup
+}
+
+extension ConfigProviderStatusResult {
+    init(config: ProviderConfig, descriptor: ProviderDescriptor?, displayName: String) {
+        self.init(
+            provider: config.id.rawValue,
+            displayName: displayName,
+            enabled: config.enabled ?? descriptor?.metadata.defaultEnabled ?? false,
+            defaultEnabled: descriptor?.metadata.defaultEnabled ?? false,
+            authentication: descriptor.map { ConfigProviderAuthenticationResult(descriptor: $0) },
+            setup: descriptor?.setup ?? .unknown)
+    }
+}
+
+struct ConfigProviderAuthenticationResult: Encodable, Equatable {
+    let sourceModes: [String]
+    let supportsConfigAPIKey: Bool
+    let supportsConfigCookieHeader: Bool
+    let environmentVariables: [String]
+    let loginCommand: String?
+    let tokenAccounts: TokenAccounts?
+
+    struct TokenAccounts: Encodable, Equatable {
+        let title: String
+        let setupHint: String
+    }
+
+    init(descriptor: ProviderDescriptor) {
+        self.sourceModes = descriptor.fetchPlan.sourceModes.map(\.rawValue).sorted()
+        self.supportsConfigAPIKey = descriptor.credentials?.supportsAPIKeyOverride ?? false
+        self.supportsConfigCookieHeader = descriptor.settingsSection.supportsConfigCookieHeader
+        self.environmentVariables = Array(Set(
+            descriptor.credentials?.environmentProjections.map(\.key) ?? [])).sorted()
+        self.loginCommand = descriptor.cli.loginCommand
+        self.tokenAccounts = descriptor.credentials?.tokenAccountSupport.map {
+            TokenAccounts(title: $0.title, setupHint: $0.subtitle)
+        }
+    }
 }
 
 private struct ConfigProviderToggleResult: Encodable {

@@ -1,6 +1,7 @@
 import AppKit
 import CodexBarCore
 import Foundation
+import SwiftUI
 
 struct MiMoProviderImplementation: ProviderImplementation {
     let id: UsageProvider = .mimo
@@ -8,12 +9,22 @@ struct MiMoProviderImplementation: ProviderImplementation {
 
     @MainActor
     func presentation(context _: ProviderPresentationContext) -> ProviderPresentation {
-        ProviderPresentation { _ in "web" }
+        ProviderPresentation { context in context.store.sourceLabel(for: context.provider) }
     }
 
     @MainActor
     func settingsPickers(context: ProviderSettingsContext) -> [ProviderSettingsPickerDescriptor] {
         [
+            ProviderSettingsPickerDescriptor(
+                id: "mimo-api-region",
+                title: "API region",
+                subtitle: "",
+                binding: Binding(
+                    get: { context.settings.providerConfig(for: .mimo)?.sanitizedRegion ?? "cn" },
+                    set: { context.providerConfigBinding(.region).wrappedValue = $0 }),
+                options: [.init(id: "cn", title: "China mainland"), .init(id: "sgp", title: "Singapore")],
+                isVisible: nil,
+                onChange: nil),
             ProviderCookieSourceUI.picker(
                 id: "mimo-cookie-source",
                 context: context,
@@ -22,7 +33,7 @@ struct MiMoProviderImplementation: ProviderImplementation {
                 subtitles: {
                     .init(
                         auto: L("Automatic imports browser cookies from Xiaomi MiMo."),
-                        manual: L("Paste a Cookie header from %@.", "platform.xiaomimimo.com"),
+                        manual: L("Paste a Cookie header from %@.", "mimo.mi.com"),
                         off: L("%@ cookies are disabled.", "Xiaomi MiMo"))
                 },
                 trailingText: {
@@ -35,6 +46,18 @@ struct MiMoProviderImplementation: ProviderImplementation {
     func settingsFields(context: ProviderSettingsContext) -> [ProviderSettingsFieldDescriptor] {
         [
             ProviderSettingsFieldDescriptor(
+                id: "mimo-api-key",
+                title: "API key",
+                subtitle: "Stored in the CodexBar config file.",
+                kind: .secure,
+                placeholder: "Paste API key…",
+                binding: context.providerConfigBinding(.apiKey),
+                actions: [.openURL(
+                    id: "mimo-open-token-plan",
+                    title: "Open Token Plan",
+                    url: URL(string: "https://mimo.mi.com/docs/en-US/api/asset/credits-get"))],
+                isVisible: nil),
+            ProviderSettingsFieldDescriptor(
                 id: "mimo-cookie",
                 title: "",
                 subtitle: "",
@@ -45,7 +68,7 @@ struct MiMoProviderImplementation: ProviderImplementation {
                     ProviderSettingsActionDescriptor.openURL(
                         id: "mimo-open-balance",
                         title: "Open MiMo Balance",
-                        url: URL(string: "https://platform.xiaomimimo.com/#/console/balance")),
+                        url: URL(string: "https://mimo.mi.com/platform/console/balance")),
                 ],
                 isVisible: { context.settings.miMoCookieSource == .manual }),
         ]
@@ -53,7 +76,7 @@ struct MiMoProviderImplementation: ProviderImplementation {
 
     @MainActor
     func runLoginFlow(context _: ProviderLoginContext) async -> Bool {
-        let loginURL = "https://platform.xiaomimimo.com/api/v1/genLoginUrl?currentPath=%2F%23%2Fconsole%2Fbalance"
+        let loginURL = "https://mimo.mi.com/api/v1/genLoginUrl?currentPath=%2Fplatform%2Fconsole%2Fbalance"
         guard let url = URL(string: loginURL) else {
             return false
         }
