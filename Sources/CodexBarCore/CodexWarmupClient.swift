@@ -43,7 +43,11 @@ public struct CodexWarmupClient: CodexWarmupServicing {
 
     public func readUsage() async throws -> UsageSnapshot {
         let env = try self.environment()
-        let snapshot = try await UsageFetcher(environment: env).loadLatestUsage()
+        // Background probes can tolerate a slower rate-limits response than interactive refreshes.
+        let snapshot = try await UsageFetcher(
+            environment: env,
+            initializeTimeoutSeconds: 8,
+            requestTimeoutSeconds: 8).loadLatestUsage()
         _ = try self.environment()
         return snapshot
     }
@@ -97,6 +101,35 @@ public struct CodexWarmupClient: CodexWarmupServicing {
             guard $0["type"] as? String == "item.completed",
                   let item = $0["item"] as? [String: Any] else { return false }
             return item["type"] as? String == "agent_message" && item["text"] is String
+        }
+    }
+}
+
+extension CodexWarmupServicing {
+    /// Retry only the failed read. A verification retry must never replay the preceding turn.
+    @MainActor
+    package func readWarmupUsage(
+        beforeRetry: (Int, String) async throws -> Void) async throws -> UsageSnapshot
+    {
+        let delays = [5, 20, 60]
+        var retry = 0
+        while true {
+            try Task.checkCancellation()
+            do {
+                return try await self.readUsage()
+            } catch let error as RPCWireError {
+                guard retry < delays.count else { throw error }
+                let reason: String
+                switch error {
+                case .timeout: reason = "RPC timeout"
+                case .malformed("codex app-server closed stdout"): reason = "RPC disconnected"
+                case let .requestFailed(message) where message.hasPrefix("codex app-server stdin closed:"):
+                    reason = "RPC disconnected"
+                default: throw error
+                }
+                try await beforeRetry(delays[retry], reason)
+                retry += 1
+            }
         }
     }
 }

@@ -37,6 +37,7 @@ final class CodexWarmupCoordinator {
     @ObservationIgnored private let accounts: () -> [CodexVisibleAccount]
     @ObservationIgnored private let homePath: (CodexVisibleAccount) -> String?
     @ObservationIgnored private let clientFactory: (String, String) -> any CodexWarmupServicing
+    @ObservationIgnored private let retrySleep: (Int) async throws -> Void
     @ObservationIgnored private let pause: () async throws -> Void
     @ObservationIgnored private let notificationsEnabled: () -> Bool
     @ObservationIgnored private let zeroReminder: (@MainActor (String, Date?) -> Void)?
@@ -66,6 +67,7 @@ final class CodexWarmupCoordinator {
         clientFactory: @escaping (String, String) -> any CodexWarmupServicing = {
             CodexWarmupClient(homePath: $0, workspaceID: $1)
         },
+        retrySleep: @escaping (Int) async throws -> Void = { try await Task.sleep(for: .seconds($0)) },
         pause: @escaping () async throws -> Void = { try await Task.sleep(for: .seconds(3)) },
         notificationsEnabled: @escaping () -> Bool = { false },
         zeroReminder: (@MainActor (String, Date?) -> Void)? = nil)
@@ -73,6 +75,7 @@ final class CodexWarmupCoordinator {
         self.accounts = accounts
         self.homePath = homePath
         self.clientFactory = clientFactory
+        self.retrySleep = retrySleep
         self.pause = pause
         self.notificationsEnabled = notificationsEnabled
         self.zeroReminder = zeroReminder
@@ -170,9 +173,11 @@ final class CodexWarmupCoordinator {
     /// dedup and the one-hour cooldown. Safety gates (enabled account, confirmed-zero window,
     /// credential match) still apply.
     func warmUpNow(_ account: CodexVisibleAccount) async {
-        guard self.storageError == nil, self.record(for: account)?.enabled == true,
+        guard !self.isRunning, self.storageError == nil, self.record(for: account)?.enabled == true,
               let workspace = account.workspaceAccountID, let home = self.homePath(account)
         else { return }
+        self.isRunning = true
+        defer { self.isRunning = false }
         await self.checkAccount(
             account, home: home, workspace: workspace, sendMessages: true, bypassingDedup: true)
     }
@@ -186,8 +191,19 @@ final class CodexWarmupCoordinator {
     {
         let client = self.clientFactory(home, workspace)
         let key = Self.key(account)
+        func read(_ phase: String) async throws -> UsageSnapshot {
+            try await client.readWarmupUsage { seconds, reason in
+                guard self.isStillEnabled(account) else { throw CancellationError() }
+                let status = "\(phase): \(reason); retrying read in \(seconds)s"
+                self.records[key]?.status = status
+                self.logger.warning("\(status)")
+                try await self.retrySleep(seconds)
+                guard self.isStillEnabled(account), self.homePath(account) == home else { throw CancellationError() }
+            }
+        }
+        var sent = false
         do {
-            let before = try await client.readUsage()
+            let before = try await read("Checking quota")
             self.records[key]?.state.observe(before)
             self.recordCheck(key, snapshot: before, status: "Checked")
             guard self.persist(), sendMessages, self.isStillEnabled(account) else { return }
@@ -196,7 +212,7 @@ final class CodexWarmupCoordinator {
             guard !candidates.isEmpty else { return }
             // Confirm fresh zeros; never activate from a stale display cache or a single anomalous response.
             try await self.pause()
-            let confirmed = try await client.readUsage()
+            let confirmed = try await read("Confirming zero usage")
             let confirmedCandidates = state.candidates(
                 in: confirmed, now: Date(), bypassingDedup: bypassingDedup)
             // Inactive accounts can project resetsAt as "last probe + window", so the anchor drifts
@@ -204,14 +220,16 @@ final class CodexWarmupCoordinator {
             let beforeIndices = Set(candidates.map(Self.windowIndex(of:)))
             let keys = Set(confirmedCandidates.filter { beforeIndices.contains(Self.windowIndex(of: $0)) })
             guard !keys.isEmpty, self.isStillEnabled(account) else { return }
+            try Task.checkCancellation()
             self.postZeroReminder(account: account, keys: keys, in: confirmed)
             state.recordAttempt(keys, at: Date())
             self.records[key]?.state = state
             self.records[key]?.status = "Sending; an uncertain result will not be retried in this window"
             guard self.persist() else { return }
             try await client.sendMinimalTurn()
+            sent = true
             try await self.pause()
-            let after = try await client.readUsage()
+            let after = try await read("Verifying sent message")
             state.recordVerification(after)
             self.records[key]?.state = state
             let status = CodexWarmupState.countdownAdvanced(before: confirmed, after: after, now: Date())
@@ -222,7 +240,8 @@ final class CodexWarmupCoordinator {
             self.records[key]?.lastCheck = Date()
             // Provider/CLI errors can contain private response data. Never persist their raw
             // descriptions; the diagnostic name carries only the type or enum case.
-            let message = "Check or activation failed (\(Self.diagnosticName(for: error))); " +
+            let outcome = sent ? "Message sent; verification failed" : "Check or activation failed"
+            let message = "\(outcome) (\(Self.diagnosticName(for: error))); " +
                 "check login, workspace, network and CLI version"
             self.records[key]?.status = message
             self.appendHistory(key, status: message)

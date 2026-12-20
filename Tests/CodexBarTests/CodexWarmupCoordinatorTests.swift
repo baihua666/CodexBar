@@ -1,9 +1,10 @@
-import CodexBarCore
 import Foundation
 import Testing
 @testable import CodexBar
+@testable import CodexBarCore
 
 private actor WarmupTestClient: CodexWarmupServicing {
+    var timeoutReads: Set<Int> = []
     var reads = 0
     var sends = 0
     let failSend: Bool
@@ -18,12 +19,17 @@ private actor WarmupTestClient: CodexWarmupServicing {
         self.floatingAnchor = floatingAnchor
     }
 
+    func timeOut(on reads: Set<Int>) {
+        self.timeoutReads = reads
+    }
+
     func setReadError(_ error: (any Error)?) {
         self.readError = error
     }
 
     func readUsage() async throws -> UsageSnapshot {
         self.reads += 1
+        if self.timeoutReads.contains(self.reads) { throw RPCWireError.timeout(method: "account/rateLimits/read") }
         if let readError { throw readError }
         let resetsAt: Date? = self.floatingAnchor
             ? Date().addingTimeInterval(7 * 24 * 60 * 60)
@@ -65,6 +71,95 @@ struct CodexWarmupCoordinatorTests {
         #expect(coordinator.records[account.id]?.status.contains("countdown advanced") == true)
         await coordinator.check(force: true)
         #expect(await client.sends == 1)
+    }
+
+    @Test
+    func `RPC retries stay in the failed phase and never replay a sent message`() async {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let client = WarmupTestClient(stateURL: url)
+        await client.timeOut(on: [1, 3, 5, 6, 7])
+        let account = Self.account("account-one")
+        var delays: [Int] = []
+        let coordinator = CodexWarmupCoordinator(
+            accounts: { [account] },
+            homePath: { _ in "/synthetic" },
+            fileURL: url,
+            clientFactory: { _, _ in client },
+            retrySleep: { delays.append($0) },
+            pause: {})
+        coordinator.setEnabled(true, account: account)
+        await coordinator.check()
+        #expect(delays == [5, 5, 5, 20, 60])
+        #expect(await client.reads == 8)
+        #expect(await client.sends == 1)
+        #expect(coordinator.record(for: account)?.state.awaitingVerification == false)
+        #expect(coordinator.record(for: account)?.status.contains("countdown advanced") == true)
+    }
+
+    @Test
+    func `manual and scheduled work cannot overlap a retry and removing the account stops it`() async {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let client = WarmupTestClient(stateURL: url)
+        await client.timeOut(on: [2])
+        let account = Self.account("account-one")
+        var accounts = [account]
+        weak var active: CodexWarmupCoordinator?
+        let coordinator = CodexWarmupCoordinator(
+            accounts: { accounts },
+            homePath: { _ in "/synthetic" },
+            fileURL: url,
+            clientFactory: { _, _ in client },
+            retrySleep: { _ in
+                await active?.check(force: true)
+                await active?.warmUpNow(account)
+                accounts = []
+            },
+            pause: {})
+        active = coordinator
+        coordinator.setEnabled(true, account: account)
+        await coordinator.warmUpNow(account)
+        #expect(await client.reads == 2)
+        #expect(await client.sends == 0)
+        #expect(!coordinator.isRunning)
+    }
+
+    @Test
+    func `exhausted verification retries survive restart without resending`() async {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let client = WarmupTestClient(stateURL: url)
+        await client.timeOut(on: [3, 4, 5, 6])
+        let account = Self.account("account-one")
+        let coordinator = self.coordinator(account, url: url, client: client)
+        coordinator.setEnabled(true, account: account)
+        await coordinator.check()
+        #expect(await client.reads == 6)
+        #expect(coordinator.record(for: account)?.state.awaitingVerification == true)
+        #expect(coordinator.record(for: account)?.status.contains("Message sent; verification failed") == true)
+        let restored = self.coordinator(account, url: url, client: client)
+        await restored.check(force: true)
+        #expect(await client.sends == 1)
+        #expect(restored.record(for: account)?.state.awaitingVerification == false)
+    }
+
+    @Test
+    func `read only recovery stays read only and provider rejections do not retry`() async {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let client = WarmupTestClient(stateURL: url)
+        let account = Self.account("account-one")
+        let coordinator = self.coordinator(account, url: url, client: client)
+        coordinator.setEnabled(true, account: account)
+        await client.timeOut(on: [1])
+        await coordinator.check(sendMessages: false)
+        #expect(await client.reads == 2)
+        await client.setReadError(RPCWireError.requestFailed("private response"))
+        await coordinator.check(force: true)
+        #expect(await client.reads == 3)
+        #expect(await client.sends == 0)
+        #expect(coordinator.record(for: account)?.status.contains("private response") == false)
     }
 
     @Test
@@ -417,6 +512,7 @@ struct CodexWarmupCoordinatorTests {
             homePath: { _ in "/synthetic" },
             fileURL: url,
             clientFactory: { _, _ in client },
+            retrySleep: { _ in },
             pause: {})
     }
 

@@ -15,6 +15,10 @@ The feature is opt-in because it sends real model requests and can wake the comp
 - Check and activate now evaluates the same policy immediately; it does not force a message into an active window.
 - Fresh zero-use windows are confirmed by a second read before sending one minimal message. Both ordinary
   resets and observed early resets to zero are eligible, without predicting when the next reset will happen.
+- Warmup allows eight seconds per quota RPC. Timeouts and closed CLI pipes retry the failed
+  read after 5, 20 and 60 seconds. Each initial read, confirmation and post-send verification
+  has its own limit. A failed verification never replays the message. Provider rejections and
+  login errors do not trigger these retries. Manual and scheduled checks cannot overlap.
 - A nonzero active window does not need activation. Exhausted, missing, malformed or synthetic quotas never
   authorize a send. A reset between two checks that the backend does not expose cannot be inferred reliably.
 - An attempt is persisted atomically before launching Codex. Timeouts or crashes are treated as uncertain;
