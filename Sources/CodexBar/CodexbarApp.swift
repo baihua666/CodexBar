@@ -440,6 +440,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        self.store?.codexWarmup.start()
         self.dockIconController.start()
         self.memoryPressureMonitor.start()
         #if DEBUG

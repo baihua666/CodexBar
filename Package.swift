@@ -36,6 +36,7 @@ let package = Package(
         products.append(contentsOf: [
             .executable(name: "CodexBar", targets: ["CodexBar"]),
             .executable(name: "CodexBarClaudeWatchdog", targets: ["CodexBarClaudeWatchdog"]),
+            .executable(name: "CodexBarWakeHelper", targets: ["CodexBarWakeHelper"]),
             .executable(name: "CodexBarWidget", targets: ["CodexBarWidget"]),
             .executable(name: "CodexBarClaudeWebProbe", targets: ["CodexBarClaudeWebProbe"]),
         ])
@@ -178,6 +179,8 @@ let package = Package(
 
         #if os(macOS)
         targets.append(contentsOf: [
+            .target(name: "CodexBarWakeSupport"),
+            .executableTarget(name: "CodexBarWakeHelper", dependencies: ["CodexBarWakeSupport"]),
             .executableTarget(
                 name: "CodexBarClaudeWatchdog",
                 dependencies: [],
@@ -193,6 +196,7 @@ let package = Package(
                     .product(name: "Vortex", package: "Vortex"),
                     "AdaptiveRefreshCore",
                     "CodexBarCore",
+                    "CodexBarWakeSupport",
                 ],
                 path: "Sources/CodexBar",
                 resources: [
@@ -223,6 +227,7 @@ let package = Package(
             name: "CodexBarTests",
             dependencies: [
                 "CodexBar", "CodexBarCore", "CodexBarCLI", "CodexBarCostStoreCrashProbe", "CodexBarWidget",
+                "CodexBarWakeSupport",
                 .product(name: "Sparkle", package: "Sparkle"),
             ],
             path: "Tests",

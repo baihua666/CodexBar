@@ -1622,3 +1622,17 @@
 "section_widgets" = "小组件";
 "account_widgets_title" = "为小组件保持账户更新";
 "account_widgets_description" = "在每个 Account Usage 小组件中选择一个账户。每个服务商最多刷新六个账户。";
+
+// Codex auto-activation
+"warmup_title" = "Codex 自动激活";
+"warmup_description" = "每小时检查选中的账号，确认额度窗口未使用时发送一次极简消息。消息会消耗少量额度，账号凭据保留在本机。";
+"warmup_check_only" = "立即查询（只读）";
+"warmup_check_activate" = "立即检查并激活";
+"warmup_now" = "立即预热";
+"warmup_hourly_wake" = "每小时唤醒这台 Mac";
+"warmup_wake_description" = "需要管理员批准。请保持 CodexBar 运行、用户已登录并接通电源；合盖和电池供电时不保证执行。唤醒可能点亮屏幕。关闭时仅取消 CodexBar 的唤醒事件。";
+"warmup_approve" = "在系统设置中批准…";
+"warmup_next_wake" = "下次唤醒：%@";
+"warmup_zero_reminder_title" = "Codex window at 0% — activation may bill balance";
+"warmup_zero_reminder_body" = "%@ is about to send one activation message. If the reset is not official yet, it bills paid balance instead of quota. Official reset: %@. To wait for the reset instead, turn off Codex auto-activation in settings.";
+"warmup_zero_reminder_body_no_reset" = "%@ is about to send one activation message. If the reset is not official yet, it bills paid balance instead of quota, and no official reset time is published yet. To wait for the reset instead, turn off Codex auto-activation in settings.";

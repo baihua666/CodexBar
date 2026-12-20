@@ -80,6 +80,7 @@ struct ProvidersPane: View {
             showsSupplementarySettingsContent: self.codexAccountsSectionState(for: self.provider) != nil,
             supplementarySettingsContent: {
                 if let state = self.codexAccountsSectionState(for: self.provider) {
+                    PreferencesCodexWarmupSection(accounts: state.visibleAccounts, coordinator: self.store.codexWarmup)
                     CodexAccountsSectionView(
                         state: state,
                         setActiveVisibleAccount: { visibleAccountID in

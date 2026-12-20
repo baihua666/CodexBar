@@ -182,7 +182,7 @@ stage_build_products() {
 
   stage_dir="$PRODUCT_STAGE_ROOT/$arch"
   mkdir -p "$stage_dir"
-  for name in CodexBar CodexBarCLI CodexBarClaudeWatchdog; do
+  for name in CodexBar CodexBarCLI CodexBarClaudeWatchdog CodexBarWakeHelper; do
     if ! product=$(codexbar_require_product_file "$bin_dir" "$name" "$arch"); then
       return 1
     fi
@@ -506,6 +506,10 @@ strip_release_binary "$APP/Contents/Helpers/CodexBarCLI"
 # Watchdog helper: ensures `claude` probes die when CodexBar crashes/gets killed.
 install_binary "CodexBarClaudeWatchdog" "$APP/Contents/Helpers/CodexBarClaudeWatchdog"
 strip_release_binary "$APP/Contents/Helpers/CodexBarClaudeWatchdog"
+install_binary "CodexBarWakeHelper" "$APP/Contents/Helpers/CodexBarWakeHelper"
+strip_release_binary "$APP/Contents/Helpers/CodexBarWakeHelper"
+mkdir -p "$APP/Contents/Library/LaunchDaemons"
+cp Scripts/com.steipete.codexbar.hourly-wake.plist "$APP/Contents/Library/LaunchDaemons/"
 install_widget_extension
 strip_release_binary "$APP/Contents/PlugIns/CodexBarWidget.appex/Contents/MacOS/CodexBarWidget"
 
@@ -593,6 +597,7 @@ fi
 if [[ -f "${APP}/Contents/Helpers/CodexBarClaudeWatchdog" ]]; then
   codesign "${CODESIGN_ARGS[@]}" "${APP}/Contents/Helpers/CodexBarClaudeWatchdog"
 fi
+codesign "${CODESIGN_ARGS[@]}" "${APP}/Contents/Helpers/CodexBarWakeHelper"
 
 # Sign widget extension if present
 if [[ -d "${APP}/Contents/PlugIns/CodexBarWidget.appex" ]]; then

@@ -1610,3 +1610,17 @@
 "section_widgets" = "Widget";
 "account_widgets_title" = "Mantieni aggiornati gli account per i widget";
 "account_widgets_description" = "Scegli un account in ogni widget Account Usage. Aggiorna fino a sei account per fornitore.";
+
+// Codex auto-activation
+"warmup_title" = "Attivazione automatica di Codex";
+"warmup_description" = "Controlla ogni ora gli account selezionati e invia un breve messaggio quando viene confermata una finestra di quota inutilizzata. I messaggi consumano una piccola quantità di quota. Le credenziali restano su questo Mac.";
+"warmup_check_only" = "Controlla ora (sola lettura)";
+"warmup_check_activate" = "Controlla e attiva ora";
+"warmup_now" = "Riscalda ora";
+"warmup_hourly_wake" = "Riattiva questo Mac ogni ora";
+"warmup_wake_description" = "Richiede l’approvazione di un amministratore. Mantieni CodexBar in esecuzione e la sessione utente aperta. Collega il Mac all’alimentazione; il funzionamento con il coperchio chiuso o a batteria non è garantito. Lo schermo potrebbe accendersi. La disattivazione rimuove solo gli eventi di riattivazione di CodexBar.";
+"warmup_approve" = "Approva nelle Impostazioni di Sistema…";
+"warmup_next_wake" = "Prossima riattivazione: %@";
+"warmup_zero_reminder_title" = "Finestra Codex al 0% — l’attivazione può addebitare il saldo";
+"warmup_zero_reminder_body" = "%@ sta per inviare un messaggio di attivazione. Se il ripristino non è ancora ufficiale, viene addebitato sul saldo a pagamento invece che sulla quota. Ripristino ufficiale: %@. Per attendere il ripristino, disattiva l’attivazione automatica di Codex nelle impostazioni.";
+"warmup_zero_reminder_body_no_reset" = "%@ sta per inviare un messaggio di attivazione. Se il ripristino non è ancora ufficiale, viene addebitato sul saldo a pagamento invece che sulla quota, e non è ancora disponibile un orario di ripristino ufficiale. Per attendere il ripristino, disattiva l’attivazione automatica di Codex nelle impostazioni.";

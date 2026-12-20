@@ -1606,3 +1606,17 @@
 "section_widgets" = "Widgets";
 "account_widgets_title" = "Actualiser les comptes pour les widgets";
 "account_widgets_description" = "Choisissez un compte dans chaque widget Account Usage. Actualise jusqu’à six comptes par fournisseur.";
+
+// Codex auto-activation (English fallback)
+"warmup_title" = "Codex auto-activation";
+"warmup_description" = "Check selected accounts hourly and send one minimal message when an unused quota window is confirmed. Messages consume a small amount of quota. Credentials stay on this Mac.";
+"warmup_check_only" = "Check now (read only)";
+"warmup_check_activate" = "Check and activate now";
+"warmup_now" = "Warm up now";
+"warmup_hourly_wake" = "Wake this Mac every hour";
+"warmup_wake_description" = "Requires administrator approval. Keep CodexBar running and your user signed in. Use AC power; closed-lid and battery operation are not guaranteed. The display may turn on. Disabling removes only CodexBar’s wake events.";
+"warmup_approve" = "Approve in System Settings…";
+"warmup_next_wake" = "Next wake: %@";
+"warmup_zero_reminder_title" = "Codex window at 0% — activation may bill balance";
+"warmup_zero_reminder_body" = "%@ is about to send one activation message. If the reset is not official yet, it bills paid balance instead of quota. Official reset: %@. To wait for the reset instead, turn off Codex auto-activation in settings.";
+"warmup_zero_reminder_body_no_reset" = "%@ is about to send one activation message. If the reset is not official yet, it bills paid balance instead of quota, and no official reset time is published yet. To wait for the reset instead, turn off Codex auto-activation in settings.";

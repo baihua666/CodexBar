@@ -953,3 +953,21 @@ private final class MockFileManager: FileManager {
         self.executables.contains(path)
     }
 }
+
+struct CodexHomebrewBinaryLocatorTests {
+    @Test
+    func `resolves codex from homebrew path without login shell`() {
+        let fm = MockFileManager(executables: ["/opt/homebrew/bin/codex"])
+
+        let resolved = BinaryLocator.resolveCodexBinary(
+            env: ["PATH": "/usr/bin:/bin"],
+            loginPATH: nil,
+            commandV: { _, _, _, _ in nil },
+            aliasResolver: { _, _, _, _, _ in nil },
+            launchCandidateFilter: { _, _ in true },
+            fileManager: fm,
+            home: "/Users/test")
+
+        #expect(resolved == "/opt/homebrew/bin/codex")
+    }
+}

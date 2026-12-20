@@ -166,11 +166,15 @@ public enum BinaryLocator {
             home: home)
     }
 
-    /// Well-known installation paths for the signed Codex CLI bundled with current and legacy desktop apps.
-    /// Keep these after PATH lookups, but use them as a safe fallback when a PATH shim is blocked.
+    /// Well-known installation paths for Homebrew casks and the signed Codex CLI bundled with
+    /// current and legacy desktop apps. Keep these after PATH lookups, but use them as a safe
+    /// fallback when a PATH shim is blocked or the login-shell PATH capture is unavailable
+    /// (GUI launches never have $SHELL and interactive shell init can hang without a TTY).
     static func codexWellKnownPaths(home: String) -> [String] {
         #if os(macOS)
         [
+            "/opt/homebrew/bin/codex",
+            "/usr/local/bin/codex",
             "\(home)/Applications/ChatGPT.app/Contents/Resources/codex",
             "\(home)/Applications/Codex.app/Contents/Resources/codex",
             "/Applications/ChatGPT.app/Contents/Resources/codex",
@@ -391,8 +395,17 @@ public enum BinaryLocator {
 
         // 4) Well-known installation paths (e.g. Homebrew, cmux.app bundle, ~/.claude/bin).
         // Prefer these before shell probing to avoid running interactive shell init for common installs.
+        // Skip candidates the PATH sweeps already probed; Homebrew dirs can appear in both lists,
+        // and the launch preflight must not assess the same binary twice.
+        var probed = Set<String>()
+        for dir in (loginPATH ?? []) + (env["PATH"]?.split(separator: ":").map(String.init) ?? [])
+            where !dir.isEmpty
+        {
+            probed.insert("\(dir.hasSuffix("/") ? String(dir.dropLast()) : dir)/\(name)")
+        }
         for candidate in wellKnownPaths
-            where fileManager.isExecutableFile(atPath: candidate) && launchCandidateFilter(candidate, fileManager)
+            where !probed.contains(candidate)
+            && fileManager.isExecutableFile(atPath: candidate) && launchCandidateFilter(candidate, fileManager)
         {
             return candidate
         }
